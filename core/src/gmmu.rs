@@ -330,12 +330,31 @@ proof fn lemma_synth_vid_bits(large_pte: u64, new_frame: u64, frame: u64, sub_4k
                 && spec_addr4k(out, true) == (spec_addr4k(large_pte, true) + sub_4k * 4096u64) as u64
         }),
 {
+    let out = (large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64);
     assert(new_frame <= 0x01ff_ffffu64);
-    assert((new_frame << 8u64) & 0xffu64 == 0u64) by (bit_vector);
-    assert((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) & 0x7fu64) == (large_pte & 0x7fu64)) by (bit_vector);
-    assert(((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) >> 56u64) & 0xffu64) == ((large_pte >> 56u64) & 0xffu64)) by (bit_vector);
-    assert((((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) >> 8u64) & 0x01ff_ffffu64) == new_frame)) by (bit_vector)
-        requires new_frame <= 0x01ff_ffffu64;
+    assert(
+        (((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) & 0x7fu64)
+            == (large_pte & 0x7fu64)
+    ) by (bit_vector);
+    assert(
+        ((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) & 1u64) != 0)
+            && (((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) >> 1u64) & 3u64) == 0)
+    ) by (bit_vector)
+        requires
+            (large_pte & 1u64) != 0,
+            ((large_pte >> 1u64) & 3u64) == 0;
+    assert(
+        ((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) >> 56u64) & 0xffu64)
+            == ((large_pte >> 56u64) & 0xffu64)
+    ) by (bit_vector)
+        requires
+            new_frame <= 0x01ff_ffffu64;
+    assert(
+        ((((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)) >> 8u64) & 0x01ff_ffffu64)
+            == new_frame
+    ) by (bit_vector)
+        requires
+            new_frame <= 0x01ff_ffffu64;
     assert((new_frame << 12u64) == ((frame << 12u64) + (sub_4k << 12u64))) by (bit_vector)
         requires
             frame <= 0x01ff_ffffu64,
@@ -343,7 +362,9 @@ proof fn lemma_synth_vid_bits(large_pte: u64, new_frame: u64, frame: u64, sub_4k
             frame <= 0x01ff_ffffu64 - sub_4k,
             new_frame == frame + sub_4k;
     assert((sub_4k << 12u64) == sub_4k * 4096u64) by (bit_vector)
-        requires sub_4k < 512u64;
+        requires
+            sub_4k < 512u64;
+    assert(out == ((large_pte & !PTE_VID_ADDR_FIELD) | (new_frame << 8u64)));
 }
 
 proof fn lemma_synth_sys_bits(large_pte: u64, new_frame: u64, frame: u64, sub_4k: u64)
@@ -364,11 +385,31 @@ proof fn lemma_synth_sys_bits(large_pte: u64, new_frame: u64, frame: u64, sub_4k
                 && spec_addr4k(out, false) == (spec_addr4k(large_pte, false) + sub_4k * 4096u64) as u64
         }),
 {
+    let out = (large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64);
     assert(new_frame <= 0x3fff_ffff_ffffu64);
-    assert((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) & 0x7fu64) == (large_pte & 0x7fu64)) by (bit_vector);
-    assert(((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) >> 56u64) & 0xffu64) == ((large_pte >> 56u64) & 0xffu64)) by (bit_vector);
-    assert((((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) >> 8u64) & 0x3fff_ffff_ffffu64) == new_frame)) by (bit_vector)
-        requires new_frame <= 0x3fff_ffff_ffffu64;
+    assert(
+        (((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) & 0x7fu64)
+            == (large_pte & 0x7fu64)
+    ) by (bit_vector);
+    assert(
+        ((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) & 1u64) != 0)
+            && (((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) >> 1u64) & 3u64)
+                == ((large_pte >> 1u64) & 3u64))
+    ) by (bit_vector)
+        requires
+            (large_pte & 1u64) != 0;
+    assert(
+        ((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) >> 56u64) & 0xffu64)
+            == ((large_pte >> 56u64) & 0xffu64)
+    ) by (bit_vector)
+        requires
+            new_frame <= 0x3fff_ffff_ffffu64;
+    assert(
+        ((((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)) >> 8u64) & 0x3fff_ffff_ffffu64)
+            == new_frame
+    ) by (bit_vector)
+        requires
+            new_frame <= 0x3fff_ffff_ffffu64;
     assert((new_frame << 12u64) == ((frame << 12u64) + (sub_4k << 12u64))) by (bit_vector)
         requires
             frame <= 0x3fff_ffff_ffffu64,
@@ -376,7 +417,9 @@ proof fn lemma_synth_sys_bits(large_pte: u64, new_frame: u64, frame: u64, sub_4k
             frame <= 0x3fff_ffff_ffffu64 - sub_4k,
             new_frame == frame + sub_4k;
     assert((sub_4k << 12u64) == sub_4k * 4096u64) by (bit_vector)
-        requires sub_4k < 512u64;
+        requires
+            sub_4k < 512u64;
+    assert(out == ((large_pte & !PTE_SYS_ADDR_FIELD) | (new_frame << 8u64)));
 }
 
 } // verus!

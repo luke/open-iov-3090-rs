@@ -734,9 +734,9 @@ pub fn snapshot_window_2m<M: GuestMem>(
                 None => 0,
             };
         } else if has_big_cache {
-            let bpte = big_cache[k >> 4];
+            let bpte = big_cache[k / 16];
             if entry_valid(bpte) && pte_ap(bpte).is_some() {
-                out[k] = match synth_4k_from_large(bpte, (k & 0xf) as u64) {
+                out[k] = match synth_4k_from_large(bpte, (k % 16) as u64) {
                     Some(v) => v,
                     None => 0,
                 };

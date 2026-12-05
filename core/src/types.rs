@@ -15,6 +15,8 @@ pub const PAGE_4K: u64 = 0x1000;
 pub const PAGE_64K: u64 = 0x1_0000;
 /// 2 MiB window / slice block granularity.
 pub const WIN_2M: u64 = 0x20_0000;
+/// Bitmask for 2 MiB alignment (`WIN_2M - 1`).
+pub const WIN_2M_MASK: u64 = 0x1f_ffff;
 /// 2^37 bytes: GMMU VER2 25-bit `ADDRESS_VID` ceiling (128 GiB).
 pub const FB_MAX_ADDR: u64 = 1u64 << 37;
 
@@ -54,8 +56,8 @@ pub struct VramSlice {
 pub open spec fn spec_slice_ok(sl: VramSlice) -> bool {
     sl.base != 0
         && sl.size != 0
-        && (sl.base & (WIN_2M - 1)) == 0
-        && (sl.size & (WIN_2M - 1)) == 0
+        && (sl.base & WIN_2M_MASK) == 0
+        && (sl.size & WIN_2M_MASK) == 0
         && sl.size <= FB_MAX_ADDR
         && sl.base <= FB_MAX_ADDR - sl.size
 }
@@ -68,7 +70,12 @@ pub fn slice_ok(sl: VramSlice) -> (r: bool)
     if sl.base == 0 || sl.size == 0 {
         return false;
     }
-    if ((sl.base | sl.size) & (WIN_2M - 1)) != 0 {
+    let b = sl.base;
+    let s = sl.size;
+    proof {
+        assert(((b | s) & WIN_2M_MASK == 0) <==> ((b & WIN_2M_MASK == 0) && (s & WIN_2M_MASK == 0))) by (bit_vector);
+    }
+    if ((b | s) & WIN_2M_MASK) != 0 {
         return false;
     }
     sl.size <= FB_MAX_ADDR && sl.base <= FB_MAX_ADDR - sl.size
@@ -100,7 +107,7 @@ pub fn touches_host_va_hole(va: u64, len: u64) -> (r: bool)
 /// lies inside `[4 GiB, 4.5 GiB)`.
 pub fn window_in_host_va_hole(va_2m: u64) -> (r: bool)
     ensures
-        (va_2m & (WIN_2M - 1)) == 0 && va_2m <= u64::MAX - WIN_2M
+        (va_2m & WIN_2M_MASK) == 0 && va_2m <= u64::MAX - WIN_2M
             ==> r == spec_in_host_va_hole(va_2m, WIN_2M),
 {
     touches_host_va_hole(va_2m, WIN_2M)

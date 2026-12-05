@@ -1,0 +1,13 @@
+[package]
+name = "vgpu-hw"
+version = "0.1.0"
+description = "GA102 (570.144) host bring-up, GSP RPC codec, guest emulation, and channel backends"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vgpu-core = { path = "../core" }
+
+[lints]
+workspace = true

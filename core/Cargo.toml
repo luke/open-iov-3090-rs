@@ -1,0 +1,18 @@
+[package]
+name = "vgpu-core"
+version = "0.1.0"
+description = "Verus-verified isolation core for GA102 VRAM-only vGPU"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false }
+verus_builtin = "=0.0.0-2026-11-22-0344"
+verus_builtin_macros = "=0.0.0-2026-11-22-0344"
+
+[lints]
+workspace = true
+
+[package.metadata.verus]
+verify = true

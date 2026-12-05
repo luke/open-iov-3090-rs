@@ -1,0 +1,12 @@
+//! Hardware layer for the GA102 (`570.144`) VRAM-only vGPU.
+//!
+//! Strictly `#![no_std]` and `#![forbid(unsafe_code)]`. All hardware I/O runs
+//! through small traits in [`traits`] so the entire bring-up FSM, GSP RPC
+//! codec, guest emulator, and both execution backends (Flavor 1 RM-forwarded
+//! and Flavor 2 verbatim host lanes) are testable in userspace against a
+//! deterministic simulator and golden traces.
+#![no_std]
+#![forbid(unsafe_code)]
+#![allow(clippy::doc_markdown, clippy::missing_errors_doc)]
+
+pub mod traits;

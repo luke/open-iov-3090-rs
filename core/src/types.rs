@@ -11,8 +11,12 @@ verus! {
 
 /// 4 KiB page size.
 pub const PAGE_4K: u64 = 0x1000;
+/// Bitmask for 4 KiB alignment (`PAGE_4K - 1`).
+pub const PAGE_4K_MASK: u64 = 0xfff;
 /// 64 KiB big page size.
 pub const PAGE_64K: u64 = 0x1_0000;
+/// Bitmask for 64 KiB alignment (`PAGE_64K - 1`).
+pub const PAGE_64K_MASK: u64 = 0xffff;
 /// 2 MiB window / slice block granularity.
 pub const WIN_2M: u64 = 0x20_0000;
 /// Bitmask for 2 MiB alignment (`WIN_2M - 1`).
@@ -41,6 +45,14 @@ pub struct OwnerKey {
     pub vm: VmId,
     /// Incarnation / generation of the owning VM.
     pub generation: Generation,
+}
+
+/// Verified structural equality for [`OwnerKey`].
+pub fn owner_eq(a: OwnerKey, b: OwnerKey) -> (r: bool)
+    ensures
+        r == (a == b),
+{
+    a.vm.0 == b.vm.0 && a.generation.0 == b.generation.0
 }
 
 /// Contiguous, 2 MiB-aligned VRAM slice allocated to a single VM.

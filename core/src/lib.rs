@@ -23,7 +23,9 @@
     clippy::manual_let_else,
     clippy::manual_unwrap_or,
     clippy::manual_unwrap_or_default,
+    clippy::match_like_matches_macro,
     clippy::question_mark,
+    clippy::semicolon_if_nothing_returned,
     clippy::single_match_else
 )]
 
@@ -37,9 +39,16 @@ mod globals {
     }
 }
 
+pub mod allowlist;
+pub mod ce_guard;
+pub mod fbheap;
 pub mod gmmu;
+pub mod handles;
 pub mod kind;
+pub mod leaf;
+pub mod mirror;
 pub mod range;
+pub mod release;
 pub mod rpc;
 pub mod types;
 pub mod walk;

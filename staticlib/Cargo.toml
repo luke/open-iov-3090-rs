@@ -1,0 +1,25 @@
+[package]
+name = "vgpu-staticlib"
+version = "0.1.0"
+description = "libvgpu_staticlib.a: C-linkable no_std static archive for Linux kmod and C tests"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+
+[features]
+default = ["panic-handler"]
+# Trap (ud2 on x86_64, spin on other targets) on panic; never unwinds into C.
+panic-handler = []
+# Link-time proof that no panic path survives optimization: calls an undefined
+# symbol so a release link fails if any panic remains reachable.
+panic-never = []
+
+[dependencies]
+vgpu-ffi = { path = "../ffi" }
+
+[lints]
+workspace = true

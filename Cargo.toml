@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "hw"]
+members = ["core", "hw", "ffi", "staticlib"]
 
 [workspace.package]
 edition = "2024"

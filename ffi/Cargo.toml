@@ -1,0 +1,17 @@
+[package]
+name = "vgpu-ffi"
+version = "0.1.0"
+description = "Audited no_std C ABI for vgpu-core and vgpu-hw GA102 bring-up FSM"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+vgpu-core = { path = "../core" }
+vgpu-hw = { path = "../hw" }
+
+[lints]
+workspace = true

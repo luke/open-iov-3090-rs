@@ -140,10 +140,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "vgpu-ffi"
+version = "0.1.0"
+dependencies = [
+ "vgpu-core",
+ "vgpu-hw",
+]
+
+[[package]]
 name = "vgpu-hw"
 version = "0.1.0"
 dependencies = [
  "vgpu-core",
+]
+
+[[package]]
+name = "vgpu-staticlib"
+version = "0.1.0"
+dependencies = [
+ "vgpu-ffi",
 ]
 
 [[package]]

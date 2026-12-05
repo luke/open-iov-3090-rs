@@ -109,7 +109,7 @@ pub open spec fn spec_vid_leaf_64k_in_slice(sl: VramSlice, hpte: u64) -> bool {
         && (hpte & !VID_PTE_ALLOWED) == 0
         && ({
             let addr = spec_addr4k(hpte, true);
-            (addr & (PAGE_64K - 1)) == 0
+            (addr & PAGE_64K_MASK) == 0
                 && sl.base <= addr
                 && addr - sl.base <= sl.size - PAGE_64K
         })
@@ -123,7 +123,7 @@ pub open spec fn spec_sys_leaf_for_page(
     hpte: u64,
 ) -> bool {
     page.owner == expected_owner
-        && (page.hpa & (PAGE_4K - 1)) == 0
+        && (page.hpa & PAGE_4K_MASK) == 0
         && page.hpa <= SYS_ADDR_MAX
         && (hpte & PTE_VALID) != 0
         && ap_bits(hpte) == 2
@@ -160,10 +160,10 @@ pub proof fn lemma_slice_size_ge_win(sl: VramSlice)
         sl.size >= WIN_2M,
         sl.base >= WIN_2M,
 {
-    assert(sl.size != 0u64 && (sl.size & 0x1f_ffffu64) == 0u64 ==> sl.size >= 0x20_0000u64)
-        by (bit_vector);
-    assert(sl.base != 0u64 && (sl.base & 0x1f_ffffu64) == 0u64 ==> sl.base >= 0x20_0000u64)
-        by (bit_vector);
+    let s = sl.size;
+    let b = sl.base;
+    assert(s != 0u64 && (s & 0x1f_ffffu64) == 0u64 ==> s >= 0x20_0000u64) by (bit_vector);
+    assert(b != 0u64 && (b & 0x1f_ffffu64) == 0u64 ==> b >= 0x20_0000u64) by (bit_vector);
 }
 
 proof fn lemma_vid_leaf_bits(gpte: u64, pa: u64, vol_bit: u64, kind: u8)
@@ -296,7 +296,7 @@ pub fn vid_leaf_64k_in_slice(sl: VramSlice, hpte: u64) -> (r: bool)
         return false;
     }
     let addr = addr4k(hpte, true);
-    (addr & (PAGE_64K - 1)) == 0 && addr >= sl.base && addr - sl.base <= sl.size - PAGE_64K
+    (addr & PAGE_64K_MASK) == 0 && addr >= sl.base && addr - sl.base <= sl.size - PAGE_64K
 }
 
 /// Construct a host 4 KiB VIDEO leaf relocated into `sl` from guest PTE `gpte`
@@ -340,14 +340,17 @@ pub fn build_vid_leaf(sl: VramSlice, gpte: u64, vol_policy: VolPolicy) -> (r: Op
         | ((pa >> 12) << PTE_ADDR_SHIFT)
         | ((sk.kind as u64) << PTE_KIND_SHIFT);
     proof {
+        let b = sl.base;
         assert(
-            (sl.base & 0x1f_ffffu64) == 0u64
+            (b & 0x1f_ffffu64) == 0u64
                 && (off & 0xfffu64) == 0u64
-                && sl.base <= 0x20_0000_0000u64
+                && b <= 0x20_0000_0000u64
                 && off <= 0x20_0000_0000u64
-                ==> (((sl.base + off) & 0xfffu64) == 0u64)
+                ==> ((add(b, off) & 0xfffu64) == 0u64)
         ) by (bit_vector);
         assert((gpte & PTE_VOL) == 0u64 || (gpte & PTE_VOL) == PTE_VOL) by (bit_vector);
+        assert(pa == add(b, off));
+        assert(FB_MAX_ADDR == 0x20_0000_0000u64) by (bit_vector);
         assert(pa <= VID_ADDR_MAX);
         lemma_vid_leaf_bits(gpte, pa, vol_bit, sk.kind);
     }
@@ -379,7 +382,7 @@ pub fn build_vid_leaf_64k(sl: VramSlice, gpte: u64, vol_policy: VolPolicy) -> (r
         return None;
     }
     let off = addr4k(gpte, true);
-    if (off & (PAGE_64K - 1)) != 0 || off > sl.size - PAGE_64K {
+    if (off & PAGE_64K_MASK) != 0 || off > sl.size - PAGE_64K {
         return None;
     }
     let pa = sl.base + off;
@@ -395,14 +398,17 @@ pub fn build_vid_leaf_64k(sl: VramSlice, gpte: u64, vol_policy: VolPolicy) -> (r
         | ((pa >> 12) << PTE_ADDR_SHIFT)
         | ((sk.kind as u64) << PTE_KIND_SHIFT);
     proof {
+        let b = sl.base;
         assert(
-            (sl.base & 0x1f_ffffu64) == 0u64
+            (b & 0x1f_ffffu64) == 0u64
                 && (off & 0xffffu64) == 0u64
-                && sl.base <= 0x20_0000_0000u64
+                && b <= 0x20_0000_0000u64
                 && off <= 0x20_0000_0000u64
-                ==> (((sl.base + off) & 0xffffu64) == 0u64 && ((sl.base + off) & 0xfffu64) == 0u64)
+                ==> ((add(b, off) & 0xffffu64) == 0u64 && (add(b, off) & 0xfffu64) == 0u64)
         ) by (bit_vector);
         assert((gpte & PTE_VOL) == 0u64 || (gpte & PTE_VOL) == PTE_VOL) by (bit_vector);
+        assert(pa == add(b, off));
+        assert(FB_MAX_ADDR == 0x20_0000_0000u64) by (bit_vector);
         assert(pa <= VID_ADDR_MAX);
         lemma_vid_leaf_bits(gpte, pa, vol_bit, sk.kind);
     }
@@ -427,10 +433,10 @@ pub fn build_sys_leaf(
                 && (hpte & PTE_GUEST_BITS) == (gpte & PTE_GUEST_BITS)
         ),
 {
-    if page.owner != expected_owner {
+    if !owner_eq(page.owner, expected_owner) {
         return None;
     }
-    if (page.hpa & (PAGE_4K - 1)) != 0 || page.hpa > SYS_ADDR_MAX {
+    if (page.hpa & PAGE_4K_MASK) != 0 || page.hpa > SYS_ADDR_MAX {
         return None;
     }
     if !entry_valid(gpte) {

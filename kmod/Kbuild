@@ -1,3 +1,6 @@
 obj-m += vgpu_rs.o
 vgpu_rs-y := vgpu_rs_kmod.o vgpu_rs_rust.o
 ccflags-y += -I$(src)/../include
+
+$(obj)/vgpu_rs_rust.o: $(src)/vgpu_rs_rust.o_shipped FORCE
+	$(call if_changed,copy)

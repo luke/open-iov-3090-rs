@@ -1,7 +1,7 @@
 # Out-of-tree Linux kernel module build for open-iov-lab-rs (Proxmox 7.0 x86_64).
 KDIR ?= /lib/modules/$(shell uname -r)/build
 RUSTFLAGS_KMOD := -Crelocation-model=static -Ccode-model=kernel \
-	-Zretpoline-external-thunk -Zfunction-return-thunk-extern \
+	-Zretpoline-external-thunk -Zfunction-return=thunk-extern \
 	-Cforce-frame-pointers=yes -Cpanic=abort -Cdebuginfo=0 -Zplt=yes
 
 A := ../target/x86_64-unknown-none/release/libvgpu_staticlib.a
@@ -17,12 +17,11 @@ SYMS := \
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
-		-p vgpu-staticlib --no-default-features --features panic-never \
+		-p vgpu-staticlib --no-default-features --features panic-handler \
 		--target x86_64-unknown-none -Zbuild-std=core
 	ld -r --gc-sections $(addprefix -u ,$(SYMS)) --whole-archive $(A) -o vgpu_rs_rust.o_shipped
 	objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
 		$(addprefix --keep-global-symbol=,$(SYMS)) vgpu_rs_rust.o_shipped
-	echo 'cmd_$(CURDIR)/vgpu_rs_rust.o := cp vgpu_rs_rust.o_shipped vgpu_rs_rust.o' > .vgpu_rs_rust.o.cmd
 	@echo "=== undefined symbols required by Rust staticlib ==="
 	nm -u vgpu_rs_rust.o_shipped
 

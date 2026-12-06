@@ -1,14 +1,12 @@
 # open-iov-3090-rs
 
+> [!IMPORTANT]
+> **Part of the [Open-IOV](https://open-iov.org) project by Arthur Rasmusson ([@arthurrasmusson](https://github.com/arthurrasmusson)).**
+> This work builds directly on the origin of the idea and proof-of-concept in **[arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)** — read Arthur's writeup **[Open-IOV: vGSP](https://vgpu.io/blog/open-iov-vgsp/)** for the pioneering RTX 2080 (TU104) breakthrough that showed unmodified NVIDIA guest drivers can run over an open-source GSP-RM VFIO-mdev layer without patching drivers, firmware, or hypervisors. This formally verified Rust GA102 (RTX 3090) implementation is intended to live under Open-IOV.
+
 **Formally verified, VRAM-only Rust vGPU for NVIDIA GA102 (GeForce RTX 3090, firmware `570.144`) on Linux `vfio-mdev` — running unmodified NVIDIA guest drivers.**
 
 `open-iov-3090-rs` partitions a physical RTX 3090 into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-4g` × 4 or `pci-8g` × 2) with a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
-
-## Credits & Upstream Intent
-
-This project is directly inspired by **[Open-IOV](https://open-iov.org)** and the pioneering work of **Arthur Rasmusson** ([@arthurrasmusson](https://github.com/arthurrasmusson) / [arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)), who demonstrated that unmodified NVIDIA guest drivers can run over an open-source GSP-RM VFIO-mdev virtualization layer on consumer hardware (RTX 2080 / TU104) without patching drivers, firmware, or hypervisors.
-
-The intent is for this GA102 (RTX 3090) formally verified Rust implementation to be contributed to and live under the **[Open-IOV](https://open-iov.org)** project.
 
 ---
 

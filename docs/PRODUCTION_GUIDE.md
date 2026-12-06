@@ -52,7 +52,7 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 | **Guest Driver** | NVIDIA Linux guest driver matching `570.144` |
 | **mdev Profiles** | `pci-4g` (4 GiB real VRAM slice, max 4 instances)<br>`pci-8g` (8 GiB real VRAM slice, max 2 instances) |
 
-> **Hardware-verified baseline (RTX 3090, `570.144`, Proxmox Linux 7.0):** Up to **4 concurrent KVM VMs** (`pci-4g` × 4, `16 GiB` disjoint VRAM) and **2 concurrent VMs** (`pci-8g` × 2) running OpenGL 4.6, Vulkan 1.4.303, Chrome WebGL 2.0, and CUDA 12.8 / cuBLAS with **0 Xids**, **0 MMU faults**, **5/5 live adversarial isolation tests passing**, **99.96%–100.5% of direct VFIO passthrough compute/bandwidth performance**, and clean `WPR2_HI=0x00000000` teardown.
+> **Hardware-verified baseline (RTX 3090, `570.144`, Proxmox Linux 7.0):** Up to **4 concurrent KVM VMs** (`pci-4g` × 4, `16 GiB` disjoint VRAM) and **2 concurrent VMs** (`pci-8g` × 2) running heterogeneous workloads simultaneously — **CUDA 3D 4×SSAA Raytracer** (`1,661 FPS`) + **cuBLAS Tensor Cores** (`140.7 TF`), **Google Chrome WebGL 2.0**, **Vulkan 1.4.303** (`211.2 GB/s`, `0` errs) + **OpenGL 4.6** (`19,050 FPS`), and **NVENC 13.0** + **3-Process CUDA** + **128 MiB Pinned PCIe DMA** (`24.13 GB/s`) — with **0 Xids**, **0 MMU faults**, **0 IOMMU faults**, **5/5 live adversarial isolation tests passing**, **97.7%–101.0% of direct VFIO passthrough compute/bandwidth/DMA performance**, and clean `WPR2_HI=0x00000000` teardown.
 
 ---
 
@@ -76,7 +76,7 @@ Run the full verification suite locally with `./scripts/verify.sh`:
 
 ## 4. Security & Multi-VM Isolation Guarantees
 
-All 26 High-severity findings from the **GPT-6.2-Astra** security and concurrency audit are resolved and enforced:
+All **26 High-severity findings** from the **GPT-6.2-Astra** audit plus all **16 deep security & concurrency findings** from the **Astra T3 (`pro`)** audit are resolved and enforced:
 
 1. **Disjoint Physical VRAM Slices (`FbHeap`):** Every mdev receives a contiguous 2 MiB-aligned slice strictly outside GSP WPR2, RM heap allocations, and the 96 MiB reserved `region[0]`. Verus proves `FbHeap::in_slice` rejects any overlap with RM-owned, poisoned, or unowned blocks.
 2. **Physical WC PRAMIN VRAM Scrubbing & Quarantine:**
@@ -189,19 +189,24 @@ Ensure the VM uses `machine: q35` and `bios: ovmf` (or SeaBIOS with 64-bit MMIO 
 ## 6.5 Live Verification & Performance Benchmarks (Direct VFIO vs `vgpu_rs`)
 
 Run the reproducible host-side suites against 4 active `pci-4g` VMs:
-- `./scripts/live_isolation_suite.sh` — **5/5 PASS** (8 GiB 4-VM VRAM pattern isolation `errs=0`, BAR0 PF negative probe `0x00000000`, mid-CUDA `kill -9` crash containment with `errs=0` on active neighbors, `0xDEADBEEF` physical WC PRAMIN scrub in `4.26s` + `deadbeef_hits=0` after reassignment, and `vgpu-rs-ctl.sh status` check).
-- `./scripts/live_compute_bench.sh` — Measures 1-VM, 2-VM, and 4-VM GDDR6X bandwidth, cuBLAS FP32 SGEMM, cuBLAS FP16 Tensor Core HGEMM, and OpenGL 4.6 (`gl3d`).
+- `./scripts/live_isolation_suite.sh` — **5/5 PASS** (8 GiB 4-VM VRAM pattern isolation `errs=0`, BAR0 PF negative probe `0x00000000`, mid-CUDA `kill -9` crash containment with `errs=0` on active neighbors, `0xDEADBEEF` physical WC PRAMIN scrub in `~3.2s` + `deadbeef_hits=0` after reassignment, and `vgpu-rs-ctl.sh status` check).
+- `./scripts/perf_profile.sh` & `./scripts/live_compute_bench.sh` — Measures Direct VFIO vs 1-VM / 2-VM / 4-VM GDDR6X bandwidth, cuBLAS FP32/FP16 Tensor Cores, pinned PCIe H2D/D2H DMA, allocation latency, kernel launch latency, and OpenGL 4.6 (`gl3d`).
+- `./scripts/heterogeneous_4vm_showcase.sh` — Runs 4 distinct real GPU workloads concurrently across `vm1..vm4` (CUDA 3D Raytracer + cuBLAS, Chrome WebGL 2.0, Vulkan 1.4.303 + OpenGL 4.6, NVENC 13.0 + 3-Process CUDA + 128 MiB PCIe DMA) and captures 1280×720 PNGs + host fault audit.
 
 ### Apples-to-Apples Performance on RTX 3090 (`0000:c6:00.0`, same `vm1.qcow2` & binaries)
 
-| Benchmark | Direct VFIO Passthrough (No vGPU) | `vgpu_rs` 1-VM (`pci-4g`) | 1-VM % of Bare-VFIO | `vgpu_rs` 2-VM Concurrent (Aggregate) |
+| Benchmark | Direct VFIO Passthrough | `vgpu_rs` V1 (Initial) | `vgpu_rs` V11 (Hardened, 1-VM) | V11 vs Bare-VFIO |
 | :--- | :---: | :---: | :---: | :---: |
-| **Sustained GDDR6X Bandwidth (`800×512 MiB`)** | `838.3 GB/s` | **`842.2 GB/s`** | **100.5%** | `687.0 GB/s` (`268.0 + 419.0`) |
-| **Sustained cuBLAS FP32 SGEMM (`200×4096³`)** | `25.51 TFLOP/s` | **`25.50 TFLOP/s`** | **99.96%** | **`25.57 TFLOP/s`** (`12.72 + 12.85`, 50/50 fair) |
-| **Sustained cuBLAS FP16 Tensor Core (`800×4096³`)** | `136.37 TFLOP/s` | **`136.54 TFLOP/s`** | **100.1%** | **`130.52 TFLOP/s`** (`65.15 + 65.37`, 50/50 fair) |
-| **OpenGL 4.6 Tiny-Draw (`gl3d`, 30 frames)** | `33,570 FPS` (`0.001s`) | **`1,642.5 FPS`** (`0.018s`) | ~0.57 ms/frame trap | **`1,545.3 FPS`** (`657.0 + 888.3`) |
+| **GDDR6X D2D Bandwidth** | `837.7 GB/s` | `841.6 GB/s` | **`842.2 GB/s`** | **100.5%** |
+| **cuBLAS FP32 SGEMM** | `26.12 TFLOP/s` | `25.80 TFLOP/s` | **`25.98 TFLOP/s`** | **99.5%** |
+| **cuBLAS FP16 Tensor Core** | `137.72 TFLOP/s` | `137.97 TFLOP/s` | **`139.04 TFLOP/s`** | **101.0%** |
+| **Pinned PCIe H2D DMA** | `26.16 GB/s` | `0.44 GB/s` | **`25.56 GB/s`** | **97.7%** (58× vs V1) |
+| **Pinned PCIe D2H DMA** | `26.29 GB/s` | `0.43 GB/s` | **`26.36 GB/s`** | **100.2%** (61× vs V1) |
+| **64 MiB `cudaMalloc` + Map** | `1.48 ms` | `276.94 ms` | **`3.94 ms`** | **2.7×** (70× faster vs V1) |
+| **Kernel Launch Batch (1k)** | `2.71 us` | `148.81 us` | **`62.42 us`** | VFIO doorbell VM-exit floor |
+| **OpenGL 4.6 Tiny-Draw (`gl3d`)** | `28,966 FPS` | `1,615 FPS` | **`19,050 FPS`** | **65.8%** (11.8× vs V1) |
 
-> **Why compute & bandwidth match bare VFIO (~100%):** A lock-free 65,536-bit page-table Bloom filter (`pt_page_bloom`) in `kmod/vgpu_rs_mdev.c` ensures unchanged compute/3D doorbells bypass redundant PRAMIN page-table walks and global MMU flushes in `< 100 ns`, while VRAM accesses execute directly on physical GDDR6X with zero shadowing. Tiny-draw graphics (`gl3d`) incurs per-frame BAR1/doorbell VM-exits (~0.57 ms/frame), leaving direct BAR1 EPT `mmap` as a clear Phase C graphics optimization path.
+> **Why compute, Tensor Cores, bandwidth & PCIe DMA match bare VFIO (~100%):** A lock-free 65,536-bit page-table Bloom filter (`pt_page_bloom`), contiguous 2 MiB host DMA runs for guest sysmem (`pin_run`), pre-applied sysmem→VRAM page-table updates, and WC-fenced PRAMIN access ensure unchanged compute/3D doorbells bypass redundant PRAMIN walks and MMU flushes while VRAM and PCIe DMA run directly on physical RTX 3090 hardware with zero shadowing.
 
 ---
 

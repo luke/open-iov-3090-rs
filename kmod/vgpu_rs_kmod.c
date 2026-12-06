@@ -779,23 +779,44 @@ void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		return;
 
 	/* Bound pramin_lock hold to at most 4 KiB per acquire so large copies
-	 * never disable host IRQs for extended durations (Astra #25). */
+	 * never disable host IRQs for extended durations (Astra #25).
+	 * Cache the 1 MiB BAR0 PRAMIN window register under pramin_lock to avoid
+	 * redundant PCIe BAR0_WINDOW write+readback stalls on nearby accesses, and
+	 * use 64-bit readq/writeq on aligned runs to halve PCIe transactions. */
 	while (done < len) {
 		unsigned long flags;
 		u64 addr = phys_fb_off + done;
-		u64 win_base = addr & ~0xffffULL;
+		u64 win_base = addr & ~0xfffffULL;
 		u32 win_off = (u32)(addr - win_base);
+		u32 win_off_start = win_off;
 		u32 reg_val = (u32)(win_base >> 16);
 		size_t win_avail = 0x100000u - win_off;
 		size_t chunk = min_t(size_t, len - done, min_t(size_t, win_avail, 4096u));
 		size_t remain = chunk;
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
-		writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
-		(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+			mb();
+			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			rmb();
+			d->pramin_win_cur = reg_val;
+			d->pramin_win_valid = true;
+		}
 
 		while (remain > 0) {
-			if (remain >= 4 && (win_off & 3u) == 0) {
+			if (remain >= 8 && (win_off & 7u) == 0) {
+				if (write) {
+					u64 v = get_unaligned_le64(p + done);
+					writeq(v, d->pramin_wc + win_off);
+				} else {
+					u64 v = readq(d->pramin_wc + win_off);
+					put_unaligned_le64(v, p + done);
+				}
+				done += 8;
+				win_off += 8;
+				remain -= 8;
+			} else if (remain >= 4 && (win_off & 3u) == 0) {
 				if (write) {
 					u32 v = get_unaligned_le32(p + done);
 					writel(v, d->pramin_wc + win_off);
@@ -824,8 +845,13 @@ void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			}
 		}
 		if (write) {
-			wmb();
-			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			/* Full mfence (mb) before WC readback prevents x86_64 load/store
+			 * reordering; rmb after ensures PCIe posted writes land in GA102
+			 * PRAMIN before pramin_lock drops (Astra T3 #10). */
+			u32 flush_off = (win_off_start + (u32)chunk - 1u) & ~3u;
+			mb();
+			(void)readl(d->pramin_wc + flush_off);
+			rmb();
 		}
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
 	}
@@ -838,7 +864,8 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	u64 done = 0;
 	u32 first_dw = 0xdeadbeefu, last_dw = 0xdeadbeefu;
 
-	if (!d || !d->bar0_lo || !d->pramin_wc || len == 0 || (len & 3u))
+	if (!d || !d->bar0_lo || !d->pramin_wc || len == 0 ||
+	    (phys_fb_off & 3u) || (len & 3u))
 		return -EINVAL;
 	if (phys_fb_off + len < phys_fb_off)
 		return -EINVAL;
@@ -848,18 +875,25 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	while (done < len) {
 		unsigned long flags;
 		u64 addr = phys_fb_off + done;
-		u64 win_base = addr & ~0xffffULL;
+		u64 win_base = addr & ~0xfffffULL;
 		u32 win_off = (u32)(addr - win_base);
 		u32 reg_val = (u32)(win_base >> 16);
 		u64 win_avail = 0x100000ULL - win_off;
 		u32 chunk = (u32)min_t(u64, len - done, min_t(u64, win_avail, 65536ULL));
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
-		writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
-		(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+			mb();
+			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			rmb();
+			d->pramin_win_cur = reg_val;
+			d->pramin_win_valid = true;
+		}
 		memset_io(d->pramin_wc + win_off, 0, chunk);
-		wmb();
-		(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		mb();
+		(void)readl(d->pramin_wc + ((win_off + chunk - 1u) & ~3u));
+		rmb();
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
 
 		done += chunk;

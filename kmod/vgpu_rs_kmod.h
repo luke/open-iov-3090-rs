@@ -116,6 +116,8 @@ struct vgpu_rs_dev {
 	struct mutex heap_lock;
 	struct mutex mmu_inv_lock;
 	spinlock_t pramin_lock;
+	u32 pramin_win_cur;
+	bool pramin_win_valid;
 	u8 *rpc_tx_buf;
 	u8 *rpc_rx_buf;
 	struct vgpu_gsp_static_info static_info;
@@ -139,6 +141,7 @@ struct vgpu_rs_dev {
 	struct mutex mdev_lock;
 	struct list_head mdev_list;
 	u32 next_vm_id;
+	unsigned long vm_id_bitmap; /* recycled VM IDs 1..15 (bits 0..14) */
 	u64 next_generation;
 };
 

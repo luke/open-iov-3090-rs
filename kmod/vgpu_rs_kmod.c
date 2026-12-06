@@ -30,7 +30,8 @@
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
 
-#include "vgpu_rs.h"
+#include <linux/unaligned.h>
+#include "vgpu_rs_kmod.h"
 
 static char *bdf = "";
 module_param(bdf, charp, 0444);
@@ -44,18 +45,8 @@ static bool boot_gsp;
 module_param(boot_gsp, bool, 0444);
 MODULE_PARM_DESC(boot_gsp, "Boot real GA102 570.144 GSP-RM to INIT_DONE (default 0: read-only M3.0 probe)");
 
-#define VGPU_PAGE_SIZE          0x1000u
-#define VGPU_QUEUE_PTE_COUNT    129u
-#define VGPU_QUEUE_CMD_PAGE     1u
-#define VGPU_QUEUE_STAT_PAGE    65u
-#define VGPU_QUEUE_CMD_SIZE     0x40000u
-#define VGPU_QUEUE_STAT_SIZE    0x40000u
-#define VGPU_LOG_PAGES          16u
-#define VGPU_RADIX3_CHUNK_PAGES 256u
-#define VGPU_RADIX3_MAX_CHUNKS  128u
-#define VGPU_PROM_MAX_BYTES     0x100000u
-#define VGPU_RX_BUF_SIZE        (16u * VGPU_PAGE_SIZE)
-
+#define REG_PBUS_BAR0_WINDOW    0x00001700u
+#define REG_PRAMIN_BASE         0x00700000u
 #define REG_LOCAL_MEMORY_RANGE  0x00100ce0u
 #define REG_USABLE_FB_SIZE_MB   0x001183a4u
 #define REG_GFW_BOOT_PROGRESS   0x00118234u
@@ -65,96 +56,6 @@ MODULE_PARM_DESC(boot_gsp, "Boot real GA102 570.144 GSP-RM to INIT_DONE (default
 #define REG_WPR2_ADDR_LO        0x001fa824u
 #define REG_WPR2_ADDR_HI        0x001fa828u
 #define REG_GSP_RISCV_CPUCTL    0x00111388u
-
-struct dma_chunk {
-	void *va;
-	dma_addr_t dma;
-	void **page_va;
-	dma_addr_t *page_dma;
-	u32 pages;
-};
-
-struct radix3_buf {
-	struct dma_chunk table;
-	struct dma_chunk chunks[VGPU_RADIX3_MAX_CHUNKS];
-	u32 nr_chunks;
-	u32 data_pages;
-	u32 l2_pages;
-};
-
-struct msgq_tx_hdr {
-	__le32 version;
-	__le32 size;
-	__le32 msg_size;
-	__le32 msg_count;
-	__le32 write_ptr;
-	__le32 flags;
-	__le32 rx_hdr_off;
-	__le32 entry_off;
-};
-
-struct vgpu_rs_dev {
-	struct pci_dev *pdev;
-	struct pci_dev *bridge;
-	struct pci_dev *sibling;
-	void __iomem *bar0;
-	struct vgpu_host_boot boot;
-	bool region_req;
-	bool dev_enabled;
-	bool pm_locked;
-	bool gsp_booted;
-	bool boot_leaked;
-
-	/* M3.1 DMA staging buffers */
-	struct dma_chunk wpr_meta;
-	struct dma_chunk libos_args;
-	struct dma_chunk gsp_args;
-	struct dma_chunk fmc;
-	struct dma_chunk signature;
-	struct dma_chunk login;
-	struct dma_chunk logrm;
-	struct dma_chunk queue;
-	struct radix3_buf radix3;
-
-	/* Staged HS ucode buffers (kept for clean teardown) */
-	void *fwsec_frts_va;
-	dma_addr_t fwsec_frts_dma;
-	u32 fwsec_frts_size;
-	struct vgpu_brom_params fwsec_frts_brom;
-
-	void *fwsec_sb_va;
-	dma_addr_t fwsec_sb_dma;
-	u32 fwsec_sb_size;
-	struct vgpu_brom_params fwsec_sb_brom;
-
-	void *booter_load_va;
-	dma_addr_t booter_load_dma;
-	u32 booter_load_size;
-	struct vgpu_brom_params booter_load_brom;
-
-	void *booter_unload_va;
-	dma_addr_t booter_unload_dma;
-	u32 booter_unload_size;
-	struct vgpu_brom_params booter_unload_brom;
-
-	/* Status queue cursor */
-	bool stat_linked;
-	u32 stat_msg_count;
-	u32 stat_entry_off;
-	u32 stat_rp;
-
-	/* M4 host RM client & Verus-verified FbHeap */
-	u8 *rpc_tx_buf;
-	u8 *rpc_rx_buf;
-	struct vgpu_gsp_static_info static_info;
-	struct vgpu_fb_region_info fb_regions;
-	struct vgpu_fbheap *fbheap;
-	u32 host_client;
-	u32 host_device;
-	u32 host_subdevice;
-	struct vgpu_slice_handle demo_slices[2];
-	u32 demo_slice_count;
-};
 
 static struct vgpu_rs_dev *g_dev;
 
@@ -370,22 +271,35 @@ static int queue_init(struct pci_dev *pdev, struct dma_chunk *q)
  * Rust FFI callbacks: MMIO, Clock, GSP Queue
  * ------------------------------------------------------------------------- */
 
+static void __iomem *kmod_bar0_ptr(struct vgpu_rs_dev *d, u32 off)
+{
+	if (!d || off >= 0x01000000u)
+		return NULL;
+	if (off < REG_PRAMIN_BASE)
+		return d->bar0_lo ? d->bar0_lo + off : NULL;
+	if (off < REG_PRAMIN_BASE + 0x100000u)
+		return d->pramin_wc ? d->pramin_wc + (off - REG_PRAMIN_BASE) : NULL;
+	return d->bar0_hi ? d->bar0_hi + (off - (REG_PRAMIN_BASE + 0x100000u)) : NULL;
+}
+
 static uint32_t kmod_mmio_read32(void *ctx, uint32_t off)
 {
 	struct vgpu_rs_dev *d = ctx;
+	void __iomem *p = kmod_bar0_ptr(d, off);
 
-	if (!d || !d->bar0 || off >= 0x01000000u || (off & 3u))
+	if (!p || (off & 3u))
 		return 0xbadf0000u;
-	return ioread32(d->bar0 + off);
+	return ioread32(p);
 }
 
 static void kmod_mmio_write32(void *ctx, uint32_t off, uint32_t val)
 {
 	struct vgpu_rs_dev *d = ctx;
+	void __iomem *p = kmod_bar0_ptr(d, off);
 
-	if (!d || !d->bar0 || off >= 0x01000000u || (off & 3u))
+	if (!p || (off & 3u))
 		return;
-	iowrite32(val, d->bar0 + off);
+	iowrite32(val, p);
 }
 
 static uint64_t kmod_wall_time_ns(void *ctx)
@@ -537,6 +451,30 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 		new_rp -= d->stat_msg_count;
 	d->stat_rp = new_rp;
 	publish_status_read_ptr(d, new_rp);
+
+	/* Log GSP async error events (skip noisy fn=4128 NOCAT telemetry) */
+	if (elem_count >= 1u) {
+		u32 ev_fn = le32_to_cpu(*(const __le32 *)(out + 0x3c));
+		u32 ev_len = le32_to_cpu(*(const __le32 *)(out + 0x40));
+		if (ev_fn >= 4096u && ev_fn != 4128u) {
+			u32 w0 = le32_to_cpu(*(const __le32 *)(out + 0x50));
+			u32 w1 = le32_to_cpu(*(const __le32 *)(out + 0x54));
+			u32 w2 = le32_to_cpu(*(const __le32 *)(out + 0x58));
+			u32 w3 = le32_to_cpu(*(const __le32 *)(out + 0x5c));
+			char sbuf[180];
+			size_t slen = 0, off;
+			for (off = 0x50; off < (size_t)elem_count * VGPU_PAGE_SIZE && off < 0x1a0 && slen < sizeof(sbuf) - 1; off++) {
+				u8 c = out[off];
+				if (c >= 0x20 && c < 0x7f)
+					sbuf[slen++] = (char)c;
+				else if (slen > 0 && sbuf[slen - 1] != ' ')
+					sbuf[slen++] = ' ';
+			}
+			sbuf[slen] = '\0';
+			pr_warn("vgpu_rs: GSP_EVENT fn=%u(0x%x) len=%u w=[0x%x,0x%x,0x%x,0x%x] txt='%s'\n",
+				ev_fn, ev_fn, ev_len, w0, w1, w2, w3, sbuf);
+		}
+	}
 
 	return (ptrdiff_t)((size_t)elem_count * VGPU_PAGE_SIZE);
 }
@@ -746,6 +684,14 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 
 	kvfree(d->fbheap);
 	d->fbheap = NULL;
+	kvfree(d->hmap);
+	d->hmap = NULL;
+	kvfree(d->tmap);
+	d->tmap = NULL;
+	vfree(d->vbios_rom);
+	d->vbios_rom = NULL;
+	kvfree(d->static_info_raw);
+	d->static_info_raw = NULL;
 	kvfree(d->rpc_tx_buf);
 	d->rpc_tx_buf = NULL;
 	kvfree(d->rpc_rx_buf);
@@ -809,6 +755,213 @@ static int stage_booter_dma(struct vgpu_rs_dev *d, const struct firmware *fw,
 	return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Exported host GPU helpers for vgpu_rs_mdev.c
+ * ------------------------------------------------------------------------- */
+
+u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off)
+{
+	return kmod_mmio_read32(d, off);
+}
+
+void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val)
+{
+	kmod_mmio_write32(d, off, val);
+}
+
+void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
+			  void *buf, size_t len, bool write)
+{
+	u8 *p = buf;
+	size_t done = 0;
+
+	if (!d || !d->bar0_lo || !d->pramin_wc || !buf || len == 0)
+		return;
+
+	/* Bound pramin_lock hold to at most 4 KiB per acquire so large copies
+	 * never disable host IRQs for extended durations (Astra #25). */
+	while (done < len) {
+		unsigned long flags;
+		u64 addr = phys_fb_off + done;
+		u64 win_base = addr & ~0xffffULL;
+		u32 win_off = (u32)(addr - win_base);
+		u32 reg_val = (u32)(win_base >> 16);
+		size_t win_avail = 0x100000u - win_off;
+		size_t chunk = min_t(size_t, len - done, min_t(size_t, win_avail, 4096u));
+		size_t remain = chunk;
+
+		spin_lock_irqsave(&d->pramin_lock, flags);
+		writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+
+		while (remain > 0) {
+			if (remain >= 4 && (win_off & 3u) == 0) {
+				if (write) {
+					u32 v = get_unaligned_le32(p + done);
+					writel(v, d->pramin_wc + win_off);
+				} else {
+					u32 v = readl(d->pramin_wc + win_off);
+					put_unaligned_le32(v, p + done);
+				}
+				done += 4;
+				win_off += 4;
+				remain -= 4;
+			} else {
+				u32 aligned = win_off & ~3u;
+				u32 shift = (win_off & 3u) * 8u;
+				u32 cur = readl(d->pramin_wc + aligned);
+
+				if (write) {
+					cur = (cur & ~(0xffu << shift)) |
+					      ((u32)p[done] << shift);
+					writel(cur, d->pramin_wc + aligned);
+				} else {
+					p[done] = (u8)((cur >> shift) & 0xffu);
+				}
+				done += 1;
+				win_off += 1;
+				remain -= 1;
+			}
+		}
+		if (write) {
+			wmb();
+			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		}
+		spin_unlock_irqrestore(&d->pramin_lock, flags);
+	}
+}
+
+/* Real physical VRAM zero-fill over PRAMIN WC window + hardware readback verification.
+ * Used before marking FbHeap blocks FreeClean at boot and on slice release (Astra #1). */
+int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
+{
+	u64 done = 0;
+	u32 first_dw = 0xdeadbeefu, last_dw = 0xdeadbeefu;
+
+	if (!d || !d->bar0_lo || !d->pramin_wc || len == 0 || (len & 3u))
+		return -EINVAL;
+	if (phys_fb_off + len < phys_fb_off)
+		return -EINVAL;
+	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
+		return -ERANGE;
+
+	while (done < len) {
+		unsigned long flags;
+		u64 addr = phys_fb_off + done;
+		u64 win_base = addr & ~0xffffULL;
+		u32 win_off = (u32)(addr - win_base);
+		u32 reg_val = (u32)(win_base >> 16);
+		u64 win_avail = 0x100000ULL - win_off;
+		u32 chunk = (u32)min_t(u64, len - done, min_t(u64, win_avail, 65536ULL));
+
+		spin_lock_irqsave(&d->pramin_lock, flags);
+		writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		memset_io(d->pramin_wc + win_off, 0, chunk);
+		wmb();
+		(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		spin_unlock_irqrestore(&d->pramin_lock, flags);
+
+		done += chunk;
+		if ((done & 0xfffffULL) == 0)
+			cond_resched();
+	}
+
+	/* Verify hardware completion via MMIO readback of first and last dwords. */
+	vgpu_rs_phys_vram_rw(d, phys_fb_off, &first_dw, sizeof(first_dw), false);
+	vgpu_rs_phys_vram_rw(d, phys_fb_off + len - 4ULL, &last_dw, sizeof(last_dw), false);
+	if (first_dw != 0u || last_dw != 0u) {
+		pr_err("vgpu_rs: physical VRAM scrub verify FAILED [0x%llx..0x%llx) first=0x%08x last=0x%08x\n",
+		       phys_fb_off, phys_fb_off + len, first_dw, last_dw);
+		return -EIO;
+	}
+	return 0;
+}
+
+int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
+			 const void *req, size_t req_len,
+			 u32 *out_rpc_result,
+			 void *out_reply, size_t out_cap,
+			 size_t *out_reply_len)
+{
+	struct vgpu_mmio_ops mmio = {
+		.ctx = d,
+		.read32 = kmod_mmio_read32,
+		.write32 = kmod_mmio_write32,
+	};
+	struct vgpu_clock_ops clk = {
+		.ctx = d,
+		.wall_time_ns = kmod_wall_time_ns,
+		.mono_us = kmod_mono_us,
+		.delay_us = kmod_delay_us,
+	};
+	struct vgpu_queue_ops qops = {
+		.ctx = d,
+		.submit = kmod_queue_submit,
+		.poll_status = kmod_queue_poll_status,
+	};
+	uint32_t res = 0;
+	size_t rlen = 0;
+	int32_t rc;
+
+	if (!d || !d->gsp_booted || !d->rpc_tx_buf || !d->rpc_rx_buf)
+		return -ENODEV;
+
+	mutex_lock(&d->rpc_lock);
+	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
+			     function, req, req_len,
+			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+			     d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+			     &res, &rlen);
+	if (rc == VGPU_OK) {
+		if (out_rpc_result)
+			*out_rpc_result = res;
+		if (out_reply && out_cap > 0 && rlen > 0) {
+			size_t copy_n = min_t(size_t, rlen, out_cap);
+			memcpy(out_reply, d->rpc_rx_buf + 0x50u, copy_n);
+			rlen = copy_n;
+		}
+		if (out_reply_len)
+			*out_reply_len = rlen;
+	}
+	mutex_unlock(&d->rpc_lock);
+	return rc;
+}
+
+int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
+			      u32 h_dev, u32 h_subdev)
+{
+	struct vgpu_mmio_ops mmio = { .ctx = d, .read32 = kmod_mmio_read32, .write32 = kmod_mmio_write32 };
+	struct vgpu_clock_ops clk = { .ctx = d, .wall_time_ns = kmod_wall_time_ns, .mono_us = kmod_mono_us, .delay_us = kmod_delay_us };
+	struct vgpu_queue_ops qops = { .ctx = d, .submit = kmod_queue_submit, .poll_status = kmod_queue_poll_status };
+	int rc;
+
+	mutex_lock(&d->rpc_lock);
+	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
+				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				       h_client, h_dev, h_subdev);
+	mutex_unlock(&d->rpc_lock);
+	return rc;
+}
+
+int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
+			     u32 h_parent, u32 h_object)
+{
+	struct vgpu_mmio_ops mmio = { .ctx = d, .read32 = kmod_mmio_read32, .write32 = kmod_mmio_write32 };
+	struct vgpu_clock_ops clk = { .ctx = d, .wall_time_ns = kmod_wall_time_ns, .mono_us = kmod_mono_us, .delay_us = kmod_delay_us };
+	struct vgpu_queue_ops qops = { .ctx = d, .submit = kmod_queue_submit, .poll_status = kmod_queue_poll_status };
+	int rc;
+
+	mutex_lock(&d->rpc_lock);
+	rc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
+				 d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				 d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				 h_root, h_parent, h_object);
+	mutex_unlock(&d->rpc_lock);
+	return rc;
+}
+
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 {
 	struct vgpu_mmio_ops mmio = {
@@ -833,14 +986,6 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	if (!d || !d->gsp_booted)
 		return 0;
 
-	/* Release demo slices and free host RM root client BEFORE fn 47 suspend! */
-	if (d->fbheap) {
-		u32 i;
-
-		for (i = 0; i < d->demo_slice_count; i++)
-			vgpu_fbheap_release_slice(d->fbheap, &d->demo_slices[i], 1);
-		d->demo_slice_count = 0;
-	}
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
 		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
 						  d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -986,7 +1131,8 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		pr_err("vgpu_rs: stage FWSEC-SB failed rc=%d\n", rc);
 		goto out_tmp;
 	}
-	vfree(rom_buf);
+	d->vbios_rom = rom_buf;
+	d->vbios_len = rom_len;
 	rom_buf = NULL;
 
 	/* 4. Stage Booter Load & Booter Unload HS images in DMA coherent memory. */
@@ -1172,6 +1318,23 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		d->static_info.h_internal_device,
 		d->static_info.h_internal_subdevice);
 
+	/* Cache raw fn 65 GspStaticConfigInfo reply for guest GET_GSP_STATIC_INFO patching */
+	d->static_info_raw = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (d->static_info_raw) {
+		u32 rres = 0;
+		size_t rlen = 0;
+		u8 *zreq = kvzalloc(4096, GFP_KERNEL);
+		if (zreq) {
+			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, 1656u, &rres,
+						 d->static_info_raw, VGPU_RX_BUF_SIZE - 0x100u,
+						 &rlen) == VGPU_OK && rres == 0) {
+				d->static_info_raw_len = rlen;
+				pr_info("vgpu_rs: M6 cached raw GspStaticConfigInfo (%zu B)\n", rlen);
+			}
+			kvfree(zreq);
+		}
+	}
+
 	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
 				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
@@ -1201,79 +1364,152 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 					    d->static_info.h_internal_subdevice,
 					    &d->fb_regions);
 	}
-	if (rc != VGPU_OK) {
-		pr_warn("vgpu_rs: M4 vgpu_rm_get_fb_regions rc=%d (continuing with static_info + WPR bounds)\n",
-			rc);
+	if (rc != VGPU_OK || d->fb_regions.num_regions == 0) {
+		/* Parse fbRegionInfoParams directly from validated fn=65 GspStaticConfigInfo
+		 * snapshot (offset 344: u32 numFBRegions + pad + up to 16 * 48B entries). */
 		memset(&d->fb_regions, 0, sizeof(d->fb_regions));
+		if (d->static_info_raw && d->static_info_raw_len >= 344u + 776u) {
+			u32 num = get_unaligned_le32(d->static_info_raw + 344u);
+			u32 r;
+			if (num > 16u)
+				num = 16u;
+			d->fb_regions.num_regions = num;
+			for (r = 0; r < num; r++) {
+				const u8 *e = d->static_info_raw + 344u + 8u + (size_t)r * 48u;
+				d->fb_regions.regions[r].base = get_unaligned_le64(e + 0);
+				d->fb_regions.regions[r].limit = get_unaligned_le64(e + 8);
+				d->fb_regions.regions[r].reserved = get_unaligned_le64(e + 16);
+				d->fb_regions.regions[r].support_compressed = e[28];
+				d->fb_regions.regions[r].support_iso = e[29];
+				d->fb_regions.regions[r].is_protected = e[30];
+			}
+		}
+	}
+	if (d->fb_regions.num_regions == 0) {
+		pr_err("vgpu_rs: M4 FB region discovery returned 0 regions — refusing unsafe VRAM admission\n");
+		rc = -EIO;
+		goto err_hw;
 	}
 	pr_info("vgpu_rs: M4 FB regions (%u entries):\n", d->fb_regions.num_regions);
 	{
 		u32 r;
-		u64 usable_top = wpr.non_wpr_heap_offset & ~((2ULL << 20) - 1ULL);
-		u64 usable_base = 2ULL << 20;
-		u64 usable_size = usable_top > usable_base ? usable_top - usable_base : 0;
-		struct vgpu_scrub_ticket t0, t1;
-		uint64_t f0 = 0, f1 = 0;
+		u64 wpr_top = wpr.non_wpr_heap_offset & ~((2ULL << 20) - 1ULL);
+		u64 usable_base = 0;
+		u64 usable_size = 0;
+		struct vgpu_scrub_ticket t0;
+		uint64_t f0 = 0;
 
 		for (r = 0; r < d->fb_regions.num_regions; r++) {
 			const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
+			u64 reg_end = (reg->limit < U64_MAX) ? reg->limit + 1ULL : reg->limit;
 
 			pr_info("vgpu_rs:   region[%u]: [0x%llx..0x%llx] rsvd=0x%llx prot=%u comp=%u\n",
 				r, reg->base, reg->limit, reg->reserved,
 				reg->is_protected, reg->support_compressed);
+
+			/* Pick the largest positively discovered non-protected usable region below WPR */
+			if (!reg->is_protected && reg_end > reg->base) {
+				u64 cand_base = max_t(u64, reg->base, 2ULL << 20);
+				u64 cand_end = min_t(u64, reg_end, wpr_top);
+				cand_base = ALIGN(cand_base, 2ULL << 20);
+				cand_end &= ~((2ULL << 20) - 1ULL);
+				if (cand_end > cand_base && (cand_end - cand_base) > usable_size) {
+					usable_base = cand_base;
+					usable_size = cand_end - cand_base;
+				}
+			}
+		}
+		if (usable_size == 0) {
+			pr_err("vgpu_rs: M4 no usable non-protected FB region below WPR 0x%llx\n",
+			       wpr_top);
+			rc = -ENOMEM;
+			goto err_hw;
 		}
 
+		d->fb_bytes = fb_bytes;
+		d->usable_base = usable_base;
+		d->usable_size = usable_size;
+
 		d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
-		if (!d->fbheap) {
+		d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
+		d->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
+		if (!d->fbheap || !d->hmap || !d->tmap) {
 			rc = -ENOMEM;
 			goto err_hw;
 		}
 		rc = vgpu_fbheap_init(d->fbheap);
+		if (rc == VGPU_OK)
+			rc = vgpu_handlemap_init(d->hmap);
+		if (rc == VGPU_OK)
+			rc = vgpu_tokenmap_init(d->tmap);
 		if (rc != VGPU_OK)
 			goto err_hw;
-		/* Record top WPR/non-WPR carveout as RM reserved. */
+		/* Record top WPR/non-WPR carveout AND every protected/reserved FB region as RM reserved (Astra #15). */
 		rc = vgpu_fbheap_note_rm_alloc(d->fbheap, wpr.non_wpr_heap_offset,
 					       fb_bytes - wpr.non_wpr_heap_offset);
 		if (rc != VGPU_OK)
 			goto err_hw;
+		for (r = 0; r < d->fb_regions.num_regions; r++) {
+			const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
+			u64 reg_end = (reg->limit < U64_MAX) ? reg->limit + 1ULL : reg->limit;
+			if (reg->is_protected && reg_end > reg->base && reg->base < fb_bytes) {
+				u64 rlen = min_t(u64, reg_end, fb_bytes) - reg->base;
+				if (rlen > 0) {
+					rc = vgpu_fbheap_note_rm_alloc(d->fbheap, reg->base, rlen);
+					if (rc != VGPU_OK)
+						goto err_hw;
+				}
+			}
+		}
 		rc = vgpu_fbheap_build(d->fbheap, d->static_info.fb_length,
 				       usable_base, usable_size);
 		if (rc != VGPU_OK) {
 			pr_err("vgpu_rs: M4 vgpu_fbheap_build FAILED rc=%d\n", rc);
 			goto err_hw;
 		}
-		/* Scrub and allocate two disjoint 4 GiB VRAM slices (2048 x 2 MiB blocks each). */
-		rc = vgpu_fbheap_scrub_begin(d->fbheap, 1, 2048, &t0);
-		if (rc == VGPU_OK)
-			rc = vgpu_fbheap_scrub_submit(d->fbheap, &t0, &f0);
-		if (rc == VGPU_OK)
-			rc = vgpu_fbheap_scrub_done(d->fbheap, &t0, f0, 1, 1);
-		if (rc == VGPU_OK)
-			rc = vgpu_fbheap_scrub_begin(d->fbheap, 2049, 2048, &t1);
-		if (rc == VGPU_OK)
-			rc = vgpu_fbheap_scrub_submit(d->fbheap, &t1, &f1);
-		if (rc == VGPU_OK)
-			rc = vgpu_fbheap_scrub_done(d->fbheap, &t1, f1, 1, 1);
-		if (rc != VGPU_OK) {
-			pr_err("vgpu_rs: M4 FbHeap scrub transitions FAILED rc=%d\n", rc);
-			goto err_hw;
+		/* Physically zero-fill and verify all usable VRAM blocks before marking FreeClean (Astra #1). */
+		{
+			u32 first = (u32)(usable_base >> 21);
+			u32 rem = (u32)(usable_size >> 21);
+			u32 scrubbed = 0;
+			ktime_t t_start = ktime_get();
+
+			while (rem > 0) {
+				u32 batch = min_t(u32, rem, 2048u);
+				u64 phys_off = (u64)first << 21;
+				u64 byte_len = (u64)batch << 21;
+				int zrc;
+
+				rc = vgpu_fbheap_scrub_begin(d->fbheap, first, batch, &t0);
+				if (rc == VGPU_OK)
+					rc = vgpu_fbheap_scrub_submit(d->fbheap, &t0, &f0);
+				if (rc != VGPU_OK) {
+					pr_err("vgpu_rs: M4 FbHeap scrub begin/submit first=%u cnt=%u FAILED rc=%d\n",
+					       first, batch, rc);
+					goto err_hw;
+				}
+				zrc = vgpu_rs_phys_vram_zero(d, phys_off, byte_len);
+				rc = vgpu_fbheap_scrub_done(d->fbheap, &t0, f0,
+							    zrc == 0 ? 1 : 0,
+							    zrc == 0 ? 1 : 0);
+				if (zrc != 0 || rc != VGPU_OK) {
+					pr_err("vgpu_rs: M4 FbHeap physical scrub chunk first=%u cnt=%u FAILED zrc=%d rc=%d\n",
+					       first, batch, zrc, rc);
+					rc = zrc ? zrc : rc;
+					goto err_hw;
+				}
+				first += batch;
+				rem -= batch;
+				scrubbed += batch;
+			}
+			pr_info("vgpu_rs: M4 VERUS FbHeap READY: usable=%llu MiB (%u physically-zeroed 2 MiB blocks in %lld ms)\n",
+				usable_size >> 20, scrubbed,
+				ktime_ms_delta(ktime_get(), t_start));
 		}
-		rc = vgpu_fbheap_alloc_slice(d->fbheap, 1, 1, 4ULL << 30, &d->demo_slices[0]);
-		if (rc == VGPU_OK)
-			rc = vgpu_fbheap_alloc_slice(d->fbheap, 2, 1, 4ULL << 30, &d->demo_slices[1]);
-		if (rc != VGPU_OK) {
-			pr_err("vgpu_rs: M4 FbHeap alloc_slice FAILED rc=%d\n", rc);
+		/* Register M6 VFIO-mdev parent on 0000:81:00.0 */
+		rc = vgpu_rs_mdev_init(d);
+		if (rc)
 			goto err_hw;
-		}
-		d->demo_slice_count = 2;
-		pr_info("vgpu_rs: M4 VERUS FbHeap PASS: usable=%llu MiB | VM1 slice=[0x%llx..0x%llx) (%llu MiB) | VM2 slice=[0x%llx..0x%llx) (%llu MiB)\n",
-			usable_size >> 20,
-			d->demo_slices[0].base,
-			d->demo_slices[0].base + d->demo_slices[0].size,
-			d->demo_slices[0].size >> 20,
-			d->demo_slices[1].base,
-			d->demo_slices[1].base + d->demo_slices[1].size,
-			d->demo_slices[1].size >> 20);
 	}
 	return 0;
 
@@ -1351,9 +1587,23 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		return rc;
 	d->region_req = true;
 
-	d->bar0 = pci_ioremap_bar(d->pdev, 0);
-	if (!d->bar0)
-		return -ENOMEM;
+	{
+		resource_size_t bar0_phys = pci_resource_start(d->pdev, 0);
+		resource_size_t bar0_len = pci_resource_len(d->pdev, 0);
+
+		if (bar0_len < 0x01000000u) {
+			pr_err("vgpu_rs: unexpected BAR0 length 0x%llx\n", (u64)bar0_len);
+			return -EINVAL;
+		}
+		d->bar0_lo = ioremap(bar0_phys, REG_PRAMIN_BASE);
+		d->pramin_wc = ioremap_wc(bar0_phys + REG_PRAMIN_BASE, 0x100000u);
+		if (!d->pramin_wc)
+			d->pramin_wc = ioremap(bar0_phys + REG_PRAMIN_BASE, 0x100000u);
+		d->bar0_hi = ioremap(bar0_phys + REG_PRAMIN_BASE + 0x100000u,
+				     bar0_len - (REG_PRAMIN_BASE + 0x100000u));
+		if (!d->bar0_lo || !d->pramin_wc || !d->bar0_hi)
+			return -ENOMEM;
+	}
 
 	/* Rule #2: check clean board via Rust FSM BEFORE pci_set_master(). */
 	rc = vgpu_boot_init(&d->boot);
@@ -1422,10 +1672,15 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
+	vgpu_rs_mdev_exit(d);
 	run_teardown_if_needed(d);
 	free_boot_staging(d);
-	if (d->bar0)
-		iounmap(d->bar0);
+	if (d->bar0_hi)
+		iounmap(d->bar0_hi);
+	if (d->pramin_wc)
+		iounmap(d->pramin_wc);
+	if (d->bar0_lo)
+		iounmap(d->bar0_lo);
 	if (d->region_req)
 		pci_release_region(d->pdev, 0);
 	if (d->dev_enabled && !d->boot_leaked)
@@ -1460,6 +1715,11 @@ static int __init vgpu_rs_init(void)
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
+
+	mutex_init(&d->rpc_lock);
+	mutex_init(&d->heap_lock);
+	mutex_init(&d->mmu_inv_lock);
+	spin_lock_init(&d->pramin_lock);
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {

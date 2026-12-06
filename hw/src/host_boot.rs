@@ -195,6 +195,11 @@ struct BromExecParams {
     timeout_us: u64,
 }
 
+/// Maximum unrelated status-queue records drained inside a single
+/// [`HostBootFsm::wait_rpc_reply`] wait before failing with timeout (guards
+/// against continuous unrelated traffic or non-advancing clocks).
+const MAX_UNRELATED_RPC_POLLS: u64 = 4_096;
+
 /// Explicit GA102 (`570.144`) host bring-up and teardown state machine.
 #[derive(Debug, Clone)]
 pub struct HostBootFsm {
@@ -208,6 +213,7 @@ pub struct HostBootFsm {
     wpr_layout: Option<WprLayout>,
     sequencer_ops_executed: u32,
     reg_save_area: [u32; SEQ_REG_SAVE_SLOTS],
+    transport_desynced: bool,
 }
 
 impl Default for HostBootFsm {
@@ -231,7 +237,15 @@ impl HostBootFsm {
             wpr_layout: None,
             sequencer_ops_executed: 0,
             reg_save_area: [0u32; SEQ_REG_SAVE_SLOTS],
+            transport_desynced: false,
         }
+    }
+
+    /// Returns `true` if a prior [`Self::wait_rpc_reply`] timed out with an
+    /// in-flight firmware RPC, leaving the transport desynchronized until reset.
+    #[must_use]
+    pub const fn is_transport_desynced(&self) -> bool {
+        self.transport_desynced
     }
 
     /// Returns the current FSM state.
@@ -839,6 +853,11 @@ impl HostBootFsm {
                         // EV_OS_ERROR_LOG (0x1006), EV_NOCAT (0x1020), etc.
                     }
                 }
+                let elapsed = clock.mono_us().saturating_sub(start);
+                if elapsed >= INIT_DONE_TIMEOUT_US || waited >= INIT_DONE_TIMEOUT_US {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::Timeout);
+                }
             } else {
                 let elapsed = clock.mono_us().saturating_sub(start);
                 if elapsed >= INIT_DONE_TIMEOUT_US || waited >= INIT_DONE_TIMEOUT_US {
@@ -1091,6 +1110,9 @@ impl HostBootFsm {
     /// Submits a framed host RPC on the GSP command queue using a caller-owned
     /// `tx_buf` (avoiding kernel stack pressure and supporting multi-element
     /// RPCs up to 64 KiB) and rings the GSP queue doorbell (`0x110c00`).
+    ///
+    /// Refuses submission with [`HwError::QuarantineRequired`] if a prior
+    /// [`Self::wait_rpc_reply`] timed out and left the transport desynchronized.
     pub fn submit_rpc_with_buf<M: Mmio, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
@@ -1099,6 +1121,9 @@ impl HostBootFsm {
         payload: &[u8],
         tx_buf: &mut [u8],
     ) -> Result<(), HwError> {
+        if self.transport_desynced {
+            return Err(HwError::QuarantineRequired);
+        }
         let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::BufferTooSmall)?;
         let seq = self.tx_seq;
         let rpc_hdr = RpcHeader::new_tx(function, payload_u32).ok_or(HwError::BufferTooSmall)?;
@@ -1113,16 +1138,25 @@ impl HostBootFsm {
     /// Polls the GSP status queue until a reply matching `expected_fn` arrives
     /// (skipping asynchronous events >= `0x1000`), returning `(rpc_result,
     /// payload_len)` with the decoded payload located at `rx_buf[0x50..0x50 + payload_len]`.
+    ///
+    /// Enforces `timeout_us` on every loop iteration (even under continuous
+    /// unrelated traffic). On timeout, marks `transport_desynced = true` so
+    /// subsequent RPC submissions are rejected until reset/re-initialization,
+    /// preventing a late firmware reply from satisfying a different caller's RPC.
     pub fn wait_rpc_reply<C: Clock, Q: GspQueue>(
-        &self,
+        &mut self,
         clock: &mut C,
         queue: &mut Q,
         expected_fn: u32,
         timeout_us: u64,
         rx_buf: &mut [u8],
     ) -> Result<(u32, usize), HwError> {
+        if self.transport_desynced {
+            return Err(HwError::QuarantineRequired);
+        }
         let start = clock.mono_us();
         let mut waited: u64 = 0;
+        let mut unrelated_polls: u64 = 0;
         loop {
             if let Some(n) = queue.poll_status(rx_buf)? {
                 let raw = rx_buf.get(..n).ok_or(HwError::BadProtocol)?;
@@ -1130,19 +1164,33 @@ impl HostBootFsm {
                 if rpc.function == expected_fn {
                     return Ok((rpc.rpc_result, payload.len()));
                 }
+                unrelated_polls = unrelated_polls.saturating_add(1);
+                let elapsed = clock.mono_us().saturating_sub(start);
+                if elapsed >= timeout_us
+                    || waited >= timeout_us
+                    || unrelated_polls >= MAX_UNRELATED_RPC_POLLS
+                {
+                    self.transport_desynced = true;
+                    return Err(HwError::Timeout);
+                }
             } else {
                 let elapsed = clock.mono_us().saturating_sub(start);
                 if elapsed >= timeout_us || waited >= timeout_us {
+                    self.transport_desynced = true;
                     return Err(HwError::Timeout);
                 }
-                clock.delay_us(5_000);
-                waited = waited.saturating_add(5_000);
+                let step_us: u64 = if waited < 5_000 { 100 } else { 1_000 };
+                clock.delay_us(step_us);
+                waited = waited.saturating_add(step_us);
             }
         }
     }
 
     /// Submits a framed host RPC on the GSP command queue using this FSM's
     /// monotonic `tx_seq` counter and rings the GSP queue doorbell (`0x110c00`).
+    ///
+    /// Refuses submission with [`HwError::QuarantineRequired`] if the transport
+    /// is desynchronized after an earlier RPC timeout.
     pub fn submit_rpc<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
@@ -1151,6 +1199,9 @@ impl HostBootFsm {
         function: u32,
         payload: &[u8],
     ) -> Result<(), HwError> {
+        if self.transport_desynced {
+            return Err(HwError::QuarantineRequired);
+        }
         self.submit_host_rpc(
             mmio,
             clock,
@@ -1824,5 +1875,105 @@ fn write_u64_at(buf: &mut [u8], off: usize, val: u64) {
     };
     if let Some(slot) = buf.get_mut(off..end) {
         slot.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::rpc_codec::{EV_OS_ERROR_LOG, FN_GET_GSP_STATIC_INFO};
+
+    struct FloodQueue {
+        submitted: u32,
+        emitted: u32,
+    }
+
+    impl GspQueue for FloodQueue {
+        fn submit(&mut self, _record: &[u8]) -> Result<(), HwError> {
+            self.submitted = self.submitted.saturating_add(1);
+            Ok(())
+        }
+
+        fn poll_status(&mut self, out: &mut [u8]) -> Result<Option<usize>, HwError> {
+            // Emit endless unrelated async events (EV_OS_ERROR_LOG) so queue is never empty.
+            self.emitted = self.emitted.saturating_add(1);
+            let hdr = RpcHeader::new_tx(EV_OS_ERROR_LOG, 4).ok_or(HwError::BufferTooSmall)?;
+            let n = encode_record(self.emitted, &hdr, &[0u8; 4], out)?;
+            Ok(Some(n))
+        }
+    }
+
+    struct TickingClock {
+        now_us: u64,
+        step_per_read: u64,
+    }
+
+    impl Clock for TickingClock {
+        fn wall_time_ns(&self) -> u64 {
+            0
+        }
+
+        fn mono_us(&self) -> u64 {
+            self.now_us
+        }
+
+        fn delay_us(&mut self, us: u64) {
+            self.now_us = self.now_us.saturating_add(us.max(self.step_per_read));
+        }
+    }
+
+    struct DummyMmio;
+
+    impl Mmio for DummyMmio {
+        fn read32(&self, _off: u32) -> u32 {
+            0
+        }
+
+        fn write32(&mut self, _off: u32, _val: u32) {}
+    }
+
+    #[test]
+    fn wait_rpc_reply_times_out_under_unrelated_traffic_and_desyncs_transport() {
+        let mut fsm = HostBootFsm::new();
+        let mut mmio = DummyMmio;
+        let mut clock = TickingClock {
+            now_us: 0,
+            step_per_read: 100,
+        };
+        let mut queue = FloodQueue {
+            submitted: 0,
+            emitted: 0,
+        };
+        let mut tx = [0u8; QUEUE_ELEM_SIZE];
+        let mut rx = [0u8; QUEUE_ELEM_SIZE];
+
+        assert!(!fsm.is_transport_desynced());
+        fsm.submit_rpc_with_buf(&mut mmio, &mut queue, FN_GET_GSP_STATIC_INFO, &[], &mut tx)
+            .unwrap();
+        assert_eq!(queue.submitted, 1);
+
+        // Even though the queue never reports empty, wait_rpc_reply MUST time out
+        // and mark transport_desynced = true.
+        let err = fsm
+            .wait_rpc_reply(&mut clock, &mut queue, FN_GET_GSP_STATIC_INFO, 1_000, &mut rx)
+            .unwrap_err();
+        assert_eq!(err, HwError::Timeout);
+        assert!(fsm.is_transport_desynced());
+
+        // Subsequent submissions and waits MUST be rejected until reset/re-init.
+        assert_eq!(
+            fsm.submit_rpc_with_buf(&mut mmio, &mut queue, FN_GET_GSP_STATIC_INFO, &[], &mut tx),
+            Err(HwError::QuarantineRequired)
+        );
+        assert_eq!(
+            fsm.submit_rpc(&mut mmio, &clock, &mut queue, FN_GET_GSP_STATIC_INFO, &[]),
+            Err(HwError::QuarantineRequired)
+        );
+        assert_eq!(
+            fsm.wait_rpc_reply(&mut clock, &mut queue, FN_GET_GSP_STATIC_INFO, 1_000, &mut rx),
+            Err(HwError::QuarantineRequired)
+        );
+        assert_eq!(queue.submitted, 1);
     }
 }

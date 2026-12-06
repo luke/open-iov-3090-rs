@@ -26,6 +26,8 @@ pub const REG_PMC_BOOT_1: u32 = 0x0000_0004;
 pub const REG_PMC_BOOT_42: u32 = 0x0000_0a00;
 /// `NV_PBUS_VBIOS_SCRATCH(0x0E)` register offset (FWSEC-FRTS error code).
 pub const REG_VBIOS_SCRATCH_0E: u32 = 0x0000_1438;
+/// `NV_PBUS_BAR0_WINDOW` register offset (64 KiB-shifted VRAM base for PRAMIN).
+pub const REG_PBUS_BAR0_WINDOW: u32 = 0x0000_1700;
 
 /// Legacy `MMU_FAULT_BUFFER_SIZE_0` alias offset.
 pub const REG_MMU_FAULT_BUF_SIZE_0_LEGACY: u32 = 0x0000_3010;
@@ -33,6 +35,8 @@ pub const REG_MMU_FAULT_BUF_SIZE_0_LEGACY: u32 = 0x0000_3010;
 pub const REG_MMU_FAULT_BUF_SIZE_1_LEGACY: u32 = 0x0000_3030;
 /// Legacy `MMU_INVALIDATE_PDB` offset.
 pub const REG_MMU_INVALIDATE_PDB_LEGACY: u32 = 0x0000_30a0;
+/// Legacy `MMU_INVALIDATE_UPPER_PDB` offset.
+pub const REG_MMU_INVALIDATE_UPPER_PDB_LEGACY: u32 = 0x0000_30a4;
 /// Legacy `MMU_INVALIDATE` trigger offset.
 pub const REG_MMU_INVALIDATE_LEGACY: u32 = 0x0000_30b0;
 /// Legacy `MMU_ACCESS_CNTR_SIZE` alias offset.
@@ -63,16 +67,22 @@ pub const REG_GSP_IRQSTAT: u32 = 0x0011_0008;
 pub const REG_GSP_MAILBOX0: u32 = 0x0011_0040;
 /// GSP falcon `MAILBOX1` (high 32 bits of LibOS init-args GPA).
 pub const REG_GSP_MAILBOX1: u32 = 0x0011_0044;
+/// GSP falcon `OS` (bootloader app version).
+pub const REG_GSP_FALCON_OS: u32 = 0x0011_0080;
 /// GSP falcon `HWCFG2`.
 pub const REG_GSP_HWCFG2: u32 = 0x0011_00f4;
 /// GSP falcon `CPUCTL`.
 pub const REG_GSP_CPUCTL: u32 = 0x0011_0100;
 /// GSP falcon `DMATRFCMD`.
 pub const REG_GSP_DMATRFCMD: u32 = 0x0011_0118;
+/// GSP falcon `CPUCTL_ALIAS`.
+pub const REG_GSP_CPUCTL_ALIAS: u32 = 0x0011_0130;
 /// GSP falcon `ENGINE` reset register.
 pub const REG_GSP_ENGINE: u32 = 0x0011_03c0;
 /// GSP command queue head doorbell (`0x110c00`).
 pub const REG_GSP_QUEUE_HEAD0: u32 = 0x0011_0c00;
+/// GSP command queue tail (`0x110c08`).
+pub const REG_GSP_QUEUE_TAIL0: u32 = 0x0011_0c08;
 
 /// GA10x GSP RISC-V `CPUCTL` (`ACTIVE_STAT` = bit 7).
 pub const REG_GSP_RISCV_CPUCTL: u32 = 0x0011_1388;
@@ -119,6 +129,8 @@ pub const REG_SEC2_HWCFG2: u32 = 0x0084_00f4;
 pub const REG_SEC2_CPUCTL: u32 = 0x0084_0100;
 /// SEC2 falcon `DMATRFCMD`.
 pub const REG_SEC2_DMATRFCMD: u32 = 0x0084_0118;
+/// SEC2 falcon `CPUCTL_ALIAS`.
+pub const REG_SEC2_CPUCTL_ALIAS: u32 = 0x0084_0130;
 /// SEC2 falcon `ENGINE` reset register.
 pub const REG_SEC2_ENGINE: u32 = 0x0084_03c0;
 /// GA10x SEC2 RISC-V `BCR_CTRL`.
@@ -145,6 +157,8 @@ pub const REG_MMU_FAULT_BUF_SIZE_0: u32 = 0x00b8_3010;
 pub const REG_MMU_FAULT_BUF_SIZE_1: u32 = 0x00b8_3030;
 /// GA10x `MMU_INVALIDATE_PDB`.
 pub const REG_MMU_INVALIDATE_PDB: u32 = 0x00b8_30a0;
+/// GA10x `MMU_INVALIDATE_UPPER_PDB`.
+pub const REG_MMU_INVALIDATE_UPPER_PDB: u32 = 0x00b8_30a4;
 /// GA10x `MMU_INVALIDATE` trigger.
 pub const REG_MMU_INVALIDATE: u32 = 0x00b8_30b0;
 /// GA10x `MMU_ACCESS_CNTR_SIZE`.
@@ -246,18 +260,21 @@ pub struct GuestBar0Model {
     state: GuestBootState,
 
     vbios_scratch_0e: u32,
+    bar0_window: u32,
     wpr2_lo: u32,
     wpr2_hi: u32,
 
     gsp_irqstat: u32,
     gsp_mailbox0: u32,
     gsp_mailbox1: u32,
+    gsp_falcon_os: u32,
     gsp_cpuctl: u32,
     gsp_riscv_cpuctl: u32,
     gsp_riscv_irqmask: u32,
     gsp_riscv_irqdest: u32,
     gsp_riscv_bcr_ctrl: u32,
     gsp_queue_head0: u32,
+    gsp_queue_tail0: u32,
 
     sec2_mailbox0: u32,
     sec2_mailbox1: u32,
@@ -270,6 +287,7 @@ pub struct GuestBar0Model {
     intr_top_en: [u32; NUM_INTR_TOPS],
 
     mmu_invalidate_pdb: u32,
+    mmu_invalidate_upper_pdb: u32,
     mmu_invalidate_val: u32,
 }
 
@@ -287,18 +305,21 @@ impl GuestBar0Model {
             state: GuestBootState::Idle,
 
             vbios_scratch_0e: 0,
+            bar0_window: 0,
             wpr2_lo: 0,
             wpr2_hi: 0,
 
             gsp_irqstat: 0,
             gsp_mailbox0: 0,
             gsp_mailbox1: 0,
+            gsp_falcon_os: 0,
             gsp_cpuctl: FALCON_CPUCTL_HALTED,
             gsp_riscv_cpuctl: 0,
             gsp_riscv_irqmask: 0,
             gsp_riscv_irqdest: 0,
             gsp_riscv_bcr_ctrl: GA10X_RISCV_BCR_VALID,
             gsp_queue_head0: 0,
+            gsp_queue_tail0: 0,
 
             sec2_mailbox0: 0,
             sec2_mailbox1: 0,
@@ -311,8 +332,20 @@ impl GuestBar0Model {
             intr_top_en: [0; NUM_INTR_TOPS],
 
             mmu_invalidate_pdb: 0,
+            mmu_invalidate_upper_pdb: 0,
             mmu_invalidate_val: 0,
         }
+    }
+
+    /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close).
+    pub fn reset(&mut self) {
+        *self = Self::new(self.fb_bytes);
+    }
+
+    /// Returns the current `PBUS_BAR0_WINDOW` (`0x1700`) value.
+    #[must_use]
+    pub fn bar0_window(&self) -> u32 {
+        self.bar0_window
     }
 
     /// Current guest boot FSM state.
@@ -355,58 +388,71 @@ impl GuestBar0Model {
         GuestTrapAction::RaiseMsix0
     }
 
+    /// Read a 32-bit BAR0 register at byte offset `off`, returning `Some(val)`
+    /// if the register is modeled by [`GuestBar0Model`] or `None` if unmodeled.
+    #[must_use]
+    pub fn mmio_read32_opt(&self, off: u32, now_ns: u64) -> Option<u32> {
+        if let Some(v) = self.read_fuse_or_intr(off) {
+            return Some(v);
+        }
+        match off {
+            REG_PMC_BOOT_0 => Some(GA102_PMC_BOOT_0),
+            REG_PMC_BOOT_1 => Some(0),
+            REG_PMC_BOOT_42 => Some(GA102_PMC_BOOT_42),
+            REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
+            REG_PBUS_BAR0_WINDOW => Some(self.bar0_window),
+
+            REG_PTIMER_TIME_0 => Some(lo32(now_ns)),
+            REG_PTIMER_TIME_1 => Some(hi32(now_ns)),
+            REG_PTIMER_PLM => Some(0x10),
+
+            REG_PCIE_LINK_CAP => Some(0x103),
+            REG_PCIE_LINK_CTRL => Some(0x0103_0000),
+
+            REG_LOCAL_MEMORY_RANGE => Some(self.local_memory_range),
+            REG_USABLE_FB_SIZE_MB => Some(self.usable_fb_mb),
+            REG_GFW_BOOT_PLM | REG_GSP_DEBUG_FUSE => Some(1),
+            REG_GFW_BOOT_PROGRESS => Some(0xff),
+
+            REG_WPR2_ADDR_LO => Some(self.wpr2_lo),
+            REG_WPR2_ADDR_HI => Some(self.wpr2_hi),
+
+            REG_GSP_IRQSTAT => Some(self.gsp_irqstat),
+            REG_GSP_MAILBOX0 => Some(self.gsp_mailbox0),
+            REG_GSP_MAILBOX1 => Some(self.gsp_mailbox1),
+            REG_GSP_FALCON_OS => Some(self.gsp_falcon_os),
+            REG_GSP_HWCFG2 | REG_SEC2_HWCFG2 => Some(GA102_HWCFG2_SEED),
+            REG_GSP_CPUCTL | REG_GSP_CPUCTL_ALIAS => Some(self.gsp_cpuctl),
+            REG_GSP_DMATRFCMD | REG_SEC2_DMATRFCMD => Some(FALCON_DMATRFCMD_IDLE),
+            REG_GSP_QUEUE_HEAD0 => Some(self.gsp_queue_head0),
+            REG_GSP_QUEUE_TAIL0 => Some(self.gsp_queue_tail0),
+            REG_GSP_RISCV_CPUCTL => Some(self.gsp_riscv_cpuctl),
+            REG_GSP_RISCV_IRQMASK => Some(self.gsp_riscv_irqmask),
+            REG_GSP_RISCV_IRQDEST => Some(self.gsp_riscv_irqdest),
+            REG_GSP_RISCV_BCR_CTRL => Some(self.gsp_riscv_bcr_ctrl | GA10X_RISCV_BCR_VALID),
+
+            REG_SEC2_MAILBOX0 => Some(self.sec2_mailbox0),
+            REG_SEC2_MAILBOX1 => Some(self.sec2_mailbox1),
+            REG_SEC2_CPUCTL | REG_SEC2_CPUCTL_ALIAS => Some(self.sec2_cpuctl),
+            REG_SEC2_RISCV_BCR_CTRL => Some(self.sec2_riscv_bcr_ctrl | GA10X_RISCV_BCR_VALID),
+
+            REG_MMU_FAULT_BUF_SIZE_0 | REG_MMU_FAULT_BUF_SIZE_0_LEGACY => Some(0x800),
+            REG_MMU_FAULT_BUF_SIZE_1 | REG_MMU_FAULT_BUF_SIZE_1_LEGACY => Some(0x80),
+            REG_MMU_ACCESS_CNTR_SIZE | REG_MMU_ACCESS_CNTR_SIZE_LEGACY => Some(0x1000),
+            REG_MMU_INVALIDATE_PDB | REG_MMU_INVALIDATE_PDB_LEGACY => Some(self.mmu_invalidate_pdb),
+            REG_MMU_INVALIDATE_UPPER_PDB | REG_MMU_INVALIDATE_UPPER_PDB_LEGACY => {
+                Some(self.mmu_invalidate_upper_pdb)
+            }
+            REG_MMU_INVALIDATE | REG_MMU_INVALIDATE_LEGACY => Some(self.mmu_invalidate_val),
+
+            _ => None,
+        }
+    }
+
     /// Read a 32-bit BAR0 register at byte offset `off`, using `now_ns` for `PTIMER`.
     #[must_use]
     pub fn mmio_read32(&self, off: u32, now_ns: u64) -> u32 {
-        if let Some(v) = self.read_fuse_or_intr(off) {
-            return v;
-        }
-        match off {
-            REG_PMC_BOOT_0 => GA102_PMC_BOOT_0,
-            // REG_PMC_BOOT_1 (0x4) reads 0 (VGPU field REAL: physical GSP path).
-            REG_PMC_BOOT_42 => GA102_PMC_BOOT_42,
-            REG_VBIOS_SCRATCH_0E => self.vbios_scratch_0e,
-
-            REG_PTIMER_TIME_0 => lo32(now_ns),
-            REG_PTIMER_TIME_1 => hi32(now_ns),
-            REG_PTIMER_PLM => 0x10,
-
-            REG_PCIE_LINK_CAP => 0x103,
-            REG_PCIE_LINK_CTRL => 0x0103_0000,
-
-            REG_LOCAL_MEMORY_RANGE => self.local_memory_range,
-            REG_USABLE_FB_SIZE_MB => self.usable_fb_mb,
-            REG_GFW_BOOT_PLM | REG_GSP_DEBUG_FUSE => 1,
-            REG_GFW_BOOT_PROGRESS => 0xff,
-
-            REG_WPR2_ADDR_LO => self.wpr2_lo,
-            REG_WPR2_ADDR_HI => self.wpr2_hi,
-
-            REG_GSP_IRQSTAT => self.gsp_irqstat,
-            REG_GSP_MAILBOX0 => self.gsp_mailbox0,
-            REG_GSP_MAILBOX1 => self.gsp_mailbox1,
-            REG_GSP_HWCFG2 | REG_SEC2_HWCFG2 => GA102_HWCFG2_SEED,
-            REG_GSP_CPUCTL => self.gsp_cpuctl,
-            REG_GSP_DMATRFCMD | REG_SEC2_DMATRFCMD => FALCON_DMATRFCMD_IDLE,
-            REG_GSP_QUEUE_HEAD0 => self.gsp_queue_head0,
-            REG_GSP_RISCV_CPUCTL => self.gsp_riscv_cpuctl,
-            REG_GSP_RISCV_IRQMASK => self.gsp_riscv_irqmask,
-            REG_GSP_RISCV_IRQDEST => self.gsp_riscv_irqdest,
-            REG_GSP_RISCV_BCR_CTRL => self.gsp_riscv_bcr_ctrl | GA10X_RISCV_BCR_VALID,
-
-            REG_SEC2_MAILBOX0 => self.sec2_mailbox0,
-            REG_SEC2_MAILBOX1 => self.sec2_mailbox1,
-            REG_SEC2_CPUCTL => self.sec2_cpuctl,
-            REG_SEC2_RISCV_BCR_CTRL => self.sec2_riscv_bcr_ctrl | GA10X_RISCV_BCR_VALID,
-
-            REG_MMU_FAULT_BUF_SIZE_0 | REG_MMU_FAULT_BUF_SIZE_0_LEGACY => 0x800,
-            REG_MMU_FAULT_BUF_SIZE_1 | REG_MMU_FAULT_BUF_SIZE_1_LEGACY => 0x80,
-            REG_MMU_ACCESS_CNTR_SIZE | REG_MMU_ACCESS_CNTR_SIZE_LEGACY => 0x1000,
-            REG_MMU_INVALIDATE_PDB | REG_MMU_INVALIDATE_PDB_LEGACY => self.mmu_invalidate_pdb,
-            REG_MMU_INVALIDATE | REG_MMU_INVALIDATE_LEGACY => self.mmu_invalidate_val,
-
-            _ => 0,
-        }
+        self.mmio_read32_opt(off, now_ns).unwrap_or(0)
     }
 
     /// Write a 32-bit BAR0 register at byte offset `off`, returning any host
@@ -417,10 +463,18 @@ impl GuestBar0Model {
             return action;
         }
         match off {
+            REG_PBUS_BAR0_WINDOW => {
+                self.bar0_window = val;
+                GuestTrapAction::None
+            }
             REG_USERMODE_DOORBELL | REG_VF_DOORBELL => GuestTrapAction::Doorbell { token: val },
 
             REG_MMU_INVALIDATE_PDB | REG_MMU_INVALIDATE_PDB_LEGACY => {
                 self.mmu_invalidate_pdb = val;
+                GuestTrapAction::None
+            }
+            REG_MMU_INVALIDATE_UPPER_PDB | REG_MMU_INVALIDATE_UPPER_PDB_LEGACY => {
+                self.mmu_invalidate_upper_pdb = val;
                 GuestTrapAction::None
             }
             REG_MMU_INVALIDATE | REG_MMU_INVALIDATE_LEGACY => {
@@ -448,9 +502,17 @@ impl GuestBar0Model {
                 self.gsp_mailbox1 = val;
                 GuestTrapAction::None
             }
+            REG_GSP_FALCON_OS => {
+                self.gsp_falcon_os = val;
+                GuestTrapAction::None
+            }
             REG_GSP_QUEUE_HEAD0 => {
                 self.gsp_queue_head0 = val;
                 GuestTrapAction::GspQueueKick { head: val }
+            }
+            REG_GSP_QUEUE_TAIL0 => {
+                self.gsp_queue_tail0 = val;
+                GuestTrapAction::None
             }
             REG_GSP_RISCV_IRQMASK => {
                 self.gsp_riscv_irqmask = val;
@@ -477,9 +539,9 @@ impl GuestBar0Model {
                 GuestTrapAction::None
             }
 
-            REG_GSP_CPUCTL => self.handle_gsp_cpuctl_write(val),
+            REG_GSP_CPUCTL | REG_GSP_CPUCTL_ALIAS => self.handle_gsp_cpuctl_write(val),
             REG_GSP_ENGINE => self.handle_gsp_engine_write(val),
-            REG_SEC2_CPUCTL => self.handle_sec2_cpuctl_write(val),
+            REG_SEC2_CPUCTL | REG_SEC2_CPUCTL_ALIAS => self.handle_sec2_cpuctl_write(val),
 
             _ => GuestTrapAction::None,
         }

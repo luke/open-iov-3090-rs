@@ -16,18 +16,25 @@ use core::ptr;
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_INVALID, VGPU_CE_VERDICT_BAD_HEADER,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK, VGPU_POLICY_ENFORCED,
-    VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_VOL_FORCE0, VGPU_VOL_FORCE1,
-    VGPU_VOL_GUEST, VgpuAllowlistDecision, VgpuCeGuard, VgpuCeHit, VgpuHostBoot, VgpuPhysCePlan,
-    VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load, vgpu_boot_check_clean,
-    vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
-    vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout, vgpu_ce_guard_init,
-    vgpu_ce_guard_step, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
-    vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND, VGPU_OK,
+    VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
+    VGPU_VOL_FORCE0, VGPU_VOL_FORCE1, VGPU_VOL_GUEST, VgpuAllowlistDecision, VgpuCeGuard,
+    VgpuCeHit, VgpuHostBoot, VgpuPhysCePlan, VgpuTokenMap, VgpuWprLayout, vgpu_allowlist_decide,
+    vgpu_boot_booter_load, vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init,
+    vgpu_boot_preboot_rpcs, vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done,
+    vgpu_boot_wpr_layout, vgpu_ce_check_dma, vgpu_ce_guard_init, vgpu_ce_guard_step,
+    vgpu_page_span_count, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
+    vgpu_tokenmap_init, vgpu_tokenmap_insert, vgpu_tokenmap_lookup, vgpu_tokenmap_remove,
+    vgpu_tokenmap_remove_by_host, vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice,
+    vgpu_window_in_host_va_hole,
 };
 use vgpu_core::ce_guard::{LAUNCH_DST_PHYS, LAUNCH_SRC_PHYS, M_LAUNCH_DMA};
+use vgpu_core::fbheap::{BLOCK_SIZE, BlockState, FbHeap};
 use vgpu_core::kind::KIND_GENERIC;
-use vgpu_core::types::{FB_MAX_ADDR, HOST_VA_HOLE_END, HOST_VA_HOLE_START, WIN_2M, WIN_2M_MASK};
+use vgpu_core::types::{
+    FB_MAX_ADDR, Generation, HOST_VA_HOLE_END, HOST_VA_HOLE_START, OwnerKey, VmId, WIN_2M,
+    WIN_2M_MASK,
+};
 
 #[kani::proof]
 fn prove_range_ok_no_overflow() {
@@ -398,4 +405,374 @@ fn prove_boot_ffi_null_and_uninit_safety() {
     assert!(layout.non_wpr_heap_offset < layout.wpr_start);
     assert!(layout.wpr_start < layout.wpr_end);
     assert!(layout.wpr_end <= layout.vga_workspace_offset);
+}
+
+#[kani::proof]
+fn prove_tokenmap_remove() {
+    assert_eq!(
+        unsafe { vgpu_tokenmap_remove(ptr::null_mut(), 1, 1, 0x10) },
+        VGPU_ERR_INVAL
+    );
+
+    let mut storage = VgpuTokenMap::uninit_for_kani();
+    let map_ptr = &raw mut storage;
+    assert_eq!(unsafe { vgpu_tokenmap_init(map_ptr) }, VGPU_OK);
+
+    // Distinct concrete VM IDs avoid symbolic path forks across 256-slot array
+    // updates in CBMC symex while keeping generations, guest tokens, and host
+    // tokens fully symbolic.
+    let gen1: u64 = kani::any();
+    let gen2: u64 = kani::any();
+    let gt1: u32 = kani::any();
+    let gt2: u32 = kani::any();
+    let ht1: u32 = kani::any();
+    let ht2: u32 = kani::any();
+
+    assert_eq!(
+        unsafe { vgpu_tokenmap_insert(map_ptr, 1, gen1, gt1, ht1) },
+        VGPU_OK
+    );
+    assert_eq!(
+        unsafe { vgpu_tokenmap_insert(map_ptr, 2, gen2, gt2, ht2) },
+        VGPU_OK
+    );
+
+    // Removing VM 1's token leaves VM 2's token intact.
+    assert_eq!(
+        unsafe { vgpu_tokenmap_remove(map_ptr, 1, gen1, gt1) },
+        VGPU_OK
+    );
+    let mut out: u32 = 0;
+    assert_eq!(
+        unsafe { vgpu_tokenmap_lookup(map_ptr, 1, gen1, gt1, &raw mut out) },
+        VGPU_ERR_NOT_FOUND
+    );
+    assert_eq!(
+        unsafe { vgpu_tokenmap_lookup(map_ptr, 2, gen2, gt2, &raw mut out) },
+        VGPU_OK
+    );
+    assert_eq!(out, ht2);
+}
+
+#[kani::proof]
+fn prove_tokenmap_remove_by_host() {
+    assert_eq!(
+        unsafe { vgpu_tokenmap_remove_by_host(ptr::null_mut(), 0x42) },
+        0
+    );
+
+    let mut storage = VgpuTokenMap::uninit_for_kani();
+    let map_ptr = &raw mut storage;
+    assert_eq!(unsafe { vgpu_tokenmap_init(map_ptr) }, VGPU_OK);
+
+    let gen1: u64 = kani::any();
+    let gen2: u64 = kani::any();
+    let gt_other: u32 = kani::any();
+    let freed_host_tok: u32 = kani::any();
+    let other_host_tok: u32 = kani::any();
+    kani::assume(freed_host_tok != other_host_tok);
+
+    // Insert two distinct guest aliases for the SAME VM/generation (plus a
+    // third cross-VM alias) pointing to `freed_host_tok`, and one unrelated
+    // channel entry pointing to `other_host_tok`.
+    assert_eq!(
+        unsafe { vgpu_tokenmap_insert(map_ptr, 1, gen1, 0x10, freed_host_tok) },
+        VGPU_OK
+    );
+    assert_eq!(
+        unsafe { vgpu_tokenmap_insert(map_ptr, 1, gen1, 0x20, freed_host_tok) },
+        VGPU_OK
+    );
+    assert_eq!(
+        unsafe { vgpu_tokenmap_insert(map_ptr, 2, gen2, gt_other, other_host_tok) },
+        VGPU_OK
+    );
+
+    // Freeing the channel purges EVERY alias pointing to `freed_host_tok`.
+    let purged = unsafe { vgpu_tokenmap_remove_by_host(map_ptr, freed_host_tok) };
+    assert_eq!(purged, 2);
+
+    // No arbitrary symbolic (probe_vm, probe_gen, probe_gt) can still resolve
+    // to `freed_host_tok`, neither alias resolves, and VM 2's channel remains intact.
+    let probe_vm: u32 = kani::any();
+    let probe_gen: u64 = kani::any();
+    let probe_gt: u32 = kani::any();
+    let mut probe_out: u32 = 0;
+    let rc = unsafe {
+        vgpu_tokenmap_lookup(map_ptr, probe_vm, probe_gen, probe_gt, &raw mut probe_out)
+    };
+    if rc == VGPU_OK {
+        assert_ne!(probe_out, freed_host_tok);
+    }
+    if probe_vm == 1 && probe_gen == gen1 && (probe_gt == 0x10 || probe_gt == 0x20) {
+        assert_eq!(rc, VGPU_ERR_NOT_FOUND);
+    }
+    if probe_vm == 2 && probe_gen == gen2 && probe_gt == gt_other {
+        assert_eq!(rc, VGPU_OK);
+        assert_eq!(probe_out, other_host_tok);
+    }
+}
+
+#[kani::proof]
+fn prove_ce_check_dma_pitched_bounds() {
+    let base: u64 = kani::any();
+    let size: u64 = kani::any();
+    let guest_src: u64 = kani::any();
+    let guest_dst: u64 = kani::any();
+    // GA102 NVC7B5 CE registers (LINE_LENGTH_IN, LINE_COUNT, PITCH_IN, PITCH_OUT)
+    // are 32-bit values; widen to u64 for the C ABI (64-bit u64 overflow cases
+    // are also explicitly verified below).
+    let line_len_32: u32 = kani::any();
+    let line_cnt_32: u32 = kani::any();
+    let src_pitch_32: u32 = kani::any();
+    let dst_pitch_32: u32 = kani::any();
+    let line_len = u64::from(line_len_32);
+    let line_cnt = u64::from(line_cnt_32);
+    let src_pitch = u64::from(src_pitch_32);
+    let dst_pitch = u64::from(dst_pitch_32);
+
+    assert_eq!(
+        unsafe {
+            vgpu_ce_check_dma(
+                base,
+                size,
+                guest_src,
+                guest_dst,
+                line_len,
+                line_cnt,
+                src_pitch,
+                dst_pitch,
+                ptr::null_mut(),
+            )
+        },
+        VGPU_ERR_INVAL
+    );
+
+    let mut plan = VgpuPhysCePlan {
+        host_src: 0xdead_beef,
+        host_dst: 0xfeed_face,
+    };
+    let rc = unsafe {
+        vgpu_ce_check_dma(
+            base,
+            size,
+            guest_src,
+            guest_dst,
+            line_len,
+            line_cnt,
+            src_pitch,
+            dst_pitch,
+            &raw mut plan,
+        )
+    };
+    if rc == VGPU_OK {
+        assert!(vgpu_slice_ok(base, size));
+        assert!(line_len > 0 && line_cnt > 0);
+        let slice_end = base + size;
+        // Exact non-overflowing pitched spans (for u32 inputs, (u32::MAX - 1) * u32::MAX + u32::MAX < u64::MAX).
+        let src_last_off = (line_cnt - 1).checked_mul(src_pitch).unwrap();
+        let src_span = src_last_off.checked_add(line_len).unwrap();
+        let dst_last_off = (line_cnt - 1).checked_mul(dst_pitch).unwrap();
+        let dst_span = dst_last_off.checked_add(line_len).unwrap();
+
+        assert_eq!(plan.host_src, base + guest_src);
+        assert_eq!(plan.host_dst, base + guest_dst);
+        assert!(plan.host_src >= base && plan.host_src + src_span <= slice_end);
+        assert!(plan.host_dst >= base && plan.host_dst + dst_span <= slice_end);
+        assert!(slice_end <= FB_MAX_ADDR);
+        // Final line (k = line_cnt - 1) lies wholly inside the VM slice.
+        assert!(plan.host_src + src_last_off + line_len <= slice_end);
+        assert!(plan.host_dst + dst_last_off + line_len <= slice_end);
+    } else {
+        assert_eq!(rc, VGPU_ERR_DENIED);
+        // Zero authorization produced on failure.
+        assert_eq!(plan.host_src, 0);
+        assert_eq!(plan.host_dst, 0);
+    }
+
+    // Explicit pitched out-of-slice rejection with line_cnt > 1.
+    let mut bad_plan = VgpuPhysCePlan {
+        host_src: 1,
+        host_dst: 1,
+    };
+    let rc_oob = unsafe {
+        vgpu_ce_check_dma(
+            4 * WIN_2M,
+            2 * WIN_2M,
+            0,
+            0,
+            4096,
+            2,
+            2 * WIN_2M, // line 1 reaches 2*WIN_2M + 4096 > slice_size
+            4096,
+            &raw mut bad_plan,
+        )
+    };
+    assert_eq!(rc_oob, VGPU_ERR_DENIED);
+    assert_eq!(bad_plan.host_src, 0);
+    assert_eq!(bad_plan.host_dst, 0);
+
+    // Explicit 64-bit multiplication & addition overflow rejections with line_cnt > 1.
+    let mut ovf_plan = VgpuPhysCePlan {
+        host_src: 1,
+        host_dst: 1,
+    };
+    let rc_ovf_mul = unsafe {
+        vgpu_ce_check_dma(
+            4 * WIN_2M,
+            2 * WIN_2M,
+            0,
+            0,
+            4096,
+            (1u64 << 32) + 1,
+            1u64 << 32, // (line_cnt - 1) * pitch == 2^64 -> overflows u64
+            4096,
+            &raw mut ovf_plan,
+        )
+    };
+    assert_eq!(rc_ovf_mul, VGPU_ERR_DENIED);
+    assert_eq!(ovf_plan.host_src, 0);
+    assert_eq!(ovf_plan.host_dst, 0);
+
+    let mut ovf_add_plan = VgpuPhysCePlan {
+        host_src: 1,
+        host_dst: 1,
+    };
+    let rc_ovf_add = unsafe {
+        vgpu_ce_check_dma(
+            4 * WIN_2M,
+            2 * WIN_2M,
+            0,
+            0,
+            4096,
+            2,
+            u64::MAX - 1024, // (2 - 1) * pitch + line_len overflows u64
+            4096,
+            &raw mut ovf_add_plan,
+        )
+    };
+    assert_eq!(rc_ovf_add, VGPU_ERR_DENIED);
+    assert_eq!(ovf_add_plan.host_src, 0);
+    assert_eq!(ovf_add_plan.host_dst, 0);
+}
+
+#[kani::proof]
+fn prove_fbheap_in_slice_false_after_rm_overlap_and_poison() {
+    let mut heap = FbHeap::init();
+    let mut bstate = [BlockState::Reserved; 6];
+    let mut bowner = [0u8; 6];
+
+    assert!(
+        heap.build_from_usable_range(
+            &mut bstate,
+            &mut bowner,
+            6 * BLOCK_SIZE,
+            BLOCK_SIZE,
+            5 * BLOCK_SIZE,
+        )
+        .is_ok()
+    );
+
+    let ticket = heap.scrub_begin(&mut bstate, &mut bowner, 1, 4).unwrap();
+    let fence = heap.scrub_submit(ticket).unwrap();
+    assert!(
+        heap.scrub_done(&mut bstate, &mut bowner, ticket, fence, 4, true, true)
+            .is_ok()
+    );
+
+    let vm1 = OwnerKey {
+        vm: VmId(1),
+        generation: Generation(1),
+    };
+    let vm2 = OwnerKey {
+        vm: VmId(2),
+        generation: Generation(1),
+    };
+    let h1 = heap.alloc_slice(&mut bstate, &mut bowner, vm1, 2).unwrap();
+    let h2 = heap.alloc_slice(&mut bstate, &mut bowner, vm2, 2).unwrap();
+
+    assert!(heap.in_slice(h1, h1.slice.base, h1.slice.size));
+    assert!(heap.in_slice_with_blocks(&bstate, &bowner, h1, h1.slice.base, h1.slice.size));
+
+    // A GSP-RM allocation overlapping a block of h1 quarantines that block and poisons the heap.
+    let hit_blk: u64 = if kani::any() { 1 } else { 2 };
+    let off_in_blk: u64 = kani::any();
+    kani::assume(off_in_blk < BLOCK_SIZE);
+    let rm_size: u64 = kani::any();
+    kani::assume(rm_size > 0 && rm_size <= BLOCK_SIZE - off_in_blk);
+    assert!(
+        heap.note_rm_alloc(
+            &mut bstate,
+            &mut bowner,
+            hit_blk * BLOCK_SIZE + off_in_blk,
+            rm_size,
+        )
+        .is_ok()
+    );
+    assert!(heap.poisoned);
+    assert_eq!(bstate[hit_blk as usize], BlockState::Quarantined);
+
+    // Both in_slice and in_slice_with_blocks MUST return false for any (addr, len).
+    let addr: u64 = kani::any();
+    let len: u64 = kani::any();
+    assert!(!heap.in_slice(h1, addr, len));
+    assert!(!heap.in_slice_with_blocks(&bstate, &bowner, h1, addr, len));
+    assert!(!heap.in_slice(h2, addr, len));
+    assert!(!heap.in_slice_with_blocks(&bstate, &bowner, h2, addr, len));
+}
+
+#[kani::proof]
+fn prove_page_span_count_unaligned_and_overflow() {
+    let gpa: u64 = kani::any();
+    let size: u64 = kani::any();
+
+    // Null output pointers rejected cleanly.
+    let mut tmp: u64 = 0;
+    assert_eq!(
+        unsafe { vgpu_page_span_count(gpa, size, ptr::null_mut(), &raw mut tmp) },
+        VGPU_ERR_INVAL
+    );
+    assert_eq!(
+        unsafe { vgpu_page_span_count(gpa, size, &raw mut tmp, ptr::null_mut()) },
+        VGPU_ERR_INVAL
+    );
+
+    let mut first_page: u64 = 0xaaaa;
+    let mut page_count: u64 = 0xbbbb;
+    let rc = unsafe { vgpu_page_span_count(gpa, size, &raw mut first_page, &raw mut page_count) };
+
+    let sum_u128 = u128::from(gpa) + u128::from(size);
+    let overflows = sum_u128 > u128::from(u64::MAX);
+    if size == 0 || overflows {
+        assert_eq!(rc, VGPU_ERR_INVAL);
+        assert_eq!(first_page, 0);
+        assert_eq!(page_count, 0);
+    } else {
+        assert_eq!(rc, VGPU_OK);
+        assert_eq!(first_page & 0x0fff, 0);
+        assert!(first_page <= gpa);
+        assert!(u128::from(gpa) < u128::from(first_page) + 4096u128);
+        assert!(page_count >= 1);
+
+        let covered_end = u128::from(first_page) + u128::from(page_count) * 4096u128;
+        let last_page_start = u128::from(first_page) + (u128::from(page_count) - 1) * 4096u128;
+        let last_byte = sum_u128 - 1;
+
+        // Every byte in [gpa, gpa + size) including the final byte is covered,
+        // and the final page actually contains the final byte.
+        assert!(covered_end >= sum_u128);
+        assert!(last_page_start <= last_byte);
+        assert!(last_byte < covered_end);
+        assert!(last_page_start <= u128::from(u64::MAX));
+
+        // Explicitly check unaligned descriptor spanning a page boundary (e.g. gpa=0x1800, size=0x1000 => 2 pages).
+        let mut fp2: u64 = 0;
+        let mut pc2: u64 = 0;
+        assert_eq!(
+            unsafe { vgpu_page_span_count(0x1800, 0x1000, &raw mut fp2, &raw mut pc2) },
+            VGPU_OK
+        );
+        assert_eq!(fp2, 0x1000);
+        assert_eq!(pc2, 2);
+    }
 }

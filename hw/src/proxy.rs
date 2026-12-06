@@ -15,10 +15,15 @@
 //!   calls) plus `VramSlice` bounds checks and `vgpu_core::rpc::control`
 //!   `paramsSize` validation.
 
+use vgpu_core::allowlist::{
+    Action, PolicyMode, classify_alloc_class, classify_rm_control, decide_alloc_class,
+    decide_rm_control, decide_rpc_fn,
+};
 use vgpu_core::range::range_ok;
 use vgpu_core::rpc::control::ctrl_accept;
 use vgpu_core::types::{OwnerKey, VramSlice, slice_ok};
 
+use crate::rpc_codec::{ALLOC_HDR_SIZE, CTRL_HDR_SIZE, GspRmAllocMeta, GspRmControlMeta};
 use crate::traits::HwError;
 
 /// `NV_OK` status code.
@@ -364,6 +369,13 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
         });
     }
 
+    fn policy_mode(&self) -> PolicyMode {
+        match self.mode {
+            ProxyMode::RecordPassthrough => PolicyMode::PassthroughRecord,
+            ProxyMode::Enforced => PolicyMode::Enforced,
+        }
+    }
+
     /// Process one guest GSP-RM RPC request payload and populate `reply_buf`.
     pub fn handle_guest_rpc(
         &mut self,
@@ -373,6 +385,11 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
     ) -> Result<ProxyRpcReply, HwError> {
         self.stats.total_guest_reqs = self.stats.total_guest_reqs.saturating_add(1);
         let req_len = u32::try_from(req_payload.len()).unwrap_or(u32::MAX);
+
+        let fn_dec = decide_rpc_fn(self.policy_mode(), fn_num);
+        if fn_dec.action == Action::Deny {
+            return Ok(self.deny_rpc(fn_num, 0, req_len, NV_ERR_NOT_SUPPORTED));
+        }
 
         match fn_num {
             RPC_FN_GSP_SET_SYSTEM_INFO | RPC_FN_SET_REGISTRY | RPC_FN_CONTINUATION_RECORD => {
@@ -399,8 +416,10 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
             RPC_FN_FREE | RPC_FN_DUP_OBJECT => {
                 self.forward_and_trace(fn_num, 0, req_payload, req_len, reply_buf)
             }
-            RPC_FN_UNLOADING_GUEST_DRIVER => self.handle_unloading(req_payload, req_len, reply_buf),
-            _ => self.handle_other_rpc(fn_num, req_payload, req_len, reply_buf),
+            RPC_FN_UNLOADING_GUEST_DRIVER => {
+                self.handle_unloading(fn_dec.action, req_payload, req_len, reply_buf)
+            }
+            _ => self.forward_and_trace(fn_num, 0, req_payload, req_len, reply_buf),
         }
     }
 
@@ -510,12 +529,57 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
         req_len: u32,
         reply_buf: &mut [u8],
     ) -> Result<ProxyRpcReply, HwError> {
-        // `rpc_gsp_rm_alloc_v03_00`: hClient @0, hParent @4, hObject @8, hClass @12.
-        let h_class = read_le_u32(req_payload, 12).unwrap_or(0);
-        if self.mode == ProxyMode::Enforced && !is_allowed_alloc_class(h_class) {
-            return Ok(self.deny_rpc(RPC_FN_GSP_RM_ALLOC, h_class, req_len, NV_ERR_NOT_SUPPORTED));
+        // `rpc_gsp_rm_alloc_v03_00`: 32-byte header (`hClass @12`, `paramsSize @20`).
+        // Reject truncated payloads rather than defaulting missing fields to 0.
+        let Some(meta) = GspRmAllocMeta::decode(req_payload) else {
+            return Ok(self.deny_rpc(
+                RPC_FN_GSP_RM_ALLOC,
+                0,
+                req_len,
+                NV_ERR_INVALID_ARGUMENT,
+            ));
+        };
+        let declared_total = usize::try_from(meta.params_size)
+            .ok()
+            .and_then(|psz| ALLOC_HDR_SIZE.checked_add(psz));
+        if declared_total.is_none_or(|total| total > req_payload.len()) {
+            return Ok(self.deny_rpc(
+                RPC_FN_GSP_RM_ALLOC,
+                meta.h_class,
+                req_len,
+                NV_ERR_INVALID_ARGUMENT,
+            ));
         }
-        self.forward_and_trace(RPC_FN_GSP_RM_ALLOC, h_class, req_payload, req_len, reply_buf)
+
+        let dec = decide_alloc_class(self.policy_mode(), meta.h_class);
+        match dec.action {
+            Action::Deny => Ok(self.deny_rpc(
+                RPC_FN_GSP_RM_ALLOC,
+                meta.h_class,
+                req_len,
+                NV_ERR_NOT_SUPPORTED,
+            )),
+            Action::Emulate => {
+                self.stats.emulated_count = self.stats.emulated_count.saturating_add(1);
+                self.transport.on_trace_event(ProxyTraceEvent {
+                    kind: ProxyTraceKind::Rpc,
+                    fn_num: RPC_FN_GSP_RM_ALLOC,
+                    class_or_cmd: meta.h_class,
+                    status: NV_OK,
+                    req_len,
+                    reply_len: 0,
+                    how: ProxyDisposition::Emulated,
+                });
+                Ok(ProxyRpcReply::Reply { status: NV_OK, len: 0 })
+            }
+            Action::Forward => self.forward_and_trace(
+                RPC_FN_GSP_RM_ALLOC,
+                meta.h_class,
+                req_payload,
+                req_len,
+                reply_buf,
+            ),
+        }
     }
 
     fn handle_rm_control(
@@ -524,30 +588,82 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
         req_len: u32,
         reply_buf: &mut [u8],
     ) -> Result<ProxyRpcReply, HwError> {
-        // `rpc_gsp_rm_control_v03_00`: hClient @0, hObject @4, cmd @8, status @12, paramsSize @16.
-        let cmd = read_le_u32(req_payload, 8).unwrap_or(0);
-        let params_size = read_le_u32(req_payload, 16).unwrap_or(0);
-        if !ctrl_accept(params_size) {
+        // `rpc_gsp_rm_control_v03_00`: 24-byte header (`cmd @8`, `paramsSize @16`)
+        // followed by `paramsSize` parameter bytes.
+        let Some(meta) = GspRmControlMeta::decode(req_payload) else {
             return Ok(self.deny_rpc(
                 RPC_FN_GSP_RM_CONTROL,
-                cmd,
+                0,
+                req_len,
+                NV_ERR_INVALID_ARGUMENT,
+            ));
+        };
+        let declared_total = usize::try_from(meta.params_size)
+            .ok()
+            .and_then(|psz| CTRL_HDR_SIZE.checked_add(psz));
+        if !ctrl_accept(meta.params_size)
+            || declared_total.is_none_or(|total| total > req_payload.len())
+        {
+            return Ok(self.deny_rpc(
+                RPC_FN_GSP_RM_CONTROL,
+                meta.cmd,
                 req_len,
                 NV_ERR_INVALID_ARGUMENT,
             ));
         }
-        if self.mode == ProxyMode::Enforced && !is_allowed_control_cmd(cmd) {
-            return Ok(self.deny_rpc(RPC_FN_GSP_RM_CONTROL, cmd, req_len, NV_ERR_NOT_SUPPORTED));
+
+        let dec = decide_rm_control(self.policy_mode(), meta.cmd);
+        match dec.action {
+            Action::Deny => Ok(self.deny_rpc(
+                RPC_FN_GSP_RM_CONTROL,
+                meta.cmd,
+                req_len,
+                NV_ERR_NOT_SUPPORTED,
+            )),
+            Action::Emulate => {
+                self.stats.emulated_count = self.stats.emulated_count.saturating_add(1);
+                self.transport.on_trace_event(ProxyTraceEvent {
+                    kind: ProxyTraceKind::Rpc,
+                    fn_num: RPC_FN_GSP_RM_CONTROL,
+                    class_or_cmd: meta.cmd,
+                    status: NV_OK,
+                    req_len,
+                    reply_len: 0,
+                    how: ProxyDisposition::Emulated,
+                });
+                Ok(ProxyRpcReply::Reply { status: NV_OK, len: 0 })
+            }
+            Action::Forward => self.forward_and_trace(
+                RPC_FN_GSP_RM_CONTROL,
+                meta.cmd,
+                req_payload,
+                req_len,
+                reply_buf,
+            ),
         }
-        self.forward_and_trace(RPC_FN_GSP_RM_CONTROL, cmd, req_payload, req_len, reply_buf)
     }
 
     fn handle_unloading(
         &mut self,
+        action: Action,
         req_payload: &[u8],
         req_len: u32,
         reply_buf: &mut [u8],
     ) -> Result<ProxyRpcReply, HwError> {
         self.events_quiesced = true;
+        if action == Action::Emulate {
+            self.stats.emulated_count = self.stats.emulated_count.saturating_add(1);
+            self.transport.on_trace_event(ProxyTraceEvent {
+                kind: ProxyTraceKind::Rpc,
+                fn_num: RPC_FN_UNLOADING_GUEST_DRIVER,
+                class_or_cmd: 0,
+                status: NV_OK,
+                req_len,
+                reply_len: 0,
+                how: ProxyDisposition::Emulated,
+            });
+            return Ok(ProxyRpcReply::Reply { status: NV_OK, len: 0 });
+        }
         self.forward_and_trace(
             RPC_FN_UNLOADING_GUEST_DRIVER,
             0,
@@ -555,19 +671,6 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
             req_len,
             reply_buf,
         )
-    }
-
-    fn handle_other_rpc(
-        &mut self,
-        fn_num: u32,
-        req_payload: &[u8],
-        req_len: u32,
-        reply_buf: &mut [u8],
-    ) -> Result<ProxyRpcReply, HwError> {
-        if self.mode == ProxyMode::Enforced {
-            return Ok(self.deny_rpc(fn_num, 0, req_len, NV_ERR_NOT_SUPPORTED));
-        }
-        self.forward_and_trace(fn_num, 0, req_payload, req_len, reply_buf)
     }
 
     fn forward_and_trace(
@@ -613,96 +716,18 @@ impl<T: ProxyHostTransport> PassthroughProxy<T> {
     }
 }
 
-/// Phase B deny-by-default allow-list for `GSP_RM_ALLOC` classes (Inventory B §5).
+/// Phase B deny-by-default allow-list for `GSP_RM_ALLOC` classes (delegates
+/// to the Verus-verified [`vgpu_core::allowlist::classify_alloc_class`]).
 #[must_use]
 pub fn is_allowed_alloc_class(h_class: u32) -> bool {
-    matches!(
-        h_class,
-        0x0000
-            | 0x003e
-            | 0x0040
-            | 0x0041
-            | 0x0070
-            | 0x0078
-            | 0x0079
-            | 0x007e
-            | 0x0080
-            | 0x00de
-            | 0x2080
-            | 0x50a0
-            | 0x9067
-            | 0x90f1
-            | 0xa06c
-            | 0xc076
-            | 0xc365
-            | 0xc369
-            | 0xc561
-            | 0xc56f
-            | 0xc7b5
-            | 0xc7c0
-    )
+    classify_alloc_class(h_class) != Action::Deny
 }
 
-/// Phase B deny-by-default allow-list for `GSP_RM_CONTROL` commands (Inventory B §2b / §5).
+/// Phase B deny-by-default allow-list for `GSP_RM_CONTROL` commands (delegates
+/// to the Verus-verified [`vgpu_core::allowlist::classify_rm_control`]).
 #[must_use]
 pub fn is_allowed_control_cmd(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        0x0080_0289
-            | 0x0080_0292
-            | 0x0080_1707
-            | 0x0080_180f
-            | 0x0080_1813
-            | 0x0080_2009
-            | 0x2080_012b
-            | 0x2080_01b0
-            | 0x2080_0a1c
-            | 0x2080_0a1f
-            | 0x2080_0a22
-            | 0x2080_0a26
-            | 0x2080_0a2a
-            | 0x2080_0a2c
-            | 0x2080_0a2e
-            | 0x2080_0a30
-            | 0x2080_0a32
-            | 0x2080_0a34
-            | 0x2080_0a38
-            | 0x2080_0a3d
-            | 0x2080_0a3f
-            | 0x2080_0a40
-            | 0x2080_0a41
-            | 0x2080_0a48
-            | 0x2080_0a59
-            | 0x2080_0a5c
-            | 0x2080_0a61
-            | 0x2080_0a6c
-            | 0x2080_0afe
-            | 0x2080_1112
-            | 0x2080_1210
-            | 0x2080_1303
-            | 0x2080_1320
-            | 0x2080_1803
-            | 0x2080_1823
-            | 0x2080_2a02
-            | 0x2080_2a07
-            | 0x2080_2a08
-            | 0x2080_2a09
-            | 0x2080_2a0a
-            | 0x2080_2a0b
-            | 0x2080_2a0e
-            | 0x2080_9001
-            | 0x2080_9009
-            | 0x2080_9064
-            | 0x90f1_0106
-            | 0xa06c_0101
-            | 0xa06c_0103
-            | 0xa06c_010a
-            | 0xa06f_0103
-            | 0xa06f_0104
-            | 0xc36f_0101
-            | 0xc36f_0108
-            | 0xc36f_010a
-    )
+    classify_rm_control(cmd) != Action::Deny
 }
 
 fn patch_static_info_fb(buf: &mut [u8], offsets: StaticInfoFbOffsets, fb_bytes: u64) {
@@ -736,4 +761,124 @@ fn write_le_u64(buf: &mut [u8], off: usize, val: u64) -> Result<(), HwError> {
     let dst = buf.get_mut(off..end).ok_or(HwError::BufferTooSmall)?;
     dst.copy_from_slice(&val.to_le_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use vgpu_core::types::{Generation, VmId, WIN_2M};
+
+    struct CountingTransport {
+        forwarded: u32,
+        last_how: Option<ProxyDisposition>,
+    }
+
+    impl CountingTransport {
+        fn new() -> Self {
+            Self {
+                forwarded: 0,
+                last_how: None,
+            }
+        }
+    }
+
+    impl ProxyHostTransport for CountingTransport {
+        fn forward_rpc(
+            &mut self,
+            _fn_num: u32,
+            _req_payload: &[u8],
+            _reply_buf: &mut [u8],
+        ) -> Result<ForwardedReply, HwError> {
+            self.forwarded = self.forwarded.saturating_add(1);
+            Ok(ForwardedReply {
+                status: NV_OK,
+                len: 0,
+            })
+        }
+
+        fn pin_guest_gpa(&mut self, _owner: OwnerKey, gpa: u64, _len: u64) -> Result<u64, HwError> {
+            Ok(gpa)
+        }
+
+        fn on_trace_event(&mut self, event: ProxyTraceEvent) {
+            self.last_how = Some(event.how);
+        }
+    }
+
+    #[test]
+    fn enforced_proxy_unified_with_core_allowlist_and_rejects_truncated_payloads() {
+        let owner = OwnerKey {
+            vm: VmId(1),
+            generation: Generation(1),
+        };
+        let slice = VramSlice {
+            base: 2 * WIN_2M,
+            size: 4 * WIN_2M,
+        };
+        let mut proxy =
+            PassthroughProxy::new(owner, slice, ProxyMode::Enforced, CountingTransport::new())
+                .unwrap();
+        let mut reply = [0u8; 64];
+
+        // Truncated RM_ALLOC (< 32 bytes) must be rejected (never default h_class to 0).
+        let short_alloc = [0u8; 8];
+        assert_eq!(
+            proxy
+                .handle_guest_rpc(RPC_FN_GSP_RM_ALLOC, &short_alloc, &mut reply)
+                .unwrap(),
+            ProxyRpcReply::Reply {
+                status: NV_ERR_INVALID_ARGUMENT,
+                len: 0,
+            }
+        );
+        assert_eq!(proxy.transport().forwarded, 0);
+
+        // RM_CONTROL whose declared paramsSize exceeds payload bytes must be rejected.
+        let mut trunc_ctrl = [0u8; 28]; // 24-byte hdr + only 4 bytes of params
+        trunc_ctrl[8..12].copy_from_slice(&0x2080_012bu32.to_le_bytes());
+        trunc_ctrl[16..20].copy_from_slice(&16u32.to_le_bytes()); // claims 16 bytes
+        assert_eq!(
+            proxy
+                .handle_guest_rpc(RPC_FN_GSP_RM_CONTROL, &trunc_ctrl, &mut reply)
+                .unwrap(),
+            ProxyRpcReply::Reply {
+                status: NV_ERR_INVALID_ARGUMENT,
+                len: 0,
+            }
+        );
+        assert_eq!(proxy.transport().forwarded, 0);
+
+        // Unified with core::allowlist: 0xc36f is Forward; 0x0080_1707 is Deny (not in core::allowlist);
+        // 0x0041 (NV01_ROOT_CLIENT) is Emulate (not forwarded to host GSP-RM).
+        assert!(is_allowed_alloc_class(0xc36f));
+        assert!(!is_allowed_control_cmd(0x0080_1707));
+
+        let mut emu_alloc = [0u8; 32];
+        emu_alloc[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
+        assert_eq!(
+            proxy
+                .handle_guest_rpc(RPC_FN_GSP_RM_ALLOC, &emu_alloc, &mut reply)
+                .unwrap(),
+            ProxyRpcReply::Reply {
+                status: NV_OK,
+                len: 0,
+            }
+        );
+        assert_eq!(proxy.transport().forwarded, 0);
+        assert_eq!(proxy.transport().last_how, Some(ProxyDisposition::Emulated));
+
+        let mut fwd_alloc = [0u8; 32];
+        fwd_alloc[12..16].copy_from_slice(&0xc36fu32.to_le_bytes());
+        assert_eq!(
+            proxy
+                .handle_guest_rpc(RPC_FN_GSP_RM_ALLOC, &fwd_alloc, &mut reply)
+                .unwrap(),
+            ProxyRpcReply::Reply {
+                status: NV_OK,
+                len: 0,
+            }
+        );
+        assert_eq!(proxy.transport().forwarded, 1);
+    }
 }

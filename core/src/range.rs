@@ -128,4 +128,52 @@ pub fn copy_to(buf: &mut [u8], addr: u64, src: &[u8]) -> (r: Result<(), RangeErr
     Ok(())
 }
 
+/// 4 KiB page size (`0x1000`).
+pub const PAGE_SIZE_4K: u64 = 0x1000;
+
+/// Checked 4 KiB page-span calculation for an unaligned guest physical range
+/// `[gpa, gpa + size)`.
+///
+/// Returns `Some((first_page, page_count))` where `first_page` is the 4 KiB
+/// page-aligned base (`<= gpa`) and `page_count >= 1` is the exact number of
+/// 4 KiB pages covering every byte in `[gpa, gpa + size)`, including the final
+/// page when `gpa` is unaligned.
+///
+/// Returns `None` if `size == 0` or `gpa + size` overflows `u64`.
+pub fn page_span_count(gpa: u64, size: u64) -> (r: Option<(u64, u64)>)
+    ensures
+        (size == 0 || (gpa as int) + (size as int) > u64::MAX as int) <==> r.is_none(),
+        match r {
+            Some((first_page, page_count)) => {
+                size > 0
+                    && (gpa as int) + (size as int) <= u64::MAX as int
+                    && (first_page as int) % (PAGE_SIZE_4K as int) == 0
+                    && (first_page as int) <= (gpa as int)
+                    && (gpa as int) < (first_page as int) + (PAGE_SIZE_4K as int)
+                    && page_count >= 1
+                    && (first_page as int) + (page_count as int) * (PAGE_SIZE_4K as int)
+                        >= (gpa as int) + (size as int)
+                    && (first_page as int) + ((page_count as int) - 1) * (PAGE_SIZE_4K as int)
+                        <= (gpa as int) + (size as int) - 1
+                    && (first_page as int) + ((page_count as int) - 1) * (PAGE_SIZE_4K as int)
+                        <= u64::MAX as int
+            }
+            None => true,
+        },
+{
+    if size == 0 {
+        return None;
+    }
+    let end = match gpa.checked_add(size) {
+        Some(e) => e,
+        None => return None,
+    };
+    let last_byte = end - 1;
+    let first_pfn = gpa / PAGE_SIZE_4K;
+    let last_pfn = last_byte / PAGE_SIZE_4K;
+    let first_page = first_pfn * PAGE_SIZE_4K;
+    let page_count = (last_pfn - first_pfn) + 1;
+    Some((first_page, page_count))
+}
+
 } // verus!

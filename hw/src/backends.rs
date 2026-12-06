@@ -116,7 +116,10 @@ struct ForwardChannelEntry {
 enum ForwardSlot {
     Empty,
     Active(ForwardChannelEntry),
-    Quarantined(OwnerKey),
+    Quarantined {
+        owner: OwnerKey,
+        host_chan_handle: u32,
+    },
 }
 
 /// Flavor 1 execution backend: direct RM-forwarded guest channels.
@@ -170,6 +173,18 @@ impl<const MAX_CH: usize, S: ForwardHostOps> ForwardBackend<MAX_CH, S> {
         count
     }
 
+    /// Count quarantined channels retained due to unconfirmed preemption/cleanup.
+    #[must_use]
+    pub fn quarantined_channels(&self) -> usize {
+        let mut count: usize = 0;
+        for slot in &self.slots {
+            if matches!(slot, ForwardSlot::Quarantined { .. }) {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+
     fn find_free_slot(&self) -> Option<usize> {
         for (idx, slot) in self.slots.iter().enumerate() {
             if matches!(slot, ForwardSlot::Empty) {
@@ -195,7 +210,7 @@ impl<const MAX_CH: usize, S: ForwardHostOps> ForwardBackend<MAX_CH, S> {
                 }
                 Ok(entry)
             }
-            ForwardSlot::Quarantined(q_owner) => {
+            ForwardSlot::Quarantined { owner: q_owner, .. } => {
                 if *q_owner == owner {
                     Err(HwError::QuarantineRequired)
                 } else {
@@ -228,13 +243,31 @@ impl<const MAX_CH: usize, S: ForwardHostOps> ChannelBackend for ForwardBackend<M
             Ok(())
         };
         if let Err(err) = promote_res {
-            let _ = self.ops.preempt_and_free(host_chan_handle);
+            let confirmed = matches!(self.ops.preempt_and_free(host_chan_handle), Ok(true));
+            if !confirmed {
+                if let Some(slot) = self.slots.get_mut(idx) {
+                    *slot = ForwardSlot::Quarantined {
+                        owner: req.owner,
+                        host_chan_handle,
+                    };
+                }
+                return Err(HwError::QuarantineRequired);
+            }
             return Err(err);
         }
         let host_token = match self.ops.bind_and_schedule(host_chan_handle, req.is_gr) {
             Ok(tok) => tok,
             Err(err) => {
-                let _ = self.ops.preempt_and_free(host_chan_handle);
+                let confirmed = matches!(self.ops.preempt_and_free(host_chan_handle), Ok(true));
+                if !confirmed {
+                    if let Some(slot) = self.slots.get_mut(idx) {
+                        *slot = ForwardSlot::Quarantined {
+                            owner: req.owner,
+                            host_chan_handle,
+                        };
+                    }
+                    return Err(HwError::QuarantineRequired);
+                }
                 return Err(err);
             }
         };
@@ -294,7 +327,10 @@ impl<const MAX_CH: usize, S: ForwardHostOps> ChannelBackend for ForwardBackend<M
             if confirmed {
                 *slot = ForwardSlot::Empty;
             } else {
-                *slot = ForwardSlot::Quarantined(owner);
+                *slot = ForwardSlot::Quarantined {
+                    owner,
+                    host_chan_handle,
+                };
             }
         }
         if confirmed { Ok(()) } else { Err(HwError::QuarantineRequired) }
@@ -414,8 +450,34 @@ impl VerbatimLaneEntry {
         }
     }
 
-    fn push_burst(&mut self, burst: PendingBurst) -> Result<(), HwError> {
-        if self.in_flight >= VPIPE_MAX {
+    fn tail_slot_in_use(&self, tail_slot: u8) -> bool {
+        let mask = VPIPE_MAX.wrapping_sub(1);
+        let mut k: usize = 0;
+        while k < self.in_flight {
+            let idx = self.head.wrapping_add(k) & mask;
+            if let Some(b) = self.ring.get(idx)
+                && b.tail_slot == tail_slot
+            {
+                return true;
+            }
+            k = k.saturating_add(1);
+        }
+        false
+    }
+
+    fn peek_next_seq_and_slot(&self) -> Result<(u32, u8), HwError> {
+        if self.in_flight >= VPIPE_MAX || self.tail_slot_in_use(self.next_tail_slot) {
+            return Err(HwError::BufferTooSmall);
+        }
+        Ok((self.next_seq, self.next_tail_slot))
+    }
+
+    fn commit_burst(&mut self, burst: PendingBurst) -> Result<(), HwError> {
+        if self.in_flight >= VPIPE_MAX
+            || burst.tail_slot != self.next_tail_slot
+            || burst.tail_seq != self.next_seq
+            || self.tail_slot_in_use(burst.tail_slot)
+        {
             return Err(HwError::BufferTooSmall);
         }
         let tail_idx = self.head.wrapping_add(self.in_flight) & (VPIPE_MAX.wrapping_sub(1));
@@ -425,6 +487,9 @@ impl VerbatimLaneEntry {
         *slot = burst;
         self.in_flight = self.in_flight.saturating_add(1);
         self.vas_hold_active = true;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let mask = u8::try_from(VPIPE_MAX.wrapping_sub(1)).unwrap_or(3);
+        self.next_tail_slot = self.next_tail_slot.wrapping_add(1) & mask;
         Ok(())
     }
 
@@ -444,15 +509,6 @@ impl VerbatimLaneEntry {
         if self.in_flight == 0 {
             self.vas_hold_active = false;
         }
-    }
-
-    fn allocate_seq_and_slot(&mut self) -> (u32, u8) {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        let slot = self.next_tail_slot;
-        let mask = u8::try_from(VPIPE_MAX.wrapping_sub(1)).unwrap_or(3);
-        self.next_tail_slot = self.next_tail_slot.wrapping_add(1) & mask;
-        (seq, slot)
     }
 }
 
@@ -634,11 +690,8 @@ impl<const MAX_CH: usize, S: VerbatimHostOps> ChannelBackend for VerbatimBackend
         entries: &[GpfifoEntry],
     ) -> Result<(), HwError> {
         let (host_lane_handle, tail_seq, tail_slot) = {
-            let entry = self.checked_entry_mut(owner, chan)?;
-            if entry.in_flight >= VPIPE_MAX {
-                return Err(HwError::BufferTooSmall);
-            }
-            let (seq, slot) = entry.allocate_seq_and_slot();
+            let entry = self.checked_entry(owner, chan)?;
+            let (seq, slot) = entry.peek_next_seq_and_slot()?;
             (entry.host_lane_handle, seq, slot)
         };
 
@@ -647,7 +700,7 @@ impl<const MAX_CH: usize, S: VerbatimHostOps> ChannelBackend for VerbatimBackend
                 .submit_gpfifo_with_tail(host_lane_handle, entries, tail_slot, tail_seq)?;
 
         let entry = self.checked_entry_mut(owner, chan)?;
-        entry.push_burst(PendingBurst {
+        entry.commit_burst(PendingBurst {
             guest_gp_put,
             tail_seq,
             tail_slot,
@@ -710,5 +763,180 @@ impl<const MAX_CH: usize, S: VerbatimHostOps> ChannelBackend for VerbatimBackend
             }
         }
         if confirmed { Ok(()) } else { Err(HwError::QuarantineRequired) }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+    use vgpu_core::types::{Generation, VmId, VramSlice, WIN_2M};
+
+    struct FailingCleanupForwardOps {
+        fail_promote: bool,
+        fail_bind: bool,
+        cleanup_confirmed: bool,
+    }
+
+    impl ForwardHostOps for FailingCleanupForwardOps {
+        fn alloc_channel(&mut self, _req: &ChannelCreateReq) -> Result<u32, HwError> {
+            Ok(0x1111_2222)
+        }
+
+        fn promote_ctx(
+            &mut self,
+            _host_chan_handle: u32,
+            _req: &ChannelCreateReq,
+        ) -> Result<(), HwError> {
+            if self.fail_promote {
+                Err(HwError::GspStatus(0x56))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn bind_and_schedule(
+            &mut self,
+            _host_chan_handle: u32,
+            _is_gr: bool,
+        ) -> Result<u32, HwError> {
+            if self.fail_bind {
+                Err(HwError::GspStatus(0x57))
+            } else {
+                Ok(0x99)
+            }
+        }
+
+        fn ring_host_doorbell(&mut self, _host_token: u32, _guest_gp_put: u32) -> Result<(), HwError> {
+            Ok(())
+        }
+
+        fn poll_host_completion(&mut self, _host_chan_handle: u32) -> Result<Option<u32>, HwError> {
+            Ok(None)
+        }
+
+        fn preempt_and_free(&mut self, _host_chan_handle: u32) -> Result<bool, HwError> {
+            Ok(self.cleanup_confirmed)
+        }
+    }
+
+    struct FlakyVerbatimOps {
+        fail_submit: bool,
+        submitted_slots: [u8; 8],
+        submitted_count: usize,
+    }
+
+    impl VerbatimHostOps for FlakyVerbatimOps {
+        fn build_user_lane(
+            &mut self,
+            _req: &ChannelCreateReq,
+        ) -> Result<VerbatimLaneReadback, HwError> {
+            Ok(VerbatimLaneReadback {
+                host_lane_handle: 0x3333_4444,
+                host_token: 0x77,
+                ramfc_auth_level: RamfcAuthLevel::User,
+                deny_phys_ce: true,
+            })
+        }
+
+        fn submit_gpfifo_with_tail(
+            &mut self,
+            _host_lane_handle: u32,
+            _entries: &[GpfifoEntry],
+            tail_slot: u8,
+            tail_seq: u32,
+        ) -> Result<u32, HwError> {
+            if self.fail_submit {
+                return Err(HwError::PriError);
+            }
+            if let Some(slot) = self.submitted_slots.get_mut(self.submitted_count) {
+                *slot = tail_slot;
+                self.submitted_count = self.submitted_count.saturating_add(1);
+            }
+            Ok(tail_seq)
+        }
+
+        fn read_tail_sem_and_host_get(
+            &mut self,
+            _host_lane_handle: u32,
+            _tail_slot: u8,
+        ) -> Result<TailPollReadback, HwError> {
+            Ok(TailPollReadback {
+                sem_value: 0,
+                host_get: 0,
+            })
+        }
+
+        fn preempt_and_free_lane(&mut self, _host_lane_handle: u32) -> Result<bool, HwError> {
+            Ok(true)
+        }
+    }
+
+    fn test_req() -> ChannelCreateReq {
+        ChannelCreateReq {
+            owner: OwnerKey {
+                vm: VmId(1),
+                generation: Generation(1),
+            },
+            slice: VramSlice {
+                base: 2 * WIN_2M,
+                size: 4 * WIN_2M,
+            },
+            guest_chan_handle: 0x100,
+            guest_vas_handle: 0x200,
+            host_vas_handle: 0x300,
+            guest_userd_slice_off: 0,
+            gpfifo_va: 0x1000_0000,
+            gpfifo_entries: 64,
+            is_gr: true,
+        }
+    }
+
+    #[test]
+    fn forward_backend_quarantines_slot_when_cleanup_fails_after_promote_or_bind_error() {
+        let req = test_req();
+        let mut be_promote = ForwardBackend::<2, _>::new(FailingCleanupForwardOps {
+            fail_promote: true,
+            fail_bind: false,
+            cleanup_confirmed: false,
+        });
+        assert_eq!(be_promote.create_channel(&req), Err(HwError::QuarantineRequired));
+        assert_eq!(be_promote.quarantined_channels(), 1);
+
+        let mut be_bind = ForwardBackend::<2, _>::new(FailingCleanupForwardOps {
+            fail_promote: false,
+            fail_bind: true,
+            cleanup_confirmed: false,
+        });
+        assert_eq!(be_bind.create_channel(&req), Err(HwError::QuarantineRequired));
+        assert_eq!(be_bind.quarantined_channels(), 1);
+    }
+
+    #[test]
+    fn verbatim_backend_does_not_advance_tail_slot_on_repeated_submit_failures() {
+        let req = test_req();
+        let mut be = VerbatimBackend::<2, _>::new(FlakyVerbatimOps {
+            fail_submit: false,
+            submitted_slots: [0xff; 8],
+            submitted_count: 0,
+        });
+        let ch = be.create_channel(&req).unwrap();
+
+        // First burst succeeds on tail_slot 0 and stays outstanding.
+        be.on_doorbell(req.owner, ch, 1, &[]).unwrap();
+        assert_eq!(be.in_flight_count(req.owner, ch).unwrap(), 1);
+        assert_eq!(be.ops().submitted_slots[0], 0);
+
+        // Simulate 5 consecutive submission failures (more than VPIPE_MAX = 4).
+        be.ops_mut().fail_submit = true;
+        for _ in 0..5 {
+            assert_eq!(be.on_doorbell(req.owner, ch, 2, &[]), Err(HwError::PriError));
+        }
+
+        // Next successful submission MUST use tail_slot 1 (never wrapping onto outstanding slot 0).
+        be.ops_mut().fail_submit = false;
+        be.on_doorbell(req.owner, ch, 2, &[]).unwrap();
+        assert_eq!(be.in_flight_count(req.owner, ch).unwrap(), 2);
+        assert_eq!(be.ops().submitted_slots[1], 1);
     }
 }

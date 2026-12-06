@@ -15,10 +15,12 @@ use core::ptr;
 use vgpu_core::allowlist::{
     Action, EffectiveDecision, PolicyMode, decide_alloc_class, decide_rm_control, decide_rpc_fn,
 };
-use vgpu_core::ce_guard::{CeGuard, CeHit, CeMode, CeVerdict, plan_phys_ce_vid_copy};
+use vgpu_core::ce_guard::{
+    CeGuard, CeHit, CeMode, CeVerdict, plan_phys_ce_pitched_copy, plan_phys_ce_vid_copy,
+};
 use vgpu_core::kind::sanitize_kind;
 use vgpu_core::leaf::{VolPolicy, build_vid_leaf, vid_leaf_in_slice};
-use vgpu_core::range::range_ok;
+use vgpu_core::range::{page_span_count, range_ok};
 use vgpu_core::types::{VramSlice, slice_ok, window_in_host_va_hole};
 
 use vgpu_hw::ga102::{WprLayout, compute_wpr_layout};
@@ -30,6 +32,8 @@ mod boot_ffi;
 pub use boot_ffi::*;
 mod heap_ffi;
 pub use heap_ffi::*;
+mod mdev_ffi;
+pub use mdev_ffi::*;
 
 #[cfg(kani)]
 mod kani_proofs;
@@ -641,6 +645,60 @@ pub extern "C" fn vgpu_range_ok(off: u64, len: u64, cap: u64) -> bool {
     range_ok(off, len, cap)
 }
 
+/// Checked 4 KiB page-span calculation for an unaligned `[gpa, gpa + size)` range.
+///
+/// On `VGPU_OK`, writes the 4 KiB-aligned first page base (`gpa & !0xfff`) to
+/// `*out_first_page` and the exact non-zero page count covering every byte in
+/// `[gpa, gpa + size)` (including the final page when `gpa` is unaligned) to
+/// `*out_page_count`.
+///
+/// Rejects `size == 0`, `gpa + size` overflow, or null/misaligned output
+/// pointers with `VGPU_ERR_INVAL` (zeroing valid output pointers on failure).
+///
+/// # Safety
+/// If `out_first_page` and `out_page_count` are non-null, they must be valid
+/// for aligned writes of `u64`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_page_span_count(
+    gpa: u64,
+    size: u64,
+    out_first_page: *mut u64,
+    out_page_count: *mut u64,
+) -> i32 {
+    if out_first_page.is_null()
+        || !out_first_page.is_aligned()
+        || out_page_count.is_null()
+        || !out_page_count.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    let Some((first_page, page_count)) = page_span_count(gpa, size) else {
+        #[allow(unsafe_code)]
+        // SAFETY: `out_first_page` was checked non-null and aligned above.
+        unsafe {
+            ptr::write(out_first_page, 0);
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: `out_page_count` was checked non-null and aligned above.
+        unsafe {
+            ptr::write(out_page_count, 0);
+        }
+        return VGPU_ERR_INVAL;
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `out_first_page` was checked non-null and aligned above.
+    unsafe {
+        ptr::write(out_first_page, first_page);
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `out_page_count` was checked non-null and aligned above.
+    unsafe {
+        ptr::write(out_page_count, page_count);
+    }
+    VGPU_OK
+}
+
 /// Validates that `[base, base + size)` is a non-zero, 2 MiB-aligned VRAM slice
 /// wholly below `2^37` bytes (`FB_MAX_ADDR`).
 #[allow(unsafe_code)]
@@ -851,6 +909,62 @@ pub unsafe extern "C" fn vgpu_phys_ce_plan(
         size: slice_size,
     };
     let Some((host_src, host_dst)) = plan_phys_ce_vid_copy(sl, guest_src, guest_dst, len) else {
+        return VGPU_ERR_DENIED;
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `out_plan` was checked non-null and aligned above.
+    unsafe {
+        ptr::write(out_plan, VgpuPhysCePlan { host_src, host_dst });
+    }
+    VGPU_OK
+}
+
+/// Validates and relocates a 2D pitched guest physical-mode CE VID->VID DMA
+/// transfer (`line_cnt` lines of `line_len` bytes with strides `src_pitch` /
+/// `dst_pitch`) against `[slice_base, slice_base + slice_size)` (SPEC I4).
+///
+/// Rejects `line_len == 0`, `line_cnt == 0`, invalid slices, arithmetic
+/// overflow in `(line_cnt - 1) * pitch + line_len`, or any line extending past
+/// the slice. On any refusal, zeroes `*out_plan` (`host_src = 0, host_dst = 0`)
+/// so no authorization is produced on failure.
+///
+/// # Safety
+/// If `out_plan` is non-null, it must be valid for aligned writes of `VgpuPhysCePlan`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_ce_check_dma(
+    slice_base: u64,
+    slice_size: u64,
+    guest_src: u64,
+    guest_dst: u64,
+    line_len: u64,
+    line_cnt: u64,
+    src_pitch: u64,
+    dst_pitch: u64,
+    out_plan: *mut VgpuPhysCePlan,
+) -> i32 {
+    if out_plan.is_null() || !out_plan.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let sl = VramSlice {
+        base: slice_base,
+        size: slice_size,
+    };
+    let Some((host_src, host_dst)) = plan_phys_ce_pitched_copy(
+        sl, guest_src, guest_dst, line_len, line_cnt, src_pitch, dst_pitch,
+    ) else {
+        #[allow(unsafe_code)]
+        // SAFETY: `out_plan` was checked non-null and aligned above.
+        unsafe {
+            ptr::write(
+                out_plan,
+                VgpuPhysCePlan {
+                    host_src: 0,
+                    host_dst: 0,
+                },
+            );
+        }
         return VGPU_ERR_DENIED;
     };
     #[allow(unsafe_code)]

@@ -1,0 +1,165 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * vgpu_rs_kmod.h - Shared internal declarations between vgpu_rs_kmod.c
+ * (physical GA102 GSP-RM host bring-up) and vgpu_rs_mdev.c (VFIO-mdev
+ * guest virtualization & real-VRAM slice proxy).
+ */
+#ifndef VGPU_RS_KMOD_H
+#define VGPU_RS_KMOD_H
+
+#include <linux/list.h>
+#include <linux/mdev.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+
+#include "vgpu_rs.h"
+
+#define VGPU_PAGE_SIZE          0x1000u
+#define VGPU_QUEUE_PTE_COUNT    129u
+#define VGPU_QUEUE_CMD_PAGE     1u
+#define VGPU_QUEUE_STAT_PAGE    65u
+#define VGPU_QUEUE_CMD_SIZE     0x40000u
+#define VGPU_QUEUE_STAT_SIZE    0x40000u
+#define VGPU_LOG_PAGES          16u
+#define VGPU_RADIX3_CHUNK_PAGES 256u
+#define VGPU_RADIX3_MAX_CHUNKS  128u
+#define VGPU_PROM_MAX_BYTES     0x100000u
+#define VGPU_RX_BUF_SIZE        (16u * VGPU_PAGE_SIZE)
+
+struct dma_chunk {
+	void *va;
+	dma_addr_t dma;
+	void **page_va;
+	dma_addr_t *page_dma;
+	u32 pages;
+};
+
+struct radix3_buf {
+	struct dma_chunk table;
+	struct dma_chunk chunks[VGPU_RADIX3_MAX_CHUNKS];
+	u32 nr_chunks;
+	u32 data_pages;
+	u32 l2_pages;
+};
+
+struct msgq_tx_hdr {
+	__le32 version;
+	__le32 size;
+	__le32 msg_size;
+	__le32 msg_count;
+	__le32 write_ptr;
+	__le32 flags;
+	__le32 rx_hdr_off;
+	__le32 entry_off;
+};
+
+struct vgpu_rs_dev {
+	struct pci_dev *pdev;
+	struct pci_dev *bridge;
+	struct pci_dev *sibling;
+	void __iomem *bar0_lo;   /* BAR0 [0x000000 .. 0x700000) UC */
+	void __iomem *pramin_wc; /* BAR0 [0x700000 .. 0x800000) WC for fast VRAM scrub/copy */
+	void __iomem *bar0_hi;   /* BAR0 [0x800000 .. 0x1000000) UC */
+	struct vgpu_host_boot boot;
+	bool region_req;
+	bool dev_enabled;
+	bool pm_locked;
+	bool gsp_booted;
+	bool boot_leaked;
+
+	/* Cached physical GPU VBIOS PROM image (for guest PROM reads) */
+	u8 *vbios_rom;
+	u32 vbios_len;
+
+	/* M3.1 DMA staging buffers */
+	struct dma_chunk wpr_meta;
+	struct dma_chunk libos_args;
+	struct dma_chunk gsp_args;
+	struct dma_chunk fmc;
+	struct dma_chunk signature;
+	struct dma_chunk login;
+	struct dma_chunk logrm;
+	struct dma_chunk queue;
+	struct radix3_buf radix3;
+
+	/* Staged HS ucode buffers (kept for clean teardown) */
+	void *fwsec_frts_va;
+	dma_addr_t fwsec_frts_dma;
+	u32 fwsec_frts_size;
+	struct vgpu_brom_params fwsec_frts_brom;
+
+	void *fwsec_sb_va;
+	dma_addr_t fwsec_sb_dma;
+	u32 fwsec_sb_size;
+	struct vgpu_brom_params fwsec_sb_brom;
+
+	void *booter_load_va;
+	dma_addr_t booter_load_dma;
+	u32 booter_load_size;
+	struct vgpu_brom_params booter_load_brom;
+
+	void *booter_unload_va;
+	dma_addr_t booter_unload_dma;
+	u32 booter_unload_size;
+	struct vgpu_brom_params booter_unload_brom;
+
+	/* Status queue cursor */
+	bool stat_linked;
+	u32 stat_msg_count;
+	u32 stat_entry_off;
+	u32 stat_rp;
+
+	/* M4/M6 host RM client, Verus-verified FbHeap/HandleMap/TokenMap & locks */
+	struct mutex rpc_lock;
+	struct mutex heap_lock;
+	struct mutex mmu_inv_lock;
+	spinlock_t pramin_lock;
+	u8 *rpc_tx_buf;
+	u8 *rpc_rx_buf;
+	struct vgpu_gsp_static_info static_info;
+	u8 *static_info_raw;
+	size_t static_info_raw_len;
+	struct vgpu_fb_region_info fb_regions;
+	struct vgpu_fbheap *fbheap;
+	struct vgpu_handlemap *hmap;
+	struct vgpu_tokenmap *tmap;
+	u32 host_client;
+	u32 host_device;
+	u32 host_subdevice;
+	u64 fb_bytes;
+	u64 usable_base;
+	u64 usable_size;
+
+	/* M6 VFIO-mdev parent state */
+	struct mdev_parent mdev_parent;
+	bool mdev_parent_registered;
+	bool mdev_driver_registered;
+	struct mutex mdev_lock;
+	struct list_head mdev_list;
+	u32 next_vm_id;
+	u64 next_generation;
+};
+
+/* Host GPU helpers implemented in vgpu_rs_kmod.c */
+u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
+void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
+void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
+			  void *buf, size_t len, bool write);
+int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
+int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
+			 const void *req, size_t req_len,
+			 u32 *out_rpc_result,
+			 void *out_reply, size_t out_cap,
+			 size_t *out_reply_len);
+int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
+			      u32 h_dev, u32 h_subdev);
+int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
+			     u32 h_parent, u32 h_object);
+
+/* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
+int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
+void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
+
+#endif /* VGPU_RS_KMOD_H */

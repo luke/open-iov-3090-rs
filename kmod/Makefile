@@ -7,9 +7,9 @@ RUSTFLAGS_KMOD := -Crelocation-model=static -Ccode-model=kernel \
 A := ../target/x86_64-unknown-none/release/libvgpu_staticlib.a
 
 SYMS := \
-	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole \
+	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
-	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
+	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan vgpu_ce_check_dma \
 	vgpu_allowlist_decide vgpu_boot_init vgpu_boot_state \
 	vgpu_boot_check_clean vgpu_boot_wpr_layout vgpu_boot_fwsec_frts \
 	vgpu_boot_preboot_rpcs vgpu_boot_booter_load \
@@ -25,7 +25,19 @@ SYMS := \
 	vgpu_fbheap_scrub_submit vgpu_fbheap_scrub_done vgpu_fbheap_alloc_slice \
 	vgpu_fbheap_in_slice vgpu_fbheap_release_slice \
 	vgpu_rm_probe_static_info vgpu_rm_alloc_host_client \
-	vgpu_rm_get_fb_regions vgpu_rm_free_object
+	vgpu_rm_get_fb_regions vgpu_rm_free_object \
+	vgpu_guest_bar0_storage_size vgpu_guest_bar0_init \
+	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
+	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
+	vgpu_guest_bar0_state vgpu_guest_bar0_window \
+	vgpu_handlemap_storage_size vgpu_handlemap_init \
+	vgpu_handlemap_insert vgpu_handlemap_lookup \
+	vgpu_handlemap_remove vgpu_handlemap_purge_owner \
+	vgpu_tokenmap_storage_size vgpu_tokenmap_storage_align \
+	vgpu_tokenmap_init vgpu_tokenmap_insert \
+	vgpu_tokenmap_lookup vgpu_tokenmap_remove vgpu_tokenmap_remove_by_host \
+	vgpu_tokenmap_purge_owner \
+	vgpu_rm_raw_rpc vgpu_rpc_encode_reply
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

@@ -663,6 +663,136 @@ pub fn plan_phys_ce_vid_fill(slice: VramSlice, guest_dst: u64, len: u64) -> (r: 
     Some(slice.base + guest_dst)
 }
 
+/// Spec: exact unbounded-integer byte footprint of a 2D pitched CE transfer
+/// with `line_cnt >= 1` lines of `line_len >= 1` bytes and stride `pitch`.
+pub open spec fn spec_pitched_span(line_len: u64, line_cnt: u64, pitch: u64) -> int {
+    ((line_cnt as int) - 1) * (pitch as int) + (line_len as int)
+}
+
+/// Checked byte span `(line_cnt - 1) * pitch + line_len` for a 2D pitched CE
+/// transfer. Returns `None` if `line_len == 0`, `line_cnt == 0`, or the span
+/// overflows `u64`.
+pub fn pitched_span(line_len: u64, line_cnt: u64, pitch: u64) -> (r: Option<u64>)
+    ensures
+        (line_len == 0 || line_cnt == 0) ==> r.is_none(),
+        match r {
+            Some(span) => line_len > 0
+                && line_cnt > 0
+                && (span as int) == spec_pitched_span(line_len, line_cnt, pitch)
+                && (span as int) >= (line_len as int),
+            None => line_len == 0
+                || line_cnt == 0
+                || spec_pitched_span(line_len, line_cnt, pitch) > u64::MAX as int,
+        },
+{
+    if line_len == 0 || line_cnt == 0 {
+        return None;
+    }
+    let strides = line_cnt - 1;
+    let stride_bytes = match strides.checked_mul(pitch) {
+        Some(v) => v,
+        None => return None,
+    };
+    stride_bytes.checked_add(line_len)
+}
+
+/// Spec: line `k` of a 2D pitched copy lies wholly inside `[slice.base, slice.base + slice.size)`
+/// and below `FB_MAX_ADDR` on both source and destination.
+pub open spec fn spec_pitched_line_in_slice(
+    slice: VramSlice,
+    host_src: u64,
+    host_dst: u64,
+    src_pitch: u64,
+    dst_pitch: u64,
+    line_len: u64,
+    k: int,
+) -> bool {
+    (slice.base as int) <= (host_src as int) + k * (src_pitch as int)
+        && (host_src as int) + k * (src_pitch as int) + (line_len as int)
+            <= (slice.base as int) + (slice.size as int)
+        && (host_src as int) + k * (src_pitch as int) + (line_len as int) <= (FB_MAX_ADDR as int)
+        && (slice.base as int) <= (host_dst as int) + k * (dst_pitch as int)
+        && (host_dst as int) + k * (dst_pitch as int) + (line_len as int)
+            <= (slice.base as int) + (slice.size as int)
+        && (host_dst as int) + k * (dst_pitch as int) + (line_len as int) <= (FB_MAX_ADDR as int)
+}
+
+/// Validate and relocate a 2D pitched guest physical-mode CE VID->VID copy
+/// against `slice`.
+///
+/// Proves **SPEC I4** for pitched transfers (`line_cnt >= 1`):
+/// * Rejects `line_len == 0`, `line_cnt == 0`, invalid slices, any `u64`
+///   overflow in `(line_cnt - 1) * pitch + line_len`, or any source/destination
+///   line reaching outside `[slice.base, slice.base + slice.size)`.
+/// * On `Some((host_src, host_dst))`, EVERY line `0 <= k < line_cnt` on both
+///   source and destination lies wholly inside `[slice.base, slice.base + slice.size)`
+///   and below `FB_MAX_ADDR`.
+pub fn plan_phys_ce_pitched_copy(
+    slice: VramSlice,
+    guest_src: u64,
+    guest_dst: u64,
+    line_len: u64,
+    line_cnt: u64,
+    src_pitch: u64,
+    dst_pitch: u64,
+) -> (r: Option<(u64, u64)>)
+    ensures
+        r.is_some() == (spec_slice_ok(slice)
+            && line_len > 0
+            && line_cnt > 0
+            && (guest_src as int) + spec_pitched_span(line_len, line_cnt, src_pitch) <= (slice.size as int)
+            && (guest_dst as int) + spec_pitched_span(line_len, line_cnt, dst_pitch) <= (slice.size as int)),
+        match r {
+            Some((host_src, host_dst)) => (host_src as int)
+                == (slice.base as int) + (guest_src as int)
+                && (host_dst as int) == (slice.base as int) + (guest_dst as int)
+                && (forall|k: int|
+                    0 <= k < line_cnt as int
+                        ==> #[trigger] spec_pitched_line_in_slice(
+                            slice, host_src, host_dst, src_pitch, dst_pitch, line_len, k,
+                        )),
+            None => true,
+        },
+{
+    if !slice_ok(slice) {
+        return None;
+    }
+    let src_span = match pitched_span(line_len, line_cnt, src_pitch) {
+        Some(s) => s,
+        None => return None,
+    };
+    let dst_span = match pitched_span(line_len, line_cnt, dst_pitch) {
+        Some(s) => s,
+        None => return None,
+    };
+    if !range_ok(guest_src, src_span, slice.size) || !range_ok(guest_dst, dst_span, slice.size) {
+        return None;
+    }
+    let host_src = slice.base + guest_src;
+    let host_dst = slice.base + guest_dst;
+    proof {
+        assert forall|k: int| 0 <= k < line_cnt as int implies #[trigger] spec_pitched_line_in_slice(
+            slice, host_src, host_dst, src_pitch, dst_pitch, line_len, k,
+        ) by {
+            assert(0 <= k * (src_pitch as int) && k * (src_pitch as int) <= ((line_cnt as int) - 1) * (src_pitch as int))
+                by (nonlinear_arith)
+                requires
+                    0 <= k,
+                    k <= (line_cnt as int) - 1,
+                    src_pitch >= 0,
+            ;
+            assert(0 <= k * (dst_pitch as int) && k * (dst_pitch as int) <= ((line_cnt as int) - 1) * (dst_pitch as int))
+                by (nonlinear_arith)
+                requires
+                    0 <= k,
+                    k <= (line_cnt as int) - 1,
+                    dst_pitch >= 0,
+            ;
+        };
+    }
+    Some((host_src, host_dst))
+}
+
 } // verus!
 
 impl Default for CeGuard {

@@ -1479,21 +1479,54 @@ impl FbHeap {
     }
 
     /// Exact unbounded-integer check that `[addr, addr + len)` lies inside the
-    /// live, non-releasing slice named by `handle`.
+    /// live, non-releasing slice named by `handle` on an unpoisoned heap.
+    ///
+    /// Returns `false` if the heap is unbuilt or `self.poisoned` is set.
+    /// Under `self.wf(bstate, bowner)`, `in_slice(...) == true` implies:
+    /// * `!self.poisoned`,
+    /// * every block in `[s.first .. s.first + s.n)` is `BlockState::Assigned`
+    ///   with owner `handle.owner` (`bowner[b] == handle.slot + 1`) and clear of
+    ///   all recorded GSP-RM allocations, and
+    /// * the slice is pairwise disjoint from every other live slice (and hence
+    ///   from all other VMs).
     pub fn in_slice(&self, handle: SliceHandle, addr: u64, len: u64) -> (r: bool)
         ensures
             r ==> (
                 self.built
+                    && !self.poisoned
                     && handle.epoch == self.epoch
                     && handle.slot < MAX_SLICES
                     && self.slices[handle.slot as int].live
                     && !self.slices[handle.slot as int].releasing
                     && self.slices[handle.slot as int].owner == handle.owner
+                    && self.slices[handle.slot as int].first <= MAX_BLOCKS
+                    && self.slices[handle.slot as int].n <= MAX_BLOCKS - self.slices[handle.slot as int].first
                     && handle.slice.base <= addr
                     && (addr as int) + (len as int) <= (handle.slice.base as int) + (handle.slice.size as int)
             ),
+            forall|bs: Seq<BlockState>, bo: Seq<u8>|
+                (r && #[trigger] self.wf(bs, bo)) ==> (
+                    (forall|b: int|
+                        self.slices[handle.slot as int].first as int <= b
+                            && b < self.slices[handle.slot as int].first as int + self.slices[handle.slot as int].n as int
+                            ==> (
+                                #[trigger] bs[b] == BlockState::Assigned
+                                    && bo[b] == (handle.slot + 1) as u8
+                                    && rm_clear(self.rm@, self.n_rm as int, b)
+                            ))
+                    && (forall|j: int|
+                        0 <= j < MAX_SLICES as int
+                            && j != handle.slot as int
+                            && (#[trigger] self.slices[j]).live
+                            ==> ranges_disjoint(
+                                self.slices[handle.slot as int].first,
+                                self.slices[handle.slot as int].n,
+                                self.slices[j].first,
+                                self.slices[j].n,
+                            ))
+                ),
     {
-        if !self.built || handle.epoch != self.epoch || handle.slot >= MAX_SLICES {
+        if !self.built || self.poisoned || handle.epoch != self.epoch || handle.slot >= MAX_SLICES {
             return false;
         }
         let s = self.slices[handle.slot];
@@ -1509,6 +1542,114 @@ impl FbHeap {
             return false;
         }
         addr >= base && range_ok(addr - base, len, size)
+    }
+
+    /// Defense-in-depth slice membership check that additionally inspects the
+    /// backing `bstate` and `bowner` arrays across `[s.first .. s.first + s.n)`
+    /// to verify every underlying 2 MiB block is `BlockState::Assigned` to
+    /// `handle.slot + 1` (never quarantined or overlapped by `note_rm_alloc`).
+    #[verifier::loop_isolation(false)]
+    pub fn in_slice_with_blocks(
+        &self,
+        bstate: &[BlockState],
+        bowner: &[u8],
+        handle: SliceHandle,
+        addr: u64,
+        len: u64,
+    ) -> (r: bool)
+        ensures
+            r ==> (
+                self.built
+                    && !self.poisoned
+                    && handle.epoch == self.epoch
+                    && handle.slot < MAX_SLICES
+                    && self.slices[handle.slot as int].live
+                    && !self.slices[handle.slot as int].releasing
+                    && self.slices[handle.slot as int].owner == handle.owner
+                    && self.slices[handle.slot as int].first <= MAX_BLOCKS
+                    && self.slices[handle.slot as int].n <= MAX_BLOCKS - self.slices[handle.slot as int].first
+                    && handle.slice.base <= addr
+                    && (addr as int) + (len as int) <= (handle.slice.base as int) + (handle.slice.size as int)
+                    && self.slices[handle.slot as int].first as int + self.slices[handle.slot as int].n as int <= bstate@.len()
+                    && self.slices[handle.slot as int].first as int + self.slices[handle.slot as int].n as int <= bowner@.len()
+                    && (forall|b: int|
+                        self.slices[handle.slot as int].first as int <= b
+                            && b < self.slices[handle.slot as int].first as int + self.slices[handle.slot as int].n as int
+                            ==> (
+                                #[trigger] bstate@[b] == BlockState::Assigned
+                                    && bowner@[b] == (handle.slot + 1) as u8
+                            ))
+            ),
+            (r && self.wf(bstate@, bowner@)) ==> (
+                (forall|b: int|
+                    self.slices[handle.slot as int].first as int <= b
+                        && b < self.slices[handle.slot as int].first as int + self.slices[handle.slot as int].n as int
+                        ==> rm_clear(self.rm@, self.n_rm as int, b))
+                && (forall|j: int|
+                    0 <= j < MAX_SLICES as int
+                        && j != handle.slot as int
+                        && (#[trigger] self.slices[j]).live
+                        ==> ranges_disjoint(
+                            self.slices[handle.slot as int].first,
+                            self.slices[handle.slot as int].n,
+                            self.slices[j].first,
+                            self.slices[j].n,
+                        ))
+            ),
+    {
+        if !self.in_slice(handle, addr, len) {
+            return false;
+        }
+        let s = self.slices[handle.slot];
+        let first_usize = s.first as usize;
+        let n_usize = s.n as usize;
+        if s.n == 0 || first_usize > bstate.len() || n_usize > bstate.len() - first_usize {
+            return false;
+        }
+        if first_usize > bowner.len() || n_usize > bowner.len() - first_usize {
+            return false;
+        }
+        let tag = (handle.slot + 1) as u8;
+        let mut i: u32 = 0;
+        while i < s.n
+            invariant
+                i <= s.n,
+                s == self.slices[handle.slot as int],
+                first_usize == s.first as usize,
+                n_usize == s.n as usize,
+                first_usize + n_usize <= bstate@.len(),
+                first_usize + n_usize <= bowner@.len(),
+                forall|b: int|
+                    s.first as int <= b < s.first as int + i as int
+                        ==> (#[trigger] bstate@[b] == BlockState::Assigned && bowner@[b] == tag),
+            decreases s.n - i,
+        {
+            let idx = (s.first + i) as usize;
+            if !state_eq(bstate[idx], BlockState::Assigned) || bowner[idx] != tag {
+                return false;
+            }
+            i += 1;
+        }
+        proof {
+            if self.wf(bstate@, bowner@) {
+                assert forall|b: int|
+                    s.first as int <= b < s.first as int + s.n as int
+                    implies rm_clear(self.rm@, self.n_rm as int, b) by {
+                    assert(bstate@[b] == BlockState::Assigned);
+                };
+                assert(forall|j: int|
+                    0 <= j < MAX_SLICES as int
+                        && j != handle.slot as int
+                        && (#[trigger] self.slices[j]).live
+                        ==> ranges_disjoint(
+                            s.first,
+                            s.n,
+                            self.slices[j].first,
+                            self.slices[j].n,
+                        ));
+            }
+        }
+        true
     }
 
     /// Begin releasing a live slice (`Assigned -> Releasing`).

@@ -531,10 +531,14 @@ pub unsafe extern "C" fn vgpu_fbheap_alloc_slice(
     }
 }
 
-/// Returns `1` iff `[addr, addr + len)` lies inside the live slice `handle`.
+/// Returns `1` iff `[addr, addr + len)` lies inside the live, non-releasing,
+/// unpoisoned slice `handle` and every underlying 2 MiB block in the slice is
+/// `Assigned` to `handle`'s slot.
 ///
 /// # Safety
-/// `h` must be initialized; `handle` must be aligned.
+/// `h` must be initialized; `handle` must be aligned. The caller must hold
+/// external synchronization (e.g. mutex) preventing any concurrent mutating
+/// `vgpu_fbheap_*` call on `h` for the duration of this call.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_fbheap_in_slice(
@@ -556,7 +560,7 @@ pub unsafe extern "C" fn vgpu_fbheap_in_slice(
     let Ok(sh) = slice_handle_from_c(unsafe { ptr::read(handle) }) else {
         return 0;
     };
-    u8::from(s.heap.in_slice(sh, addr, len))
+    u8::from(s.heap.in_slice_with_blocks(&s.bstate, &s.bowner, sh, addr, len))
 }
 
 /// Begins and finishes releasing a live slice (`clean != 0` returns blocks to

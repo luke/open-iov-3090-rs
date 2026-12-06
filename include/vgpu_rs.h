@@ -158,6 +158,12 @@ struct vgpu_queue_ops {
  * ------------------------------------------------------------------------- */
 
 bool vgpu_range_ok(uint64_t off, uint64_t len, uint64_t cap);
+int32_t vgpu_page_span_count(
+    uint64_t  gpa,
+    uint64_t  size,
+    uint64_t *out_first_page,
+    uint64_t *out_page_count
+);
 bool vgpu_slice_ok(uint64_t base, uint64_t size);
 bool vgpu_window_in_host_va_hole(uint64_t va_2m);
 bool vgpu_vid_leaf_in_slice(uint64_t slice_base, uint64_t slice_size, uint64_t hpte);
@@ -190,6 +196,18 @@ int32_t vgpu_phys_ce_plan(
     uint64_t                  guest_src,
     uint64_t                  guest_dst,
     uint64_t                  len,
+    struct vgpu_phys_ce_plan *out_plan
+);
+
+int32_t vgpu_ce_check_dma(
+    uint64_t                  slice_base,
+    uint64_t                  slice_size,
+    uint64_t                  guest_src,
+    uint64_t                  guest_dst,
+    uint64_t                  line_len,
+    uint64_t                  line_cnt,
+    uint64_t                  src_pitch,
+    uint64_t                  dst_pitch,
     struct vgpu_phys_ce_plan *out_plan
 );
 
@@ -497,6 +515,16 @@ int32_t vgpu_rpc_decode_record(
 
 /* -------------------------------------------------------------------------
  * M4: Verus-verified FbHeap VRAM slice allocator & host RM discovery RPCs
+ *
+ * EXTERNAL LOCKING CONTRACT (REQUIRED FOR ALL vgpu_fbheap_* CALLS):
+ * `struct vgpu_fbheap` is NOT internally synchronized. Every FFI entry point
+ * taking `struct vgpu_fbheap *` or `const struct vgpu_fbheap *` — INCLUDING
+ * read-only queries such as `vgpu_fbheap_in_slice` — constructs a Rust `&` or
+ * `&mut` reference for the duration of the call. Callers MUST serialize all
+ * accesses to a given `struct vgpu_fbheap` instance with an external lock
+ * (e.g. a kernel `mutex`, or an `rwsem` ensuring no writer runs concurrently
+ * with any reader or writer). Concurrent unsynchronized access is undefined
+ * behavior.
  * ------------------------------------------------------------------------- */
 
 struct vgpu_fbheap;
@@ -615,6 +643,95 @@ int32_t vgpu_rm_free_object(
     uint32_t                     h_root,
     uint32_t                     h_parent,
     uint32_t                     h_object
+);
+
+/* -------------------------------------------------------------------------
+ * M6: VFIO-mdev guest BAR0 virtualization, HandleMap/TokenMap, raw RPC proxy
+ *
+ * EXTERNAL LOCKING CONTRACT (REQUIRED FOR ALL STATEFUL FFI OBJECTS):
+ * `struct vgpu_guest_bar0`, `struct vgpu_handlemap`, `struct vgpu_tokenmap`,
+ * and `struct vgpu_host_boot` are NOT internally synchronized. Every call
+ * taking a pointer to one of these objects — INCLUDING read-only lookups and
+ * queries (`vgpu_guest_bar0_read32`, `vgpu_guest_bar0_state`,
+ * `vgpu_guest_bar0_window`, `vgpu_handlemap_lookup`, `vgpu_tokenmap_lookup`,
+ * `vgpu_boot_state`) — constructs a Rust `&` or `&mut` reference for the
+ * duration of the call. Callers MUST hold external mutex synchronization
+ * around every call on a shared instance; concurrent access with any mutating
+ * call is undefined behavior.
+ * ------------------------------------------------------------------------- */
+
+#define VGPU_ERR_NOT_FOUND     (-2)
+
+#define VGPU_TRAP_NONE            0u
+#define VGPU_TRAP_RAISE_MSIX0     1u
+#define VGPU_TRAP_MMU_INVALIDATE  2u
+#define VGPU_TRAP_DOORBELL        3u
+#define VGPU_TRAP_BOOTER_LOADED   4u
+#define VGPU_TRAP_BOOTER_UNLOADED 5u
+#define VGPU_TRAP_GSP_QUEUE_KICK  6u
+
+struct vgpu_guest_bar0;
+struct vgpu_handlemap;
+struct vgpu_tokenmap;
+
+struct vgpu_guest_trap_action {
+    uint32_t kind;
+    uint32_t arg_u32;
+    uint64_t arg_u64;
+};
+
+size_t  vgpu_guest_bar0_storage_size(void);
+int32_t vgpu_guest_bar0_init(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes);
+int32_t vgpu_guest_bar0_reset(struct vgpu_guest_bar0 *g);
+int32_t vgpu_guest_bar0_read32(const struct vgpu_guest_bar0 *g, uint32_t off, uint64_t now_ns, uint32_t *out_val);
+int32_t vgpu_guest_bar0_write32(struct vgpu_guest_bar0 *g, uint32_t off, uint32_t val, struct vgpu_guest_trap_action *out_action);
+int32_t vgpu_guest_bar0_mark_queue_ready(struct vgpu_guest_bar0 *g);
+int32_t vgpu_guest_bar0_raise_gsp_irq(struct vgpu_guest_bar0 *g);
+uint32_t vgpu_guest_bar0_state(const struct vgpu_guest_bar0 *g);
+uint32_t vgpu_guest_bar0_window(const struct vgpu_guest_bar0 *g);
+
+size_t  vgpu_handlemap_storage_size(void);
+int32_t vgpu_handlemap_init(struct vgpu_handlemap *storage);
+int32_t vgpu_handlemap_insert(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_handle, uint32_t host_handle, uint32_t class_id);
+int32_t vgpu_handlemap_lookup(const struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_handle, uint32_t *out_host, uint32_t *out_class);
+int32_t vgpu_handlemap_remove(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_handle, uint32_t *out_host);
+size_t  vgpu_handlemap_purge_owner(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation);
+
+size_t  vgpu_tokenmap_storage_size(void);
+size_t  vgpu_tokenmap_storage_align(void);
+int32_t vgpu_tokenmap_init(struct vgpu_tokenmap *storage);
+int32_t vgpu_tokenmap_insert(struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_token, uint32_t host_token);
+int32_t vgpu_tokenmap_lookup(const struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_token, uint32_t *out_host_token);
+int32_t vgpu_tokenmap_remove(struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_token);
+size_t  vgpu_tokenmap_remove_by_host(struct vgpu_tokenmap *m, uint32_t host_token);
+size_t  vgpu_tokenmap_purge_owner(struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation);
+
+int32_t vgpu_rm_raw_rpc(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint32_t                     function,
+    const uint8_t               *req_payload,
+    size_t                       req_len,
+    uint8_t                     *tx_buf,
+    size_t                       tx_cap,
+    uint8_t                     *rx_buf,
+    size_t                       rx_cap,
+    uint32_t                    *out_rpc_result,
+    size_t                      *out_reply_len
+);
+
+int32_t vgpu_rpc_encode_reply(
+    uint32_t       seq_num,
+    uint32_t       function,
+    uint32_t       rpc_result,
+    uint32_t       rpc_seq,
+    const uint8_t *payload,
+    size_t         payload_len,
+    uint8_t       *out_buf,
+    size_t         out_cap,
+    size_t        *out_total_len
 );
 
 #ifdef __cplusplus

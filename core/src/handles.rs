@@ -5,7 +5,7 @@
 //! cross-VM lookup or stale-generation (ABA) reuse impossible by construction.
 //!
 //! * `#![no_std]`, `#![forbid(unsafe_code)]`, panic-free, zero `assume`/`admit`.
-//! * Fixed-capacity arrays (`MAX_HANDLES = 64`, `MAX_TOKENS = 32`) so there is
+//! * Fixed-capacity arrays (`MAX_HANDLES = 256`, `MAX_TOKENS = 256`) so there is
 //!   no heap allocation on the hot path or inside the verified core.
 #![allow(missing_docs)]
 
@@ -15,10 +15,10 @@ use vstd::prelude::*;
 verus! {
 
 /// Fixed capacity of [`HandleMap`] (forwarded RM handles per map instance).
-pub const MAX_HANDLES: usize = 64;
+pub const MAX_HANDLES: usize = 256;
 
 /// Fixed capacity of [`TokenMap`] (work-submit doorbell tokens per map instance).
-pub const MAX_TOKENS: usize = 32;
+pub const MAX_TOKENS: usize = 256;
 
 /// Sentinel zero owner (invalid for live guests; `VmId(0)` is reserved).
 pub const ZERO_OWNER: OwnerKey = OwnerKey {
@@ -806,6 +806,13 @@ impl TokenMap {
                 && self.entries@[k].owner == owner)
     }
 
+    /// Spec: no occupied slot in the table maps to `host_token`.
+    pub open spec fn spec_host_token_absent(&self, host_token: u32) -> bool {
+        forall|k: int|
+            0 <= k < MAX_TOKENS ==> !((#[trigger] self.entries@[k]).used
+                && self.entries@[k].host_token == host_token)
+    }
+
     /// Construct an empty [`TokenMap`].
     pub fn new() -> (m: Self)
         ensures
@@ -1153,6 +1160,121 @@ impl TokenMap {
         removed
     }
 
+    /// Clear every entry across all owners whose `host_token == host_token`,
+    /// returning how many aliases were purged.
+    ///
+    /// Proves that after `remove_by_host(host_token)`:
+    /// * no occupied slot maps to `host_token` (`spec_host_token_absent`),
+    /// * no `(owner, guest_token)` lookup can return `Some(host_token)`, and
+    /// * every slot mapping to a different host token is completely untouched.
+    pub fn remove_by_host(&mut self, host_token: u32) -> (removed: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            removed <= MAX_TOKENS,
+            final(self).spec_host_token_absent(host_token),
+            forall|o: OwnerKey, t: u32|
+                #[trigger] final(self).spec_lookup(o, t) != Some(host_token),
+            forall|k: int|
+                0 <= k < MAX_TOKENS
+                    && !(old(self).entries@[k].used
+                        && old(self).entries@[k].host_token == host_token)
+                    ==> #[trigger] final(self).entries@[k] == old(self).entries@[k],
+            forall|o: OwnerKey, t: u32|
+                old(self).spec_lookup(o, t) != Some(host_token)
+                    ==> #[trigger] final(self).spec_lookup(o, t) == old(self).spec_lookup(o, t),
+    {
+        let mut i: usize = 0;
+        let mut removed: usize = 0;
+        while i < MAX_TOKENS
+            invariant
+                i <= MAX_TOKENS,
+                removed <= i,
+                self.wf(),
+                forall|k: int|
+                    0 <= k < i
+                        ==> !((#[trigger] self.entries@[k]).used
+                            && self.entries@[k].host_token == host_token),
+                forall|k: int|
+                    0 <= k < i && old(self).entries@[k].used
+                        && old(self).entries@[k].host_token == host_token
+                        ==> !(#[trigger] self.entries@[k]).used,
+                forall|k: int|
+                    0 <= k < MAX_TOKENS
+                        && (k >= i
+                            || !(old(self).entries@[k].used
+                                && old(self).entries@[k].host_token == host_token))
+                        ==> #[trigger] self.entries@[k] == old(self).entries@[k],
+            decreases MAX_TOKENS - i,
+        {
+            let e = self.entries[i];
+            if e.used && e.host_token == host_token {
+                let ghost pre = *self;
+                arr_set(&mut self.entries, i, EMPTY_TOKEN_ENTRY);
+                removed += 1;
+                proof {
+                    assert(self.wf()) by {
+                        assert forall|k: int|
+                            0 <= k < MAX_TOKENS && (#[trigger] self.entries@[k]).used
+                            implies self.entries@[k].owner.vm.0 != 0 by {
+                            assert(k != i as int);
+                            assert(self.entries@[k] == pre.entries@[k]);
+                        }
+                        assert forall|a: int, b: int|
+                            0 <= a < MAX_TOKENS && 0 <= b < MAX_TOKENS && a != b
+                                && (#[trigger] self.entries@[a]).used
+                                && (#[trigger] self.entries@[b]).used
+                            implies !(self.entries@[a].owner == self.entries@[b].owner
+                                && self.entries@[a].guest_token
+                                    == self.entries@[b].guest_token) by {
+                            assert(a != i as int && b != i as int);
+                            assert(self.entries@[a] == pre.entries@[a]);
+                            assert(self.entries@[b] == pre.entries@[b]);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        proof {
+            assert forall|o: OwnerKey, t: u32|
+                #[trigger] self.spec_lookup(o, t) != Some(host_token) by {
+                lemma_token_lookup_from_no_host(*self, o, t, host_token, 0);
+            }
+            assert forall|o: OwnerKey, t: u32|
+                old(self).spec_lookup(o, t) != Some(host_token)
+                implies #[trigger] self.spec_lookup(o, t) == old(self).spec_lookup(o, t) by {
+                assert forall|k: int|
+                    0 <= k < MAX_TOKENS
+                    implies (spec_token_slot_matches(#[trigger] old(self).entries@[k], o, t)
+                        == spec_token_slot_matches(self.entries@[k], o, t)
+                        && (spec_token_slot_matches(old(self).entries@[k], o, t)
+                            ==> old(self).entries@[k].host_token
+                                == self.entries@[k].host_token)) by {
+                    if spec_token_slot_matches(old(self).entries@[k], o, t) {
+                        // By wf, k is the unique slot matching (o, t), so old.spec_lookup(o, t) == Some(old[k].host_token).
+                        assert forall|j: int| 0 <= j < k implies
+                            !spec_token_slot_matches(#[trigger] old(self).entries@[j], o, t) by {
+                            if spec_token_slot_matches(old(self).entries@[j], o, t) {
+                                assert(j != k);
+                            }
+                        }
+                        lemma_token_lookup_from_some(*old(self), o, t, 0, k);
+                        assert(old(self).entries@[k].host_token != host_token);
+                        assert(self.entries@[k] == old(self).entries@[k]);
+                    } else {
+                        if self.entries@[k].used {
+                            assert(self.entries@[k] == old(self).entries@[k]);
+                        }
+                    }
+                }
+                lemma_token_lookup_from_frame(*old(self), *self, o, t, 0);
+            }
+        }
+        removed
+    }
+
     /// Count total occupied token slots.
     pub fn count(&self) -> (c: usize)
         ensures
@@ -1266,6 +1388,34 @@ proof fn lemma_token_lookup_from_frame(
             == spec_token_slot_matches(m2.entries@[idx], owner, guest_token));
         if !spec_token_slot_matches(m1.entries@[idx], owner, guest_token) {
             lemma_token_lookup_from_frame(m1, m2, owner, guest_token, idx + 1);
+        }
+    }
+}
+
+proof fn lemma_token_lookup_from_no_host(
+    m: TokenMap,
+    owner: OwnerKey,
+    guest_token: u32,
+    host_token: u32,
+    idx: int,
+)
+    requires
+        0 <= idx <= MAX_TOKENS as int,
+        forall|k: int|
+            idx <= k < MAX_TOKENS
+                ==> !((#[trigger] m.entries@[k]).used
+                    && m.entries@[k].host_token == host_token),
+    ensures
+        m.spec_lookup_from(owner, guest_token, idx) != Some(host_token),
+    decreases MAX_TOKENS as int - idx,
+{
+    if idx < MAX_TOKENS as int {
+        let e = m.entries@[idx];
+        if spec_token_slot_matches(e, owner, guest_token) {
+            assert(e.used);
+            assert(e.host_token != host_token);
+        } else {
+            lemma_token_lookup_from_no_host(m, owner, guest_token, host_token, idx + 1);
         }
     }
 }

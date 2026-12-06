@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-export PATH="/Users/luke/.cargo/bin:$PATH"
+if [ -d "$HOME/.cargo/bin" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+fi
 exec cargo kani "$@"

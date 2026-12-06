@@ -8,11 +8,7 @@ if [ -d "$HOME/.cargo/bin" ]; then
   export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-DEFAULT_VERUS="/Users/luke/Developer/claude/open-iov-ga102/rust-core-tools/verus/verus"
 VERUS_BIN="${VERUS_BIN:-$(command -v verus || true)}"
-if [ -z "$VERUS_BIN" ] && [ -x "$DEFAULT_VERUS" ]; then
-  VERUS_BIN="$DEFAULT_VERUS"
-fi
 
 echo "==> [1/4] cargo test (--offline)"
 cargo test --offline

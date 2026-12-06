@@ -1,18 +1,46 @@
-# open-iov-lab-rs
+# open-iov-3090-rs
 
-**Formally verified, VRAM-only Rust vGPU for NVIDIA GA102 (GeForce RTX 3090, firmware `570.144`) on Linux `vfio-mdev`.**
+**Formally verified, VRAM-only Rust vGPU for NVIDIA GA102 (GeForce RTX 3090, firmware `570.144`) on Linux `vfio-mdev` — running unmodified NVIDIA guest drivers.**
 
-`open-iov-lab-rs` partitions a physical RTX 3090 into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-4g` × 4 or `pci-8g` × 2) with a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
+`open-iov-3090-rs` partitions a physical RTX 3090 into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-4g` × 4 or `pci-8g` × 2) with a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
+
+---
+
+## Live 4-VM Heterogeneous Trust Reel (Single RTX 3090, `pci-4g` × 4)
+
+![4-VM Heterogeneous RTX 3090 vGPU Trust Reel](docs/assets/heterogeneous_4vm_trust_reel.png)
+
+All four VMs running simultaneously on disjoint 4 GiB Verus `FbHeap` slices (`16 GiB` active, reproduced by [`scripts/heterogeneous_4vm_showcase.sh`](scripts/heterogeneous_4vm_showcase.sh)) with **0 host faults, 0 Xids, and 0 IOMMU errors**:
+
+- **VM1:** Real-time CUDA 3D 4×SSAA Raytracer (**1,661 FPS**) + cuBLAS FP16 Tensor Cores (**140.7 TFLOP/s**)
+- **VM2:** Unmodified Google Chrome 147 WebGL 2.0 on RTX 3090 OpenGL 4.6
+- **VM3:** Vulkan 1.4.303 compute (**211.2 GB/s**, `0` errors) + OpenGL 4.6 hardware-accelerated 3D
+- **VM4:** NVENC 13.0 (`openSessionEx=0`, H.264/HEVC) + 3-Process concurrent CUDA + 128 MiB Pinned PCIe DMA (**24.13 GB/s**)
+
+---
+
+## Performance: `vgpu_rs` vs Direct Full-GPU VFIO Passthrough
+
+Measured on real RTX 3090 (GA102, firmware `570.144`, Proxmox VE Linux 7.0) with [`scripts/perf_profile.sh`](scripts/perf_profile.sh) and [`scripts/live_compute_bench.sh`](scripts/live_compute_bench.sh):
+
+| Benchmark | Direct Full-GPU VFIO | `vgpu_rs` (1-VM `pci-4g`) | Ratio |
+| :--- | :---: | :---: | :---: |
+| **GDDR6X D2D Bandwidth** | `837.7 GB/s` | **`842.2 GB/s`** | **100.5%** |
+| **cuBLAS FP32 SGEMM** | `26.12 TFLOP/s` | **`25.98 TFLOP/s`** | **99.5%** |
+| **cuBLAS FP16 Tensor Core** | `137.72 TFLOP/s` | **`139.04 TFLOP/s`** | **101.0%** |
+| **Pinned PCIe H2D DMA** | `26.16 GB/s` | **`25.56 GB/s`** | **97.7%** |
+| **Pinned PCIe D2H DMA** | `26.29 GB/s` | **`26.36 GB/s`** | **100.2%** |
+| **`cudaMalloc` + map (64 MiB)** | `0.85 ms` | **`3.94 ms`** | 70× faster vs V1 |
+| **OpenGL 4.6 tiny-draw (`gl3d`)** | `28,966 FPS` | **`19,050 FPS`** | **65.8%** (11.8× vs V1) |
+
+4-VM concurrent compute sustains up to **705 GB/s** / **134.0 TFLOP/s** peak per VM and **20k–36k FPS** OpenGL 4.6 across all 4 VMs.
 
 ---
 
 ## Status — Production-Hardened & Verified on Real RTX 3090 Hardware (Up to 4 Concurrent VMs)
 
-- **Real 2-VM (`pci-8g` × 2) & 4-VM (`pci-4g` × 4) GA102 RTX 3090 (`570.144`) virtualization on Proxmox VE (Linux 7.0):**
-  - Simultaneous 4-VM heterogeneous workloads verified on disjoint 4 GiB Verus `FbHeap` slices (`16 GiB` active, [`scripts/heterogeneous_4vm_showcase.sh`](scripts/heterogeneous_4vm_showcase.sh)): **CUDA 3D 4×SSAA Raytracer** (`1,661 FPS`) + **cuBLAS Tensor Cores** (`140.7 TF`), **Google Chrome WebGL 2.0**, **Vulkan 1.4.303** (`211.2 GB/s`, `0` errors) + **OpenGL 4.6**, and **NVENC 13.0** (`openSessionEx=0`, H.264/HEVC) + **3-Process CUDA** + **128 MiB Pinned PCIe DMA** (`24.13 GB/s`) — all running concurrently on one physical RTX 3090 with `0` host faults/Xids.
-  - **Direct Full-GPU VFIO parity ([`scripts/perf_profile.sh`](scripts/perf_profile.sh) & [`scripts/live_compute_bench.sh`](scripts/live_compute_bench.sh)):** 1-VM `vgpu_rs` achieves **842.2 GB/s** GDDR6X bandwidth (**100.5%** of direct VFIO `837.7 GB/s`), **25.98 TFLOP/s** FP32 SGEMM (**99.5%** of `26.12 TF`), **139.04 TFLOP/s** FP16 Tensor Core (**101.0%** of `137.72 TF`), **25.54 / 26.36 GB/s** pinned PCIe H2D/D2H DMA (**97.7% / 100.2%** of `26.16 / 26.29 GB/s`), **3.94 ms** 64 MiB `cudaMalloc`+map (70× faster than initial baseline), and **19,050 FPS** OpenGL 4.6 tiny-draw (65.8% of direct VFIO `28,966 FPS`, 11.8× faster than initial baseline); 4-VM concurrent compute sustains up to **705 GB/s** / **134.0 TF** peak per VM and **20k–36k FPS** OpenGL 4.6 across all 4 VMs.
-  - **5/5 live adversarial isolation & crash-containment suite ([`scripts/live_isolation_suite.sh`](scripts/live_isolation_suite.sh)):** 8 GiB 4-VM concurrent VRAM pattern stress (`errs=0`), guest BAR0 PF negative probe (`0x00000000`), mid-CUDA `kill -9` crash containment (`errs=0` on active neighbors), physical `0xDEADBEEF` WC PRAMIN scrub (`4,096 MiB` in `~3.2 s`, `deadbeef_hits=0` after reassignment), and `vgpu-rs-ctl.sh status` health audit.
-  - **0 Xids**, **0 MMU faults**, **0 IOMMU page faults**, and clean `M3.1 teardown CLEAN (WPR2_HI=0x00000000)` on unload.
+- **5/5 live adversarial isolation & crash-containment suite ([`scripts/live_isolation_suite.sh`](scripts/live_isolation_suite.sh)):** 8 GiB 4-VM concurrent VRAM pattern stress (`errs=0`), guest BAR0 PF negative probe (`0x00000000`), mid-CUDA `kill -9` crash containment (`errs=0` on active neighbors), physical `0xDEADBEEF` WC PRAMIN scrub (`4,096 MiB` in `~3.2 s`, `deadbeef_hits=0` after reassignment), and `vgpu-rs-ctl.sh status` health audit.
+- **0 Xids**, **0 MMU faults**, **0 IOMMU page faults**, and clean `M3.1 teardown CLEAN (WPR2_HI=0x00000000)` on unload.
 - **Physical VRAM scrubbing & quarantine:**
   - Real write-combining (WC) PRAMIN zero-fill + readback verification on boot (**24.2 GiB in ~9.9 s**) and on every slice release (**4 GiB in ~3.2 s / 8 GiB in ~8.5 s**), quarantining blocks on any readback mismatch.
 - **Security & concurrency audit hardened (42 total Astra findings resolved):**

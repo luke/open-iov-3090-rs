@@ -324,6 +324,10 @@ struct vgpu_rs_mdev {
 	u64 drain_pt_pages[512]; /* scratch buffer under pt_lock (keeps kernel stack tiny) */
 	u32 dirty_pt_cnt;
 	bool pt_full_resync;
+	u64 ce_recheck_pages[64];
+	u32 ce_recheck_cnt;
+	bool ce_recheck_full;
+	u32 ce_recheck_rem;
 
 	/* Unified direct-mapped software VA->PA TLB for BAR1, BAR3, and CE GPFIFO/PB walks */
 	spinlock_t va_tlb_lock;
@@ -754,6 +758,9 @@ static void mdev_unpin_all(struct vgpu_rs_mdev *m)
 		m->pt_full_resync = true;
 		spin_unlock_irqrestore(&m->dirty_pt_lock, dflags);
 	}
+	m->ce_recheck_cnt = 0;
+	m->ce_recheck_full = false;
+	m->ce_recheck_rem = 0;
 	atomic_inc(&m->va_tlb_gen);
 	atomic_inc(&m->bar_tlb_gen);
 	atomic_set(&m->pt_vram_dirty, 1);
@@ -1773,7 +1780,11 @@ static int mdev_mirror_pd1(struct vgpu_rs_mdev *m, struct vgpu_pt_node *parent_n
 		u32 ap;
 		if ((i & 31u) == 0)
 			cond_resched();
-		if ((s32)i == node->reserved_slot && h_pd1[i] != 0ULL)
+		/* Only skip a GSP-RM server-reserved slot (0x90f10106) when the guest has no
+		 * PDE here (!e) or GSP-RM installed a host VID_MEM server PDE ((h_pd1 & 6)==2).
+		 * Never freeze our own SYS_COH mirrored guest PD0 (e.g. Windows PD1[0] 0..512M)! */
+		if ((s32)i == node->reserved_slot && h_pd1[i] != 0ULL &&
+		    (!e || (h_pd1[i] & 6ULL) == 2ULL))
 			continue;
 		if (e && !(e & 1ULL)) {
 			ap = (u32)((e >> 1) & 3ULL);
@@ -2135,7 +2146,7 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 					usleep_range(50, 100);
 			}
 			if (done && tries <= 2u)
-				udelay(100);
+				usleep_range(600, 900);
 			if (done && sem_ok_log < 3u) {
 				pr_info("vgpu_rs[vm%u]: ce_pt sem OK ho=0x%x tries=%u pages=%u\n",
 					m->vm_id, ch->ho, tries, ch->ce_dirty_cnt);
@@ -2178,8 +2189,10 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 			for (j = 0; j < ch->ce_dirty_cnt; j++)
 				mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
 		}
-		if (ch->ce_dirty_bar)
+		if (ch->ce_dirty_bar) {
 			atomic_inc(&m->bar_tlb_gen);
+			atomic_set(&m->bar1_hw_dirty, 1);
+		}
 
 		if (done) {
 			ch->ce_dirty_state = 0u;
@@ -2205,11 +2218,25 @@ static int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	int ret = 0;
 
 	mutex_lock(&m->chan_lock);
+	if (m->ce_recheck_rem > 0u) {
+		m->ce_recheck_rem--;
+		if (m->ce_recheck_full) {
+			mdev_mark_pt_full_resync(m);
+		} else {
+			for (i = 0; i < m->ce_recheck_cnt; i++)
+				mdev_mark_pt_page_dirty(m, m->ce_recheck_pages[i]);
+		}
+		if (m->ce_recheck_rem == 0u) {
+			m->ce_recheck_cnt = 0u;
+			m->ce_recheck_full = false;
+		}
+		need_walk = true;
+	}
 	/* Fast path: when all page tables live in VID_MEM (!has_sys_pt), every active
 	 * non-phys-CE channel with a valid PDB is already mirrored, and no VRAM PT write,
 	 * CE DMA, or RM RPC occurred since the last sync, skip redundant PRAMIN reads
 	 * and MMU flushes (<100 ns). */
-	if (atomic_read(&m->pt_vram_dirty) == 0 && !m->has_sys_pt) {
+	if (!need_walk && atomic_read(&m->pt_vram_dirty) == 0 && !m->has_sys_pt) {
 		for (i = 0; i < ARRAY_SIZE(m->chans); i++) {
 			const struct vgpu_guest_chan *ch = &m->chans[i];
 			if (ch->active && (ch->ce_dirty_state != 0u ||
@@ -2652,7 +2679,8 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 													batch_touched_pt = true;
 													batch_unapplied_pt = true;
 												}
-												if (test_bit(bit, m->bar_pt_bloom)) {
+												if (test_bit(bit, m->bar_pt_bloom) ||
+												    test_bit(bit, m->bar1_pt_bloom)) {
 													batch_dirty_bar = true;
 													batch_sem_valid = false;
 													batch_touched_pt = true;
@@ -2919,12 +2947,33 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 								if (dst_pm == 0u) {
 									u64 pg = g_pa & ~0xfffULL;
 									u64 last_pg = (g_pa + dst_span - 1ULL) & ~0xfffULL;
-									bool small_phys_dst = (dst_span <= 0x10000ULL);
+									bool small_phys_dst = (dst_span <= 0x40000ULL);
 									bool this_pre_copied = false;
 									/* Stage CPU-written sysmem->VRAM PT updates for commit AFTER full batch passes. */
 									if (small_phys_dst && !batch_unsat_acq && lc == 1ULL &&
-									    !(val & BIT(12)) && (val & 3u) != 0u) {
-										if (!(val & BIT(10))) {
+									    (val & 3u) != 0u) {
+										if (!(val & BIT(10)) && (val & BIT(12)) &&
+										    (src_pm == 1u || src_pm == 2u)) {
+											u64 g_src_pa = ((u64)(in_hi & 0x1ffffu) << 32) | (u64)in_lo;
+											if (g_src_pa + dst_span >= g_src_pa) {
+												spre = kmalloc(sizeof(*spre), GFP_KERNEL);
+												if (spre) {
+													spre->data = kmalloc((size_t)dst_span, GFP_KERNEL);
+													if (spre->data &&
+													    !vfio_dma_rw(&m->vdev, g_src_pa, spre->data,
+															 (size_t)dst_span, false)) {
+														spre->h_pa = h_pa;
+														spre->len = (size_t)dst_span;
+														list_add_tail(&spre->lnode, &staged_pres);
+														this_pre_copied = true;
+														batch_pre_copied = true;
+													} else {
+														kfree(spre->data);
+														kfree(spre);
+													}
+												}
+											}
+										} else if (!(val & BIT(10)) && !(val & BIT(12))) {
 											u64 src_va = ((u64)(in_hi & 0x1ffffu) << 32) | (u64)in_lo;
 											u64 s_pa = 0;
 											bool s_sys = false;
@@ -2947,7 +2996,7 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 													}
 												}
 											}
-										} else {
+										} else if ((val & BIT(10)) && !(val & BIT(12))) {
 											u32 dst_x = remap_comp & 7u;
 											u32 dst_y = (remap_comp >> 4) & 7u;
 											u32 csz_r = ((remap_comp >> 16) & 3u) + 1u;
@@ -2993,7 +3042,8 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 											if (!this_pre_copied)
 												batch_unapplied_pt = true;
 										}
-										if (test_bit(bit, m->bar_pt_bloom)) {
+										if (test_bit(bit, m->bar_pt_bloom) ||
+										    test_bit(bit, m->bar1_pt_bloom)) {
 											batch_dirty_bar = true;
 											batch_sem_valid = false;
 											batch_touched_pt = true;
@@ -3031,7 +3081,8 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 												batch_touched_pt = true;
 												batch_unapplied_pt = true;
 											}
-											if (test_bit(bit, m->bar_pt_bloom)) {
+											if (test_bit(bit, m->bar_pt_bloom) ||
+											    test_bit(bit, m->bar1_pt_bloom)) {
 												batch_dirty_bar = true;
 												batch_sem_valid = false;
 												batch_touched_pt = true;
@@ -6521,7 +6572,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						/* Wait for async CE DMA writes to flush to VRAM when no WFI semaphore
 						 * verified completion (prevents premature PRAMIN readback of stale zero PTEs). */
 						if (!wait_sem_valid || tries <= 2u)
-							udelay(200);
+							usleep_range(800, 1200);
 						mutex_lock(&m->chan_lock);
 						if (m->chans[wait_ci].active &&
 						    m->chans[wait_ci].work_token == host_tok &&
@@ -6530,13 +6581,27 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 							if (wait_ce_unapplied_pt) {
 								if (ch->ce_dirty_full) {
 									mdev_mark_pt_full_resync(m);
+									if (!wait_sem_valid) {
+										m->ce_recheck_full = true;
+										m->ce_recheck_rem = 8u;
+									}
 								} else {
-									for (j = 0; j < ch->ce_dirty_cnt; j++)
+									for (j = 0; j < ch->ce_dirty_cnt; j++) {
 										mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
+										if (!wait_sem_valid) {
+											if (m->ce_recheck_cnt < ARRAY_SIZE(m->ce_recheck_pages))
+												m->ce_recheck_pages[m->ce_recheck_cnt++] = ch->ce_dirty_pages[j];
+											else
+												m->ce_recheck_full = true;
+											m->ce_recheck_rem = 8u;
+										}
+									}
 								}
 							}
-							if (ch->ce_dirty_bar)
+							if (ch->ce_dirty_bar) {
 								atomic_inc(&m->bar_tlb_gen);
+								atomic_set(&m->bar1_hw_dirty, 1);
+							}
 							ch->ce_dirty_state = 0u;
 							ch->ce_sem_valid = false;
 							ch->ce_dirty_bar = false;

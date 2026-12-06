@@ -23,7 +23,7 @@ use crate::{
 const VGPU_GUEST_BAR0_MAGIC: u32 = 0x5647_4230; // "VGB0"
 const VGPU_HANDLEMAP_MAGIC: u32 = 0x5647_484d; // "VGHM"
 const VGPU_TOKENMAP_MAGIC: u32 = 0x5647_544d; // "VGTM"
-const RAW_RPC_TIMEOUT_US: u64 = 10_000_000;
+const RAW_RPC_TIMEOUT_US: u64 = 25_000_000;
 
 /// Not found (`-ENOENT`).
 pub const VGPU_ERR_NOT_FOUND: i32 = -2;

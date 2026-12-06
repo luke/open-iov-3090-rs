@@ -10,6 +10,7 @@
 #![allow(clippy::doc_markdown, clippy::missing_errors_doc)]
 
 pub mod backends;
+pub mod fw;
 pub mod ga102;
 pub mod gtrace;
 pub mod guest_boot;
@@ -17,3 +18,4 @@ pub mod host_boot;
 pub mod proxy;
 pub mod rpc_codec;
 pub mod traits;
+pub mod wpr;

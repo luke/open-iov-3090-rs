@@ -268,6 +268,233 @@ int32_t vgpu_boot_teardown(
     const struct vgpu_queue_ops *queue
 );
 
+/* -------------------------------------------------------------------------
+ * GA102 (570.144) Firmware/VBIOS parsers, WPR/ABI encoders & BROM DMA boot
+ * ------------------------------------------------------------------------- */
+
+struct vgpu_brom_params {
+    uint32_t code_off;
+    uint32_t imem_size;
+    uint32_t imem_pa;
+    uint32_t imem_va;
+    uint32_t data_off;
+    uint32_t dmem_size;
+    uint32_t dmem_pa;
+    uint32_t dmem_va;
+    uint32_t sig_dmem_addr;
+    uint32_t ucode_id;
+    uint32_t engine_id_mask;
+};
+
+struct vgpu_elf_sections {
+    uint64_t fwimage_off;
+    uint64_t fwimage_size;
+    uint64_t sig_off;
+    uint64_t sig_size;
+};
+
+struct vgpu_riscv_boot_desc {
+    uint32_t version;
+    uint32_t app_version;
+    uint32_t manifest_off;
+    uint32_t monitor_data_off;
+    uint32_t monitor_code_off;
+    uint32_t image_off;
+    uint32_t image_size;
+};
+
+struct vgpu_fwsec_v3_desc {
+    uint32_t app_id;
+    uint32_t target_id;
+    uint32_t desc_offset;
+    uint32_t desc_size;
+    uint32_t stored_size;
+    uint32_t image_size;
+    uint32_t pkc_data_off;
+    uint32_t interface_off;
+    uint32_t imem_phys_base;
+    uint32_t imem_load_size;
+    uint32_t imem_virt_base;
+    uint32_t dmem_phys_base;
+    uint32_t dmem_load_size;
+    uint32_t sig_offset;
+    uint32_t sig_total;
+    uint16_t engine_id_mask;
+    uint16_t sig_versions;
+    uint8_t  ucode_id;
+    uint8_t  sig_count;
+    uint8_t  reserved[2];
+};
+
+struct vgpu_system_info_params {
+    uint64_t gpu_phys_addr;
+    uint64_t gpu_phys_fb_addr;
+    uint64_t gpu_phys_inst_addr;
+    uint64_t nv_domain_bus_device_func;
+    uint64_t max_user_va;
+    uint64_t cl_pdb_properties;
+    uint64_t host_page_size;
+    uint32_t pci_device_id;
+    uint32_t pci_sub_device_id;
+    uint32_t pci_revision_id;
+    uint32_t chipset_l1ss_enable;
+    uint32_t pcie_config_reg_link_cap;
+    uint8_t  b_gpu_behind_bridge;
+    uint8_t  b_flr_supported;
+    uint8_t  b_upstream_l0s_unsupported;
+    uint8_t  b_upstream_l1_unsupported;
+    uint8_t  upstream_address_valid;
+    uint8_t  b_is_primary;
+    uint8_t  fhb_bus_info[10];
+    uint8_t  chipset_id_info[10];
+    uint8_t  reserved[2];
+};
+
+int32_t vgpu_fw_parse_elf(
+    const uint8_t            *elf,
+    size_t                    elf_len,
+    struct vgpu_elf_sections *out
+);
+
+int32_t vgpu_fw_parse_bootloader(
+    const uint8_t               *blob,
+    size_t                       blob_len,
+    struct vgpu_riscv_boot_desc *out
+);
+
+int32_t vgpu_fw_booter_info(
+    const uint8_t *blob,
+    size_t         blob_len,
+    uint32_t      *out_aligned_size,
+    uint32_t      *out_ucode_id
+);
+
+int32_t vgpu_fw_stage_booter(
+    const uint8_t           *blob,
+    size_t                   blob_len,
+    uint32_t                 fuse_reg_val,
+    uint8_t                 *dst,
+    size_t                   dst_cap,
+    struct vgpu_brom_params *out_brom,
+    uint32_t                *out_sig_idx
+);
+
+int32_t vgpu_fw_read_vbios_fwsec(
+    const struct vgpu_mmio_ops *mmio,
+    uint8_t                    *rom_buf,
+    size_t                      rom_cap,
+    uint32_t                   *out_rom_len,
+    struct vgpu_fwsec_v3_desc  *out_desc
+);
+
+int32_t vgpu_fw_stage_fwsec_v3(
+    const uint8_t                   *rom,
+    size_t                           rom_len,
+    const struct vgpu_fwsec_v3_desc *desc_ptr,
+    uint32_t                         fuse_reg_val,
+    uint64_t                         frts_offset,
+    uint32_t                         is_sb,
+    uint8_t                         *dst,
+    size_t                           dst_cap,
+    struct vgpu_brom_params         *out_brom
+);
+
+int32_t vgpu_wpr_encode_meta(
+    const struct vgpu_wpr_layout *layout,
+    uint64_t                      radix3_dma,
+    uint64_t                      radix3_size,
+    uint64_t                      bl_dma,
+    uint64_t                      bl_size,
+    uint64_t                      sig_dma,
+    uint64_t                      sig_size,
+    uint32_t                      bl_code_off,
+    uint32_t                      bl_data_off,
+    uint32_t                      bl_manifest_off,
+    uint8_t                      *out,
+    size_t                        out_cap
+);
+
+int32_t vgpu_wpr_encode_libos_args(
+    uint64_t  login_pa,
+    uint64_t  logrm_pa,
+    uint64_t  gsp_args_pa,
+    uint8_t  *out,
+    size_t    out_cap
+);
+
+int32_t vgpu_wpr_encode_gsp_args(
+    uint64_t  queue_pt_pa,
+    uint8_t  *out,
+    size_t    out_cap
+);
+
+int32_t vgpu_wpr_encode_system_info(
+    const struct vgpu_system_info_params *params,
+    uint8_t                              *out,
+    size_t                                out_cap,
+    size_t                               *out_len
+);
+
+int32_t vgpu_wpr_encode_default_registry(
+    uint8_t *out,
+    size_t   out_cap,
+    size_t  *out_len
+);
+
+int32_t vgpu_boot_fwsec_frts_dma(
+    struct vgpu_host_boot          *ctx,
+    const struct vgpu_mmio_ops     *mmio,
+    const struct vgpu_clock_ops    *clock,
+    uint64_t                        image_dma,
+    uint32_t                        image_size,
+    const struct vgpu_brom_params  *brom,
+    uint32_t                       *out_fuse_ver
+);
+
+int32_t vgpu_boot_booter_load_dma(
+    struct vgpu_host_boot          *ctx,
+    const struct vgpu_mmio_ops     *mmio,
+    const struct vgpu_clock_ops    *clock,
+    uint32_t                        app_version,
+    uint64_t                        libos_args_dma,
+    uint64_t                        wpr_meta_dma,
+    uint64_t                        image_dma,
+    uint32_t                        image_size,
+    const struct vgpu_brom_params  *brom,
+    uint32_t                       *out_fuse_ver
+);
+
+int32_t vgpu_boot_teardown_dma(
+    struct vgpu_host_boot          *ctx,
+    const struct vgpu_mmio_ops     *mmio,
+    const struct vgpu_clock_ops    *clock,
+    const struct vgpu_queue_ops    *queue,
+    uint64_t                        fwsec_sb_dma,
+    uint32_t                        fwsec_sb_size,
+    const struct vgpu_brom_params  *fwsec_sb_brom,
+    uint64_t                        unload_dma,
+    uint32_t                        unload_size,
+    const struct vgpu_brom_params  *unload_brom
+);
+
+int32_t vgpu_boot_submit_rpc(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint32_t                     function,
+    const uint8_t               *payload,
+    size_t                       payload_len
+);
+
+int32_t vgpu_rpc_decode_record(
+    const uint8_t *raw,
+    size_t         raw_len,
+    uint32_t      *out_func,
+    uint32_t      *out_result,
+    size_t        *out_payload_len
+);
+
 #ifdef __cplusplus
 }
 #endif

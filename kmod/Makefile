@@ -13,7 +13,13 @@ SYMS := \
 	vgpu_allowlist_decide vgpu_boot_init vgpu_boot_state \
 	vgpu_boot_check_clean vgpu_boot_wpr_layout vgpu_boot_fwsec_frts \
 	vgpu_boot_preboot_rpcs vgpu_boot_booter_load \
-	vgpu_boot_wait_init_done vgpu_boot_teardown
+	vgpu_boot_wait_init_done vgpu_boot_teardown \
+	vgpu_fw_parse_elf vgpu_fw_parse_bootloader vgpu_fw_booter_info \
+	vgpu_fw_stage_booter vgpu_fw_read_vbios_fwsec vgpu_fw_stage_fwsec_v3 \
+	vgpu_wpr_encode_meta vgpu_wpr_encode_libos_args vgpu_wpr_encode_gsp_args \
+	vgpu_wpr_encode_system_info vgpu_wpr_encode_default_registry \
+	vgpu_boot_fwsec_frts_dma vgpu_boot_booter_load_dma \
+	vgpu_boot_teardown_dma vgpu_boot_submit_rpc vgpu_rpc_decode_record
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

@@ -302,6 +302,13 @@ pub struct RpcHeader {
     pub spare: u32,
 }
 
+/// `NV_VGPU_MSG_RESULT_RPC_PENDING` (`0xffff_ffff`), written into outgoing TX
+/// `rpc_result` and `rpc_result_private` fields per `570.144` OpenRM.
+pub const RPC_RESULT_PENDING: u32 = 0xffff_ffff;
+
+/// Constructs a valid VRPC 3.0 header for `function` with `payload_len`
+/// payload bytes and `sequence`. Returns `None` if `payload_len + 32`
+/// overflows `u32`.
 impl RpcHeader {
     /// Constructs a valid VRPC 3.0 header for `function` with `payload_len`
     /// payload bytes and `sequence`. Returns `None` if `payload_len + 32`
@@ -318,6 +325,25 @@ impl RpcHeader {
             rpc_result: 0,
             rpc_result_private: 0,
             sequence,
+            spare: 0,
+        })
+    }
+
+    /// Constructs a host->GSP TX VRPC 3.0 header matching `570.144` OpenRM:
+    /// `rpc_result = rpc_result_private = RPC_RESULT_PENDING (0xffff_ffff)`,
+    /// `sequence = 0` (transport sequence lives in `ElemHeader::seq_num`).
+    #[must_use]
+    pub fn new_tx(function: u32, payload_len: u32) -> Option<Self> {
+        let hdr_size = u32::try_from(RPC_HDR_SIZE).ok()?;
+        let length = payload_len.checked_add(hdr_size)?;
+        Some(Self {
+            version: RPC_VERSION_3_0,
+            signature: RPC_SIGNATURE,
+            length,
+            function,
+            rpc_result: RPC_RESULT_PENDING,
+            rpc_result_private: RPC_RESULT_PENDING,
+            sequence: 0,
             spare: 0,
         })
     }
@@ -452,14 +478,25 @@ pub fn decode_record(raw: &[u8]) -> Result<(ElemHeader, RpcHeader, &[u8]), HwErr
         return Err(HwError::BadProtocol);
     }
     let elem = ElemHeader::decode(raw)?;
-    let expected_csum = compute_elem_checksum32(raw);
-    if elem.checksum != expected_csum {
-        return Err(HwError::BadProtocol);
-    }
     let rpc_slice = raw
         .get(ELEM_HDR_SIZE..RECORD_PAYLOAD_OFF)
         .ok_or(HwError::BadProtocol)?;
     let rpc = RpcHeader::decode(rpc_slice)?;
+    let rpc_len_usize = usize::try_from(rpc.length).map_err(|_| HwError::BadProtocol)?;
+    let record_len = ELEM_HDR_SIZE
+        .checked_add(rpc_len_usize)
+        .ok_or(HwError::BadProtocol)?;
+    let aligned_len = record_len
+        .checked_add(7)
+        .ok_or(HwError::BadProtocol)?
+        & !7usize;
+    let csum_slice = raw
+        .get(..aligned_len.min(raw.len()))
+        .ok_or(HwError::BadProtocol)?;
+    let expected_csum = compute_elem_checksum32(csum_slice);
+    if elem.checksum != expected_csum {
+        return Err(HwError::BadProtocol);
+    }
     let claimed_payload = usize::try_from(rpc.payload_len().ok_or(HwError::BadProtocol)?)
         .map_err(|_| HwError::BadProtocol)?;
     let avail = raw.len().saturating_sub(RECORD_PAYLOAD_OFF);

@@ -225,6 +225,12 @@ unsafe extern "C" fn mock_read32(ctx: *mut c_void, off: u32) -> u32 {
 unsafe extern "C" fn mock_write32(ctx: *mut c_void, off: u32, val: u32) {
     let hw = unsafe { &mut *(ctx.cast::<MockHw>()) };
     hw.regs.insert(off, val);
+    if (off == vgpu_hw::ga102::REG_GSP_RISCV_BCR_CTRL
+        || off == vgpu_hw::ga102::REG_SEC2_RISCV_BCR_CTRL)
+        && val == 0
+    {
+        hw.regs.insert(off, vgpu_hw::ga102::RISCV_BCR_CTRL_VALID);
+    }
     if off == REG_GSP_CPUCTL && (val & FALCON_CPUCTL_STARTCPU) != 0 {
         hw.regs.insert(REG_GSP_CPUCTL, FALCON_CPUCTL_HALTED);
         if !hw.unloading {

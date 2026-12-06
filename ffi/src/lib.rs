@@ -26,6 +26,9 @@ use vgpu_hw::gtrace::GtraceRing;
 use vgpu_hw::host_boot::{HostBootFsm, HostBootState, InitDoneCtx};
 use vgpu_hw::traits::{Clock, GspQueue, HwError, Mmio};
 
+mod boot_ffi;
+pub use boot_ffi::*;
+
 #[cfg(kani)]
 mod kani_proofs;
 
@@ -294,7 +297,7 @@ pub struct VgpuQueueOps {
 // Internal conversion & callback adapters
 // ---------------------------------------------------------------------------
 
-const fn map_hw_error(err: HwError) -> i32 {
+pub(crate) const fn map_hw_error(err: HwError) -> i32 {
     match err {
         HwError::DirtyBoard => VGPU_ERR_DIRTY_BOARD,
         HwError::UnsupportedHardware => VGPU_ERR_UNSUPPORTED,
@@ -420,7 +423,7 @@ const fn wpr_layout_to_c(l: WprLayout) -> VgpuWprLayout {
     }
 }
 
-struct CMmio {
+pub(crate) struct CMmio {
     ctx: *mut c_void,
     read32: unsafe extern "C" fn(ctx: *mut c_void, off: u32) -> u32,
     write32: unsafe extern "C" fn(ctx: *mut c_void, off: u32, val: u32),
@@ -428,7 +431,7 @@ struct CMmio {
 
 impl CMmio {
     #[allow(unsafe_code)]
-    unsafe fn from_ptr(ops: *const VgpuMmioOps) -> Result<Self, i32> {
+    pub(crate) unsafe fn from_ptr(ops: *const VgpuMmioOps) -> Result<Self, i32> {
         if ops.is_null() || !ops.is_aligned() {
             return Err(VGPU_ERR_INVAL);
         }
@@ -467,7 +470,7 @@ impl Mmio for CMmio {
     }
 }
 
-struct CClock {
+pub(crate) struct CClock {
     ctx: *mut c_void,
     wall_time_ns: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
     mono_us: unsafe extern "C" fn(ctx: *mut c_void) -> u64,
@@ -476,7 +479,7 @@ struct CClock {
 
 impl CClock {
     #[allow(unsafe_code)]
-    unsafe fn from_ptr(ops: *const VgpuClockOps) -> Result<Self, i32> {
+    pub(crate) unsafe fn from_ptr(ops: *const VgpuClockOps) -> Result<Self, i32> {
         if ops.is_null() || !ops.is_aligned() {
             return Err(VGPU_ERR_INVAL);
         }
@@ -524,7 +527,7 @@ impl Clock for CClock {
     }
 }
 
-struct CQueue {
+pub(crate) struct CQueue {
     ctx: *mut c_void,
     submit: unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize) -> i32,
     poll_status: unsafe extern "C" fn(ctx: *mut c_void, out: *mut u8, cap: usize) -> isize,
@@ -532,7 +535,7 @@ struct CQueue {
 
 impl CQueue {
     #[allow(unsafe_code)]
-    unsafe fn from_ptr(ops: *const VgpuQueueOps) -> Result<Self, i32> {
+    pub(crate) unsafe fn from_ptr(ops: *const VgpuQueueOps) -> Result<Self, i32> {
         if ops.is_null() || !ops.is_aligned() {
             return Err(VGPU_ERR_INVAL);
         }
@@ -592,7 +595,7 @@ impl GspQueue for CQueue {
 }
 
 #[allow(unsafe_code)]
-unsafe fn fsm_mut<'a>(ctx: *mut VgpuHostBoot) -> Result<&'a mut HostBootFsm, i32> {
+pub(crate) unsafe fn fsm_mut<'a>(ctx: *mut VgpuHostBoot) -> Result<&'a mut HostBootFsm, i32> {
     if ctx.is_null() || !ctx.is_aligned() {
         return Err(VGPU_ERR_INVAL);
     }

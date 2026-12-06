@@ -2,24 +2,33 @@
 /*
  * vgpu_rs_kmod.c - Thin Linux kernel module wrapper for open-iov-lab-rs.
  *
- * M3.0 hardware probe on RTX 3090 (GA102, firmware 570.144):
- *   1. Power-locks root port + sibling functions + target GPU BEFORE unbind.
- *   2. Claims ONLY the explicitly requested BDF (when hazard_ack=1).
- *   3. Maps BAR0 and calls Rust vgpu_boot_check_clean() BEFORE pci_set_master().
- *   4. Verifies 570.144 firmware blobs and computes GA102 WPR2 layout in Rust.
- *   5. Runs in-kernel Verus-verified FFI self-checks.
- *   6. Unloads cleanly leaving WPR2 down.
+ * All GA102 (570.144) binary parsing, WPR2 layout/ABI encoding, Falcon BROM
+ * DMA sequencing, CPU sequencer execution, RPC framing, and isolation guards
+ * live in `#![no_std]` `#![forbid(unsafe_code)]` Rust (`vgpu_rs_rust.o`).
+ *
+ * This C file provides ONLY thin Linux kernel plumbing:
+ *   - PCI device power-locking, BAR0 mapping, and bus-master control
+ *   - `request_firmware` and `dma_alloc_coherent` chunk allocation
+ *   - `VgpuMmioOps`, `VgpuClockOps`, and `VgpuQueueOps` callbacks
  */
 
+#include <linux/acpi.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/slab.h>
+#include <linux/timekeeping.h>
+#include <linux/vgaarb.h>
+#include <linux/vmalloc.h>
+#include <asm/barrier.h>
 
 #include "vgpu_rs.h"
 
@@ -31,12 +40,58 @@ static bool hazard_ack;
 module_param(hazard_ack, bool, 0444);
 MODULE_PARM_DESC(hazard_ack, "Must be set to 1 to claim physical GPU");
 
+static bool boot_gsp;
+module_param(boot_gsp, bool, 0444);
+MODULE_PARM_DESC(boot_gsp, "Boot real GA102 570.144 GSP-RM to INIT_DONE (default 0: read-only M3.0 probe)");
+
+#define VGPU_PAGE_SIZE          0x1000u
+#define VGPU_QUEUE_PTE_COUNT    129u
+#define VGPU_QUEUE_CMD_PAGE     1u
+#define VGPU_QUEUE_STAT_PAGE    65u
+#define VGPU_QUEUE_CMD_SIZE     0x40000u
+#define VGPU_QUEUE_STAT_SIZE    0x40000u
+#define VGPU_LOG_PAGES          16u
+#define VGPU_RADIX3_CHUNK_PAGES 256u
+#define VGPU_RADIX3_MAX_CHUNKS  128u
+#define VGPU_PROM_MAX_BYTES     0x100000u
+#define VGPU_RX_BUF_SIZE        (16u * VGPU_PAGE_SIZE)
+
 #define REG_LOCAL_MEMORY_RANGE  0x00100ce0u
 #define REG_USABLE_FB_SIZE_MB   0x001183a4u
 #define REG_GFW_BOOT_PROGRESS   0x00118234u
 #define REG_FUSE_GSP_DEBUG_DIS  0x0082074cu
 #define REG_GSP_UCODE_FUSE0     0x008241c0u
 #define REG_SEC2_UCODE_FUSE0    0x00824140u
+#define REG_WPR2_ADDR_LO        0x001fa824u
+#define REG_WPR2_ADDR_HI        0x001fa828u
+#define REG_GSP_RISCV_CPUCTL    0x00111388u
+
+struct dma_chunk {
+	void *va;
+	dma_addr_t dma;
+	void **page_va;
+	dma_addr_t *page_dma;
+	u32 pages;
+};
+
+struct radix3_buf {
+	struct dma_chunk table;
+	struct dma_chunk chunks[VGPU_RADIX3_MAX_CHUNKS];
+	u32 nr_chunks;
+	u32 data_pages;
+	u32 l2_pages;
+};
+
+struct msgq_tx_hdr {
+	__le32 version;
+	__le32 size;
+	__le32 msg_size;
+	__le32 msg_count;
+	__le32 write_ptr;
+	__le32 flags;
+	__le32 rx_hdr_off;
+	__le32 entry_off;
+};
 
 struct vgpu_rs_dev {
 	struct pci_dev *pdev;
@@ -47,9 +102,261 @@ struct vgpu_rs_dev {
 	bool region_req;
 	bool dev_enabled;
 	bool pm_locked;
+	bool gsp_booted;
+	bool boot_leaked;
+
+	/* M3.1 DMA staging buffers */
+	struct dma_chunk wpr_meta;
+	struct dma_chunk libos_args;
+	struct dma_chunk gsp_args;
+	struct dma_chunk fmc;
+	struct dma_chunk signature;
+	struct dma_chunk login;
+	struct dma_chunk logrm;
+	struct dma_chunk queue;
+	struct radix3_buf radix3;
+
+	/* Staged HS ucode buffers (kept for clean teardown) */
+	void *fwsec_frts_va;
+	dma_addr_t fwsec_frts_dma;
+	u32 fwsec_frts_size;
+	struct vgpu_brom_params fwsec_frts_brom;
+
+	void *fwsec_sb_va;
+	dma_addr_t fwsec_sb_dma;
+	u32 fwsec_sb_size;
+	struct vgpu_brom_params fwsec_sb_brom;
+
+	void *booter_load_va;
+	dma_addr_t booter_load_dma;
+	u32 booter_load_size;
+	struct vgpu_brom_params booter_load_brom;
+
+	void *booter_unload_va;
+	dma_addr_t booter_unload_dma;
+	u32 booter_unload_size;
+	struct vgpu_brom_params booter_unload_brom;
+
+	/* Status queue cursor */
+	bool stat_linked;
+	u32 stat_msg_count;
+	u32 stat_entry_off;
+	u32 stat_rp;
 };
 
 static struct vgpu_rs_dev *g_dev;
+
+/* -------------------------------------------------------------------------
+ * Coherent DMA chunk helpers
+ * ------------------------------------------------------------------------- */
+
+static void *chunk_page_va(const struct dma_chunk *c, u32 page)
+{
+	if (!c->page_va && !c->va)
+		return NULL;
+	if (c->page_va)
+		return c->page_va[page];
+	return (u8 *)c->va + (size_t)page * VGPU_PAGE_SIZE;
+}
+
+static dma_addr_t chunk_page_dma(const struct dma_chunk *c, u32 page)
+{
+	if (c->page_dma)
+		return c->page_dma[page];
+	return c->dma + (dma_addr_t)page * VGPU_PAGE_SIZE;
+}
+
+static void chunk_free(struct pci_dev *pdev, struct dma_chunk *c)
+{
+	u32 i;
+
+	if (pdev && c->page_dma) {
+		for (i = 0; i < c->pages; i++) {
+			if (c->page_va && c->page_va[i])
+				dma_free_coherent(&pdev->dev, VGPU_PAGE_SIZE,
+						  c->page_va[i], c->page_dma[i]);
+		}
+	} else if (pdev && c->va) {
+		dma_free_coherent(&pdev->dev, (size_t)c->pages * VGPU_PAGE_SIZE,
+				  c->va, c->dma);
+	}
+	kfree(c->page_va);
+	kfree(c->page_dma);
+	memset(c, 0, sizeof(*c));
+}
+
+static int chunk_alloc(struct pci_dev *pdev, struct dma_chunk *c, u32 pages,
+		       bool require_contiguous)
+{
+	size_t bytes = (size_t)pages * VGPU_PAGE_SIZE;
+	u32 i;
+
+	memset(c, 0, sizeof(*c));
+	c->va = dma_alloc_coherent(&pdev->dev, bytes, &c->dma,
+				   GFP_KERNEL | __GFP_NOWARN);
+	if (c->va) {
+		memset(c->va, 0, bytes);
+		c->pages = pages;
+		return 0;
+	}
+	if (require_contiguous)
+		return -ENOMEM;
+
+	c->page_va = kcalloc(pages, sizeof(*c->page_va), GFP_KERNEL);
+	c->page_dma = kcalloc(pages, sizeof(*c->page_dma), GFP_KERNEL);
+	if (!c->page_va || !c->page_dma)
+		goto err;
+
+	c->pages = pages;
+	for (i = 0; i < pages; i++) {
+		c->page_va[i] = dma_alloc_coherent(&pdev->dev, VGPU_PAGE_SIZE,
+						   &c->page_dma[i], GFP_KERNEL);
+		if (!c->page_va[i])
+			goto err;
+		memset(c->page_va[i], 0, VGPU_PAGE_SIZE);
+	}
+	return 0;
+err:
+	chunk_free(pdev, c);
+	return -ENOMEM;
+}
+
+static void log_chunk_fill_pa_table(struct dma_chunk *c)
+{
+	__le64 *pt = chunk_page_va(c, 0);
+	u32 i;
+
+	for (i = 0; i < c->pages; i++)
+		pt[i + 1] = cpu_to_le64(chunk_page_dma(c, i));
+}
+
+static void radix3_free(struct pci_dev *pdev, struct radix3_buf *r3)
+{
+	u32 i;
+
+	chunk_free(pdev, &r3->table);
+	for (i = 0; i < r3->nr_chunks; i++)
+		chunk_free(pdev, &r3->chunks[i]);
+	memset(r3, 0, sizeof(*r3));
+}
+
+static void *radix3_page_va(const struct radix3_buf *r3, u32 page)
+{
+	u32 i, base = 0;
+
+	for (i = 0; i < r3->nr_chunks; i++) {
+		if (page < base + r3->chunks[i].pages)
+			return chunk_page_va(&r3->chunks[i], page - base);
+		base += r3->chunks[i].pages;
+	}
+	return NULL;
+}
+
+static dma_addr_t radix3_page_dma(const struct radix3_buf *r3, u32 page)
+{
+	u32 i, base = 0;
+
+	for (i = 0; i < r3->nr_chunks; i++) {
+		if (page < base + r3->chunks[i].pages)
+			return chunk_page_dma(&r3->chunks[i], page - base);
+		base += r3->chunks[i].pages;
+	}
+	return 0;
+}
+
+static int radix3_build(struct pci_dev *pdev, struct radix3_buf *r3,
+			const u8 *data, u64 size)
+{
+	u32 data_pages = (u32)DIV_ROUND_UP_ULL(size, VGPU_PAGE_SIZE);
+	u32 l2_pages = DIV_ROUND_UP(data_pages, 512u);
+	u32 rem = data_pages;
+	u32 i, page;
+	int rc;
+
+	memset(r3, 0, sizeof(*r3));
+	if (!size || l2_pages > 512u)
+		return -ERANGE;
+
+	r3->data_pages = data_pages;
+	r3->l2_pages = l2_pages;
+
+	rc = chunk_alloc(pdev, &r3->table, 2u + l2_pages, false);
+	if (rc)
+		return rc;
+
+	while (rem) {
+		u32 n = min_t(u32, rem, VGPU_RADIX3_CHUNK_PAGES);
+
+		if (r3->nr_chunks >= VGPU_RADIX3_MAX_CHUNKS) {
+			rc = -ENOSPC;
+			goto err;
+		}
+		rc = chunk_alloc(pdev, &r3->chunks[r3->nr_chunks], n, false);
+		if (rc)
+			goto err;
+		r3->nr_chunks++;
+		rem -= n;
+	}
+
+	/* L0[0] -> L1 */
+	*(__le64 *)chunk_page_va(&r3->table, 0) =
+		cpu_to_le64(chunk_page_dma(&r3->table, 1));
+	/* L1[i] -> L2[i] */
+	for (i = 0; i < l2_pages; i++)
+		*((__le64 *)chunk_page_va(&r3->table, 1) + i) =
+			cpu_to_le64(chunk_page_dma(&r3->table, 2u + i));
+
+	/* L2 leaves -> 4 KiB data pages + copy */
+	for (page = 0; page < data_pages; page++) {
+		u64 off = (u64)page * VGPU_PAGE_SIZE;
+		u32 bytes = (u32)min_t(u64, VGPU_PAGE_SIZE, size - off);
+		u8 *dst = radix3_page_va(r3, page);
+
+		if (!dst) {
+			rc = -EINVAL;
+			goto err;
+		}
+		*((__le64 *)chunk_page_va(&r3->table, 2u + page / 512u) +
+		  (page % 512u)) = cpu_to_le64(radix3_page_dma(r3, page));
+		memcpy(dst, data + off, bytes);
+	}
+	return 0;
+err:
+	radix3_free(pdev, r3);
+	return rc;
+}
+
+static int queue_init(struct pci_dev *pdev, struct dma_chunk *q)
+{
+	struct msgq_tx_hdr *tx;
+	__le64 *ptes;
+	u32 i;
+	int rc;
+
+	rc = chunk_alloc(pdev, q, VGPU_QUEUE_PTE_COUNT, false);
+	if (rc)
+		return rc;
+
+	ptes = chunk_page_va(q, 0);
+	for (i = 0; i < VGPU_QUEUE_PTE_COUNT; i++)
+		ptes[i] = cpu_to_le64(chunk_page_dma(q, i));
+
+	tx = chunk_page_va(q, VGPU_QUEUE_CMD_PAGE);
+	tx->version = cpu_to_le32(0);
+	tx->size = cpu_to_le32(VGPU_QUEUE_CMD_SIZE);
+	tx->msg_size = cpu_to_le32(VGPU_PAGE_SIZE);
+	tx->msg_count = cpu_to_le32((VGPU_QUEUE_CMD_SIZE - VGPU_PAGE_SIZE) /
+				    VGPU_PAGE_SIZE);
+	tx->write_ptr = cpu_to_le32(0);
+	tx->flags = cpu_to_le32(1u); /* MSGQ_FLAGS_SWAP_RX */
+	tx->rx_hdr_off = cpu_to_le32(0x20u);
+	tx->entry_off = cpu_to_le32(VGPU_PAGE_SIZE);
+	return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Rust FFI callbacks: MMIO, Clock, GSP Queue
+ * ------------------------------------------------------------------------- */
 
 static uint32_t kmod_mmio_read32(void *ctx, uint32_t off)
 {
@@ -69,10 +376,306 @@ static void kmod_mmio_write32(void *ctx, uint32_t off, uint32_t val)
 	iowrite32(val, d->bar0 + off);
 }
 
+static uint64_t kmod_wall_time_ns(void *ctx)
+{
+	struct timespec64 ts;
+
+	(void)ctx;
+	ktime_get_real_ts64(&ts);
+	return ((uint64_t)(u32)ts.tv_sec * 1000000ULL +
+		(uint64_t)(ts.tv_nsec / NSEC_PER_USEC)) * 1000ULL;
+}
+
+static uint64_t kmod_mono_us(void *ctx)
+{
+	(void)ctx;
+	return (uint64_t)ktime_to_us(ktime_get());
+}
+
+static void kmod_delay_us(void *ctx, uint64_t us)
+{
+	(void)ctx;
+	if (us == 0)
+		return;
+	if (us <= 1000ULL)
+		udelay((unsigned long)us);
+	else if (us <= 20000ULL)
+		usleep_range((unsigned long)us, (unsigned long)us + 200UL);
+	else
+		msleep(DIV_ROUND_UP_ULL(us, 1000ULL));
+}
+
+static u32 ring_distance(u32 from, u32 to, u32 count)
+{
+	u32 d = to + count - from;
+
+	if (d >= count)
+		d -= count;
+	return d;
+}
+
+static int32_t kmod_queue_submit(void *ctx, const uint8_t *data, size_t len)
+{
+	struct vgpu_rs_dev *d = ctx;
+	struct msgq_tx_hdr *cmd_hdr;
+	u32 msg_count, wp, elem_count, i, slot, new_wp;
+
+	if (!d || !d->queue.pages || !data || len == 0 ||
+	    (len % VGPU_PAGE_SIZE) != 0)
+		return VGPU_ERR_INVAL;
+
+	elem_count = (u32)(len / VGPU_PAGE_SIZE);
+	cmd_hdr = chunk_page_va(&d->queue, VGPU_QUEUE_CMD_PAGE);
+	msg_count = le32_to_cpu(READ_ONCE(cmd_hdr->msg_count));
+	wp = le32_to_cpu(READ_ONCE(cmd_hdr->write_ptr));
+	if (msg_count == 0 || wp >= msg_count || elem_count >= msg_count)
+		return VGPU_ERR_INVAL;
+
+	for (i = 0; i < elem_count; i++) {
+		slot = wp + i;
+		if (slot >= msg_count)
+			slot -= msg_count;
+		memcpy(chunk_page_va(&d->queue, VGPU_QUEUE_CMD_PAGE + 1u + slot),
+		       data + (size_t)i * VGPU_PAGE_SIZE, VGPU_PAGE_SIZE);
+	}
+
+	dma_wmb();
+	new_wp = wp + elem_count;
+	if (new_wp >= msg_count)
+		new_wp -= msg_count;
+	WRITE_ONCE(cmd_hdr->write_ptr, cpu_to_le32(new_wp));
+	wmb();
+	return VGPU_OK;
+}
+
+static void publish_status_read_ptr(struct vgpu_rs_dev *d, u32 rp)
+{
+	u8 *cmd_page = chunk_page_va(&d->queue, VGPU_QUEUE_CMD_PAGE);
+	struct msgq_tx_hdr *cmd_hdr = (struct msgq_tx_hdr *)cmd_page;
+	u32 rx_hdr_off = le32_to_cpu(READ_ONCE(cmd_hdr->rx_hdr_off));
+
+	if (rx_hdr_off >= sizeof(*cmd_hdr) && rx_hdr_off + 4u <= VGPU_PAGE_SIZE) {
+		__le32 *rx_ptr = (__le32 *)(cmd_page + rx_hdr_off);
+
+		dma_wmb();
+		WRITE_ONCE(*rx_ptr, cpu_to_le32(rp));
+	}
+}
+
+static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
+{
+	struct vgpu_rs_dev *d = ctx;
+	const struct msgq_tx_hdr *tx;
+	u32 wp, avail, elem_count, i, src, new_rp;
+	const u8 *first_slot;
+
+	if (!d || !d->queue.pages || !out || cap < VGPU_PAGE_SIZE)
+		return VGPU_ERR_INVAL;
+
+	tx = chunk_page_va(&d->queue, VGPU_QUEUE_STAT_PAGE);
+	if (!d->stat_linked) {
+		u32 ver = le32_to_cpu(READ_ONCE(tx->version));
+		u32 sz = le32_to_cpu(READ_ONCE(tx->size));
+		u32 msz = le32_to_cpu(READ_ONCE(tx->msg_size));
+		u32 mcnt = le32_to_cpu(READ_ONCE(tx->msg_count));
+		u32 eoff = le32_to_cpu(READ_ONCE(tx->entry_off));
+
+		if (ver == 0 && sz == VGPU_QUEUE_STAT_SIZE &&
+		    msz == VGPU_PAGE_SIZE && mcnt > 0 && mcnt <= 63u &&
+		    eoff == VGPU_PAGE_SIZE) {
+			d->stat_linked = true;
+			d->stat_msg_count = mcnt;
+			d->stat_entry_off = eoff;
+			d->stat_rp = 0;
+			pr_info("vgpu_rs: status queue linked (msgCount=%u writePtr=%u)\n",
+				mcnt, le32_to_cpu(READ_ONCE(tx->write_ptr)));
+		} else {
+			return 0;
+		}
+	}
+
+	wp = le32_to_cpu(READ_ONCE(tx->write_ptr));
+	dma_rmb();
+	if (wp >= d->stat_msg_count)
+		return VGPU_ERR_PRI;
+	avail = ring_distance(d->stat_rp, wp, d->stat_msg_count);
+	if (avail == 0)
+		return 0;
+
+	first_slot = chunk_page_va(&d->queue,
+				   VGPU_QUEUE_STAT_PAGE + 1u + d->stat_rp);
+	elem_count = le32_to_cpu(READ_ONCE(*(const __le32 *)(first_slot + 0x28)));
+	dma_rmb();
+	if (elem_count == 0 || elem_count > 16u || elem_count > avail)
+		return VGPU_ERR_BAD_PROTOCOL;
+	if ((size_t)elem_count * VGPU_PAGE_SIZE > cap)
+		return VGPU_ERR_BUF_TOO_SMALL;
+
+	for (i = 0; i < elem_count; i++) {
+		src = d->stat_rp + i;
+		if (src >= d->stat_msg_count)
+			src -= d->stat_msg_count;
+		memcpy(out + (size_t)i * VGPU_PAGE_SIZE,
+		       chunk_page_va(&d->queue, VGPU_QUEUE_STAT_PAGE + 1u + src),
+		       VGPU_PAGE_SIZE);
+	}
+
+	new_rp = d->stat_rp + elem_count;
+	if (new_rp >= d->stat_msg_count)
+		new_rp -= d->stat_msg_count;
+	d->stat_rp = new_rp;
+	publish_status_read_ptr(d, new_rp);
+
+	return (ptrdiff_t)((size_t)elem_count * VGPU_PAGE_SIZE);
+}
+
+/* -------------------------------------------------------------------------
+ * PCI / SystemInfo helpers
+ * ------------------------------------------------------------------------- */
+
+static void pack_bus_info(u8 out[10], struct pci_dev *dev, bool include_subsys)
+{
+	__le16 v;
+
+	memset(out, 0, 10);
+	if (!dev)
+		return;
+	v = cpu_to_le16(dev->device);
+	memcpy(out + 0, &v, 2);
+	v = cpu_to_le16(dev->vendor);
+	memcpy(out + 2, &v, 2);
+	if (include_subsys) {
+		v = cpu_to_le16(dev->subsystem_device);
+		memcpy(out + 4, &v, 2);
+		v = cpu_to_le16(dev->subsystem_vendor);
+		memcpy(out + 6, &v, 2);
+	}
+	out[8] = dev->revision;
+}
+
+static u64 compute_cl_pdb_properties(struct pci_dev *pdev)
+{
+	struct pci_dev *bridge = pci_upstream_bridge(pdev);
+	struct pci_dev *port;
+	u64 props = 0;
+	u32 cap = 0;
+	unsigned int depth;
+
+	/* IS_CHIPSET_IO_COHERENT (bit 4) */
+	props |= BIT_ULL(4);
+	/* PCIE_CONFIG_ACCESSIBLE (bit 23) */
+	if (!acpi_disabled)
+		props |= BIT_ULL(23);
+	if (!bridge)
+		return props;
+
+	if (!pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &cap) &&
+	    (cap & PCI_EXP_LNKCAP_ASPM_L1))
+		props |= BIT_ULL(27);
+
+	for (port = bridge, depth = 0; port && depth < 16;
+	     depth++, port = pci_upstream_bridge(port)) {
+		u32 dc2 = 0, dctl2 = 0;
+		u16 fl = 0;
+
+		if (pcie_capability_read_dword(port, PCI_EXP_DEVCAP2, &dc2) ||
+		    pcie_capability_read_dword(port, PCI_EXP_DEVCTL2, &dctl2) ||
+		    !(dc2 & PCI_EXP_DEVCAP2_LTR) ||
+		    !(dctl2 & PCI_EXP_DEVCTL2_LTR_EN))
+			break;
+		if (!pcie_capability_read_word(port, PCI_EXP_FLAGS, &fl) &&
+		    ((fl & PCI_EXP_FLAGS_TYPE) >> 4) == PCI_EXP_TYPE_ROOT_PORT) {
+			props |= BIT_ULL(26);
+			break;
+		}
+	}
+	return props;
+}
+
+static void fill_system_info_params(struct vgpu_system_info_params *p,
+				    struct pci_dev *pdev)
+{
+	struct pci_dev *bridge, *fhb;
+	u64 bars[3] = { 0, 0, 0 };
+	u32 cfg_id = 0, cfg_rev = 0, cfg_sub = 0, cap = 0;
+	unsigned int i, nbars = 0;
+
+	memset(p, 0, sizeof(*p));
+	for (i = 0; i < 6 && nbars < 3; i++) {
+		if (!pci_resource_start(pdev, i) || !pci_resource_len(pdev, i))
+			continue;
+		if ((pci_resource_flags(pdev, i) & PCI_BASE_ADDRESS_SPACE) !=
+		    PCI_BASE_ADDRESS_SPACE_MEMORY)
+			continue;
+		bars[nbars++] = pci_resource_start(pdev, i);
+	}
+	p->gpu_phys_addr = bars[0];
+	p->gpu_phys_fb_addr = bars[1];
+	p->gpu_phys_inst_addr = bars[2];
+	p->nv_domain_bus_device_func =
+		((u64)pci_domain_nr(pdev->bus) << 32) |
+		((u64)pdev->bus->number << 8) |
+		(u64)PCI_SLOT(pdev->devfn);
+	p->max_user_va = (u64)TASK_SIZE;
+	p->host_page_size = (u64)PAGE_SIZE;
+	p->cl_pdb_properties = compute_cl_pdb_properties(pdev);
+
+	if (!pci_read_config_dword(pdev, 0x00, &cfg_id) &&
+	    !pci_read_config_dword(pdev, 0x08, &cfg_rev) &&
+	    !pci_read_config_dword(pdev, 0x2c, &cfg_sub)) {
+		p->pci_device_id = cfg_id;
+		p->pci_sub_device_id = cfg_sub;
+		p->pci_revision_id = cfg_rev & 0xffu;
+	} else {
+		p->pci_device_id = ((u32)pdev->device << 16) | pdev->vendor;
+		p->pci_sub_device_id = ((u32)pdev->subsystem_device << 16) |
+				       pdev->subsystem_vendor;
+		p->pci_revision_id = pdev->revision & 0xffu;
+	}
+
+	if (!pcie_capability_read_dword(pdev, PCI_EXP_DEVCAP, &cap) &&
+	    (cap & PCI_EXP_DEVCAP_FLR))
+		p->b_flr_supported = 1;
+	cap = 0;
+	if (!pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &cap))
+		p->pcie_config_reg_link_cap = cap;
+
+	bridge = pci_upstream_bridge(pdev);
+	if (bridge) {
+		p->b_gpu_behind_bridge = 1;
+		p->upstream_address_valid = 1;
+		cap = 0;
+		if (!pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &cap)) {
+			if (!(cap & PCI_EXP_LNKCAP_ASPM_L0S))
+				p->b_upstream_l0s_unsupported = 1;
+			if (!(cap & PCI_EXP_LNKCAP_ASPM_L1))
+				p->b_upstream_l1_unsupported = 1;
+		} else {
+			p->b_upstream_l0s_unsupported = 1;
+			p->b_upstream_l1_unsupported = 1;
+		}
+		i = pci_find_ext_capability(bridge, PCI_EXT_CAP_ID_L1SS);
+		if (i && !pci_read_config_dword(bridge, i + PCI_L1SS_CTL1, &cap))
+			p->chipset_l1ss_enable = cap;
+	}
+
+	fhb = pci_get_domain_bus_and_slot(pci_domain_nr(pdev->bus), 0, 0);
+	if (fhb) {
+		pack_bus_info(p->fhb_bus_info, fhb, false);
+		pack_bus_info(p->chipset_id_info, fhb, true);
+		pci_dev_put(fhb);
+	}
+	p->b_is_primary = (vga_default_device() == pdev) ? 1 : 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Verified core self-test (Verus-proved FFI guards)
+ * ------------------------------------------------------------------------- */
+
 static int run_verified_core_selftest(void)
 {
-	uint64_t slice_base = 0x2000000ULL;  /* 32 MiB */
-	uint64_t slice_size = 0x10000000ULL; /* 256 MiB */
+	uint64_t slice_base = 0x2000000ULL;
+	uint64_t slice_size = 0x10000000ULL;
 	uint64_t gpte_vid = 0x1ULL | ((0x40000ULL >> 12) << 8) | (0x08ULL << 56);
 	uint64_t hpte = 0;
 	uint8_t changed = 0, unknown = 0, sk;
@@ -100,7 +703,6 @@ static int run_verified_core_selftest(void)
 
 	if (vgpu_ce_guard_init(&guard) != VGPU_OK)
 		return -EINVAL;
-	/* INC(1) subch=0 method=0x300 (LAUNCH_DMA) + SRC_PHYS (1<<12) -> must refuse */
 	if (vgpu_ce_guard_step(&guard, 0x200100c0u, &hit) != VGPU_OK)
 		return -EINVAL;
 	if (vgpu_ce_guard_step(&guard, (1u << 12), &hit) != VGPU_ERR_DENIED ||
@@ -120,6 +722,406 @@ static int run_verified_core_selftest(void)
 
 	return 0;
 }
+
+/* -------------------------------------------------------------------------
+ * M3.1 Full GA102 570.144 GSP-RM Boot & Clean Teardown
+ * ------------------------------------------------------------------------- */
+
+static void free_boot_staging(struct vgpu_rs_dev *d)
+{
+	if (!d || !d->pdev || d->boot_leaked)
+		return;
+
+	if (d->booter_unload_va) {
+		dma_free_coherent(&d->pdev->dev, d->booter_unload_size,
+				  d->booter_unload_va, d->booter_unload_dma);
+		d->booter_unload_va = NULL;
+	}
+	if (d->booter_load_va) {
+		dma_free_coherent(&d->pdev->dev, d->booter_load_size,
+				  d->booter_load_va, d->booter_load_dma);
+		d->booter_load_va = NULL;
+	}
+	if (d->fwsec_sb_va) {
+		dma_free_coherent(&d->pdev->dev, d->fwsec_sb_size,
+				  d->fwsec_sb_va, d->fwsec_sb_dma);
+		d->fwsec_sb_va = NULL;
+	}
+	if (d->fwsec_frts_va) {
+		dma_free_coherent(&d->pdev->dev, d->fwsec_frts_size,
+				  d->fwsec_frts_va, d->fwsec_frts_dma);
+		d->fwsec_frts_va = NULL;
+	}
+	radix3_free(d->pdev, &d->radix3);
+	chunk_free(d->pdev, &d->queue);
+	chunk_free(d->pdev, &d->logrm);
+	chunk_free(d->pdev, &d->login);
+	chunk_free(d->pdev, &d->signature);
+	chunk_free(d->pdev, &d->fmc);
+	chunk_free(d->pdev, &d->gsp_args);
+	chunk_free(d->pdev, &d->libos_args);
+	chunk_free(d->pdev, &d->wpr_meta);
+}
+
+static int stage_booter_dma(struct vgpu_rs_dev *d, const struct firmware *fw,
+			    void **va_out, dma_addr_t *dma_out, u32 *size_out,
+			    struct vgpu_brom_params *brom_out, u32 *sig_idx_out)
+{
+	u32 aligned_sz = 0, ucode_id = 0, fuse_raw;
+	int32_t rc;
+
+	rc = vgpu_fw_booter_info(fw->data, fw->size, &aligned_sz, &ucode_id);
+	if (rc != VGPU_OK || ucode_id < 1 || ucode_id > 16)
+		return rc ? rc : -EINVAL;
+
+	*va_out = dma_alloc_coherent(&d->pdev->dev, aligned_sz, dma_out, GFP_KERNEL);
+	if (!*va_out)
+		return -ENOMEM;
+	*size_out = aligned_sz;
+
+	fuse_raw = kmod_mmio_read32(d, REG_SEC2_UCODE_FUSE0 + 4u * (ucode_id - 1u));
+	rc = vgpu_fw_stage_booter(fw->data, fw->size, fuse_raw,
+				  *va_out, aligned_sz, brom_out, sig_idx_out);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: vgpu_fw_stage_booter failed rc=%d (ucode=%u fuse_raw=0x%08x)\n",
+		       rc, ucode_id, fuse_raw);
+		return rc;
+	}
+	return 0;
+}
+
+static int run_teardown_if_needed(struct vgpu_rs_dev *d)
+{
+	struct vgpu_mmio_ops mmio = {
+		.ctx = d,
+		.read32 = kmod_mmio_read32,
+		.write32 = kmod_mmio_write32,
+	};
+	struct vgpu_clock_ops clk = {
+		.ctx = d,
+		.wall_time_ns = kmod_wall_time_ns,
+		.mono_us = kmod_mono_us,
+		.delay_us = kmod_delay_us,
+	};
+	struct vgpu_queue_ops qops = {
+		.ctx = d,
+		.submit = kmod_queue_submit,
+		.poll_status = kmod_queue_poll_status,
+	};
+	int32_t rc;
+	u32 wpr2_hi, rv;
+
+	if (!d || !d->gsp_booted)
+		return 0;
+
+	pr_info("vgpu_rs: M3.1 teardown starting (state=%u)...\n",
+		vgpu_boot_state(&d->boot));
+	rc = vgpu_boot_teardown_dma(&d->boot, &mmio, &clk, &qops,
+				    d->fwsec_sb_dma, d->fwsec_sb_size,
+				    &d->fwsec_sb_brom,
+				    d->booter_unload_dma, d->booter_unload_size,
+				    &d->booter_unload_brom);
+	wpr2_hi = kmod_mmio_read32(d, REG_WPR2_ADDR_HI);
+	rv = kmod_mmio_read32(d, REG_GSP_RISCV_CPUCTL);
+	if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 || (rv & BIT(7))) {
+		pr_err("vgpu_rs: M3.1 teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA to prevent UAF\n",
+		       rc, wpr2_hi, rv);
+		pci_clear_master(d->pdev);
+		d->boot_leaked = true;
+		return rc ? rc : -EIO;
+	}
+
+	pr_info("vgpu_rs: M3.1 teardown CLEAN (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
+		wpr2_hi, rv, vgpu_boot_state(&d->boot));
+	d->gsp_booted = false;
+	return 0;
+}
+
+static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
+			      const struct firmware *fw_gsp,
+			      const struct firmware *fw_bl,
+			      const struct firmware *fw_load,
+			      const struct firmware *fw_unload,
+			      u64 fb_bytes)
+{
+	struct vgpu_mmio_ops mmio = {
+		.ctx = d,
+		.read32 = kmod_mmio_read32,
+		.write32 = kmod_mmio_write32,
+	};
+	struct vgpu_clock_ops clk = {
+		.ctx = d,
+		.wall_time_ns = kmod_wall_time_ns,
+		.mono_us = kmod_mono_us,
+		.delay_us = kmod_delay_us,
+	};
+	struct vgpu_queue_ops qops = {
+		.ctx = d,
+		.submit = kmod_queue_submit,
+		.poll_status = kmod_queue_poll_status,
+	};
+	struct vgpu_elf_sections elf;
+	struct vgpu_riscv_boot_desc bl_desc;
+	struct vgpu_wpr_layout wpr;
+	struct vgpu_fwsec_v3_desc fwsec_desc;
+	struct vgpu_system_info_params sys_params;
+	u8 *rom_buf = NULL, *rx_buf = NULL;
+	u8 *sys_info_buf = NULL, *reg_buf = NULL;
+	u32 rom_len = 0, gsp_fuse_raw, gsp_fuse_ver = 0, sec2_fuse_ver = 0;
+	u32 load_sig_idx = 0, unload_sig_idx = 0;
+	size_t sys_info_len = 0, reg_len = 0;
+	int32_t rc;
+
+	/* 1. Parse ELF (.fwimage + .fwsignature_ga10x) & bootloader desc in Rust. */
+	rc = vgpu_fw_parse_elf(fw_gsp->data, fw_gsp->size, &elf);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: vgpu_fw_parse_elf failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = vgpu_fw_parse_bootloader(fw_bl->data, fw_bl->size, &bl_desc);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: vgpu_fw_parse_bootloader failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = vgpu_boot_wpr_layout(&d->boot, fb_bytes, bl_desc.image_size,
+				  elf.fwimage_size, &wpr);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: vgpu_boot_wpr_layout failed rc=%d\n", rc);
+		return rc;
+	}
+	pr_info("vgpu_rs: M3.1 ELF .fwimage=0x%llx sig=0x%llx | BL v%u size=0x%x appVer=%u (code=0x%x data=0x%x man=0x%x)\n",
+		elf.fwimage_size, elf.sig_size, bl_desc.version,
+		bl_desc.image_size, bl_desc.app_version,
+		bl_desc.monitor_code_off, bl_desc.monitor_data_off,
+		bl_desc.manifest_off);
+	pr_info("vgpu_rs: M3.1 WPR2=[0x%llx..0x%llx) heap=0x%llx (%llu MiB) fw=0x%llx bl=0x%llx frts=0x%llx\n",
+		wpr.wpr_start, wpr.wpr_end, wpr.wpr_heap_size,
+		wpr.wpr_heap_size >> 20, wpr.fwimage_offset,
+		wpr.bootloader_offset, wpr.frts_offset);
+
+	/* 2. Read VBIOS PROM & locate FWSEC V3 in Rust. */
+	rom_buf = vzalloc(VGPU_PROM_MAX_BYTES);
+	if (!rom_buf)
+		return -ENOMEM;
+	rc = vgpu_fw_read_vbios_fwsec(&mmio, rom_buf, VGPU_PROM_MAX_BYTES,
+				      &rom_len, &fwsec_desc);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: vgpu_fw_read_vbios_fwsec failed rc=%d\n", rc);
+		goto out_tmp;
+	}
+	pr_info("vgpu_rs: M3.1 VBIOS PROM len=0x%x FWSEC V3 app=0x%x img=0x%x ucode=%u engMask=0x%x sigs=%u vers=0x%x\n",
+		rom_len, fwsec_desc.app_id, fwsec_desc.image_size,
+		fwsec_desc.ucode_id, fwsec_desc.engine_id_mask,
+		fwsec_desc.sig_count, fwsec_desc.sig_versions);
+
+	/* 3. Stage FWSEC-FRTS and FWSEC-SB in DMA coherent memory. */
+	if (fwsec_desc.ucode_id < 1 || fwsec_desc.ucode_id > 16) {
+		rc = -EINVAL;
+		goto out_tmp;
+	}
+	gsp_fuse_raw = kmod_mmio_read32(d, REG_GSP_UCODE_FUSE0 +
+					4u * (fwsec_desc.ucode_id - 1u));
+	d->fwsec_frts_size = fwsec_desc.image_size;
+	d->fwsec_frts_va = dma_alloc_coherent(&d->pdev->dev, d->fwsec_frts_size,
+					      &d->fwsec_frts_dma, GFP_KERNEL);
+	d->fwsec_sb_size = fwsec_desc.image_size;
+	d->fwsec_sb_va = dma_alloc_coherent(&d->pdev->dev, d->fwsec_sb_size,
+					    &d->fwsec_sb_dma, GFP_KERNEL);
+	if (!d->fwsec_frts_va || !d->fwsec_sb_va) {
+		rc = -ENOMEM;
+		goto out_tmp;
+	}
+	rc = vgpu_fw_stage_fwsec_v3(rom_buf, rom_len, &fwsec_desc, gsp_fuse_raw,
+				    wpr.frts_offset, 0, d->fwsec_frts_va,
+				    d->fwsec_frts_size, &d->fwsec_frts_brom);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: stage FWSEC-FRTS failed rc=%d (fuse_raw=0x%08x)\n",
+		       rc, gsp_fuse_raw);
+		goto out_tmp;
+	}
+	rc = vgpu_fw_stage_fwsec_v3(rom_buf, rom_len, &fwsec_desc, gsp_fuse_raw,
+				    wpr.frts_offset, 1, d->fwsec_sb_va,
+				    d->fwsec_sb_size, &d->fwsec_sb_brom);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: stage FWSEC-SB failed rc=%d\n", rc);
+		goto out_tmp;
+	}
+	vfree(rom_buf);
+	rom_buf = NULL;
+
+	/* 4. Stage Booter Load & Booter Unload HS images in DMA coherent memory. */
+	rc = stage_booter_dma(d, fw_load, &d->booter_load_va,
+			      &d->booter_load_dma, &d->booter_load_size,
+			      &d->booter_load_brom, &load_sig_idx);
+	if (rc)
+		goto out_tmp;
+	rc = stage_booter_dma(d, fw_unload, &d->booter_unload_va,
+			      &d->booter_unload_dma, &d->booter_unload_size,
+			      &d->booter_unload_brom, &unload_sig_idx);
+	if (rc)
+		goto out_tmp;
+	pr_info("vgpu_rs: M3.1 staged booter_load (sig[%u]) & booter_unload (sig[%u])\n",
+		load_sig_idx, unload_sig_idx);
+
+	/* 5. Allocate boot args, FMC, signature, Radix3, logs, and 129-page queue. */
+	rc = chunk_alloc(d->pdev, &d->wpr_meta, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->libos_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->gsp_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->fmc,
+			 DIV_ROUND_UP(bl_desc.image_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->fmc.va, fw_bl->data + bl_desc.image_off, bl_desc.image_size);
+
+	rc = chunk_alloc(d->pdev, &d->signature, 1, true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->signature.va, fw_gsp->data + elf.sig_off, (size_t)elf.sig_size);
+
+	rc = radix3_build(d->pdev, &d->radix3, fw_gsp->data + elf.fwimage_off,
+			  elf.fwimage_size);
+	if (rc)
+		goto out_tmp;
+
+	rc = chunk_alloc(d->pdev, &d->login, VGPU_LOG_PAGES, false);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->login);
+
+	rc = chunk_alloc(d->pdev, &d->logrm, VGPU_LOG_PAGES, false);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->logrm);
+
+	rc = queue_init(d->pdev, &d->queue);
+	if (rc)
+		goto out_tmp;
+
+	/* 6. Encode GspFwWprMeta, LibosArgs, and GspArgs in Rust. */
+	rc = vgpu_wpr_encode_libos_args(chunk_page_dma(&d->login, 0),
+					chunk_page_dma(&d->logrm, 0),
+					d->gsp_args.dma,
+					d->libos_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_wpr_encode_gsp_args(chunk_page_dma(&d->queue, 0),
+				      d->gsp_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_wpr_encode_meta(&wpr,
+				  chunk_page_dma(&d->radix3.table, 0),
+				  elf.fwimage_size,
+				  d->fmc.dma, bl_desc.image_size,
+				  d->signature.dma, elf.sig_size,
+				  bl_desc.monitor_code_off,
+				  bl_desc.monitor_data_off,
+				  bl_desc.manifest_off,
+				  d->wpr_meta.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+
+	/* 7. Stage 3c: FWSEC-FRTS (brings WPR2 up). */
+	d->gsp_booted = true;
+	rc = vgpu_boot_fwsec_frts_dma(&d->boot, &mmio, &clk,
+				      d->fwsec_frts_dma, d->fwsec_frts_size,
+				      &d->fwsec_frts_brom, &gsp_fuse_ver);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: Stage 3c FWSEC-FRTS FAILED rc=%d WPR2_LO=0x%08x WPR2_HI=0x%08x\n",
+		       rc, kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
+		       kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: Stage 3c FWSEC-FRTS PASS (gsp_fuse=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+		gsp_fuse_ver, kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
+		kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+
+	/* 8. Pre-boot PTIMER + fn 72 (GspSystemInfo) + fn 73 (SET_REGISTRY). */
+	sys_info_buf = kzalloc(1024, GFP_KERNEL);
+	reg_buf = kzalloc(2048, GFP_KERNEL);
+	if (!sys_info_buf || !reg_buf) {
+		rc = -ENOMEM;
+		goto err_hw;
+	}
+	fill_system_info_params(&sys_params, d->pdev);
+	rc = vgpu_wpr_encode_system_info(&sys_params, sys_info_buf, 1024,
+					 &sys_info_len);
+	if (rc != VGPU_OK)
+		goto err_hw;
+	rc = vgpu_wpr_encode_default_registry(reg_buf, 2048, &reg_len);
+	if (rc != VGPU_OK)
+		goto err_hw;
+
+	rc = vgpu_boot_preboot_rpcs(&d->boot, &mmio, &clk, &qops,
+				    sys_info_buf, sys_info_len,
+				    reg_buf, reg_len);
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	sys_info_buf = NULL;
+	reg_buf = NULL;
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: preboot RPCs FAILED rc=%d\n", rc);
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: preboot PTIMER + fn72 (%zu B) + fn73 (%zu B) queued\n",
+		sys_info_len, reg_len);
+
+	/* 9. Stage 3d: Booter Load on SEC2 -> GSP RISC-V active. */
+	rc = vgpu_boot_booter_load_dma(&d->boot, &mmio, &clk,
+				       bl_desc.app_version,
+				       d->libos_args.dma, d->wpr_meta.dma,
+				       d->booter_load_dma, d->booter_load_size,
+				       &d->booter_load_brom, &sec2_fuse_ver);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: Stage 3d Booter Load FAILED rc=%d RISCV=0x%08x\n",
+		       rc, kmod_mmio_read32(d, REG_GSP_RISCV_CPUCTL));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: Stage 3d Booter Load PASS (sec2_fuse=%u RISCV_CPUCTL=0x%08x)\n",
+		sec2_fuse_ver, kmod_mmio_read32(d, REG_GSP_RISCV_CPUCTL));
+
+	/* 10. Stage 3e: RUN_CPU_SEQUENCER + CORE_RESUME -> INIT_DONE. */
+	rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (!rx_buf) {
+		rc = -ENOMEM;
+		goto err_hw;
+	}
+	rc = vgpu_boot_wait_init_done(&d->boot, &mmio, &clk, &qops,
+				      bl_desc.app_version, d->libos_args.dma,
+				      rx_buf, VGPU_RX_BUF_SIZE);
+	kvfree(rx_buf);
+	rx_buf = NULL;
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: Stage 3e INIT_DONE FAILED rc=%d state=%u\n",
+		       rc, vgpu_boot_state(&d->boot));
+		goto err_hw;
+	}
+
+	pr_info("vgpu_rs: M3.1 GA102 570.144 GSP-RM INIT_DONE PASS on %s (state=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+		pci_name(d->pdev), vgpu_boot_state(&d->boot),
+		kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
+		kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+	return 0;
+
+err_hw:
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	kvfree(rx_buf);
+	run_teardown_if_needed(d);
+out_tmp:
+	vfree(rom_buf);
+	free_boot_staging(d);
+	return rc;
+}
+
+/* -------------------------------------------------------------------------
+ * PCI claim / probe / release
+ * ------------------------------------------------------------------------- */
 
 static void power_lock_dev(struct pci_dev *p)
 {
@@ -221,26 +1223,23 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	if (rc)
 		goto out_fw;
 
-	rc = vgpu_boot_wpr_layout(&d->boot, fb_bytes, fw_bl->size, fw_gsp->size, &wpr);
-	if (rc != VGPU_OK) {
-		pr_err("vgpu_rs: vgpu_boot_wpr_layout failed rc=%d\n", rc);
-		goto out_fw;
-	}
-
-	pr_info("vgpu_rs: 570.144 fw ok (gsp=%zu bl=%zu load=%zu unload=%zu)\n",
-		fw_gsp->size, fw_bl->size, fw_load->size, fw_unload->size);
-	pr_info("vgpu_rs: Rust WPR2 layout: wpr=[0x%llx..0x%llx) heap=%llu MiB fw=0x%llx bl=0x%llx frts=0x%llx\n",
-		wpr.wpr_start, wpr.wpr_end, wpr.wpr_heap_size >> 20,
-		wpr.fwimage_offset, wpr.bootloader_offset, wpr.frts_offset);
-
 	rc = run_verified_core_selftest();
 	if (rc) {
 		pr_err("vgpu_rs: verified core selftest failed rc=%d\n", rc);
 		goto out_fw;
 	}
 
-	pr_info("vgpu_rs: M3.0 HARDWARE PROBE PASS on %s (state=%u)\n",
-		pci_name(d->pdev), vgpu_boot_state(&d->boot));
+	if (boot_gsp) {
+		rc = run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
+					fb_bytes);
+	} else {
+		rc = vgpu_boot_wpr_layout(&d->boot, fb_bytes, fw_bl->size,
+					  fw_gsp->size, &wpr);
+		if (rc == VGPU_OK)
+			pr_info("vgpu_rs: M3.0 HARDWARE PROBE PASS on %s (state=%u wpr_heap=%llu MiB)\n",
+				pci_name(d->pdev), vgpu_boot_state(&d->boot),
+				wpr.wpr_heap_size >> 20);
+	}
 
 out_fw:
 	release_firmware(fw_unload);
@@ -254,13 +1253,15 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
+	run_teardown_if_needed(d);
+	free_boot_staging(d);
 	if (d->bar0)
 		iounmap(d->bar0);
 	if (d->region_req)
 		pci_release_region(d->pdev, 0);
-	if (d->dev_enabled)
+	if (d->dev_enabled && !d->boot_leaked)
 		pci_disable_device(d->pdev);
-	if (d->pm_locked) {
+	if (d->pm_locked && !d->boot_leaked) {
 		power_unlock_dev(d->pdev);
 		power_unlock_dev(d->sibling);
 		power_unlock_dev(d->bridge);
@@ -330,4 +1331,4 @@ module_exit(vgpu_rs_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("open-iov-lab-rs");
-MODULE_DESCRIPTION("Verus-verified GA102 VRAM-only vGPU (M3.0 probe)");
+MODULE_DESCRIPTION("Verus-verified GA102 VRAM-only vGPU (M3.1 GSP-RM boot)");

@@ -76,6 +76,10 @@ pub const PMC_BOOT_0_ARCH_IMPL_MASK: u32 = 0x1ff;
 /// indicates an FWSEC-FRTS failure requiring FWSEC-SB + Booter Unload cleanup.
 pub const REG_VBIOS_SCRATCH_0E: u32 = 0x1438;
 
+/// `NV_PBUS_VBIOS_SCRATCH_15` (`0x1454`): FWSEC-SB completion status register
+/// (`val & 0xffff == 0` on success).
+pub const REG_VBIOS_SCRATCH_15: u32 = 0x1454;
+
 /// `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` (`0x100ce0`): framebuffer size encoded
 /// as `lower_scale [3:0]`, `lower_mag [9:4]`, and ECC mode in bit 30.
 pub const REG_LOCAL_MEMORY_RANGE: u32 = 0x0010_0ce0;
@@ -145,6 +149,10 @@ pub const BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF: u32 = 1 << 26;
 /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK` (`0x118128`): GFW
 /// boot status privilege level mask checked alongside `REG_GFW_BOOT_PROGRESS`.
 pub const REG_GFW_BOOT_PLM: u32 = 0x0011_8128;
+
+/// Bit 0 (`READ_PROTECTION_LEVEL0`) of `REG_GFW_BOOT_PLM`: must be set once
+/// GFW lowers its read-protection mask for level-0 host reads.
+pub const GFW_PLM_LEVEL0: u32 = 1;
 
 /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT` (`0x118234`): low byte
 /// reaches `0xff` once GPU firmware (GFW) boot completes.
@@ -309,12 +317,18 @@ pub const FALCON_DMATRFFBOFFS_OFF: u32 = 0x011c;
 /// Falcon `DMATRFBASE1` relative offset (`0x0128`).
 pub const FALCON_DMATRFBASE1_OFF: u32 = 0x0128;
 
+/// Falcon `CPUCTL_ALIAS` relative offset (`0x0130`), used when `CPUCTL.ALIAS_EN` is set.
+pub const FALCON_CPUCTL_ALIAS_OFF: u32 = 0x0130;
+
 /// Falcon `ENGINE` reset register relative offset (`0x03c0`).
 pub const FALCON_ENGINE_OFF: u32 = 0x03c0;
 
 /// Falcon `FBIF_TRANSCFG(0)` relative offset (`0x0600`), programmed to coherent
 /// sysmem prior to BROM DMA execution.
 pub const FALCON_FBIF_TRANSCFG0_OFF: u32 = 0x0600;
+
+/// Falcon `FBIF_CTL` relative offset (`0x0624`), bit 7 = `ALLOW_PHYS_NO_CTX`.
+pub const FALCON_FBIF_CTL_OFF: u32 = 0x0624;
 
 /// RISC-V `CPUCTL` relative offset (`0x0388`; `0x111388` on GSP).
 /// Bit 7 (`ACTIVE_STAT`) indicates the GA102 RISC-V core is active.
@@ -326,18 +340,18 @@ pub const RISCV_IRQMASK_OFF: u32 = 0x0528;
 /// RISC-V `IRQDEST` relative offset (`0x052c`; `0x11152c` on GSP).
 pub const RISCV_IRQDEST_OFF: u32 = 0x052c;
 
-/// RISC-V `BROM_PARAADDR(0)` relative offset (`0x0610`), holding the DMEM
+/// FALCON2 `BROM_MOD_SEL` relative offset (`0x0180`); `1` selects RSA3K.
+pub const RISCV_BROM_MOD_SEL_OFF: u32 = 0x0180;
+
+/// FALCON2 `BROM_CURR_UCODE_ID` relative offset (`0x0198`).
+pub const RISCV_BROM_CURR_UCODE_ID_OFF: u32 = 0x0198;
+
+/// FALCON2 `BROM_ENGIDMASK` relative offset (`0x019c`).
+pub const RISCV_BROM_ENGIDMASK_OFF: u32 = 0x019c;
+
+/// FALCON2 `BROM_PARAADDR(0)` relative offset (`0x0210`), holding the DMEM
 /// offset of the RSA3K signature block.
-pub const RISCV_BROM_PARAADDR0_OFF: u32 = 0x0610;
-
-/// RISC-V `BROM_ENGIDMASK` relative offset (`0x0628`).
-pub const RISCV_BROM_ENGIDMASK_OFF: u32 = 0x0628;
-
-/// RISC-V `BROM_CURR_UCODE_ID` relative offset (`0x062c`).
-pub const RISCV_BROM_CURR_UCODE_ID_OFF: u32 = 0x062c;
-
-/// RISC-V `BROM_MOD_SEL` relative offset (`0x0630`); `1` selects RSA3K.
-pub const RISCV_BROM_MOD_SEL_OFF: u32 = 0x0630;
+pub const RISCV_BROM_PARAADDR0_OFF: u32 = 0x0210;
 
 /// RISC-V `BCR_CTRL` relative offset (`0x0668`; `0x111668` on GSP).
 /// Written with `0x111` (`CORE_RISCV | VALID | BRFETCH`) to boot RISC-V.
@@ -417,12 +431,48 @@ pub const FALCON_CPUCTL_STARTCPU: u32 = 1 << 1;
 /// `FALCON_CPUCTL` bit 4: falcon core is halted.
 pub const FALCON_CPUCTL_HALTED: u32 = 1 << 4;
 
+/// `FALCON_CPUCTL` bit 6: start via `FALCON_CPUCTL_ALIAS` (`0x130`).
+pub const FALCON_CPUCTL_ALIAS_EN: u32 = 1 << 6;
+
 /// `FALCON_ENGINE` bit 0: assert engine reset.
 pub const FALCON_ENGINE_RESET: u32 = 1;
 
+/// `FALCON_DMATRFCMD` bit 0: transfer queue full.
+pub const FALCON_DMATRFCMD_FULL: u32 = 1 << 0;
+
+/// `FALCON_DMATRFCMD` bit 1: transfer engine idle.
+pub const FALCON_DMATRFCMD_IDLE: u32 = 1 << 1;
+
+/// `FALCON_DMATRFCMD` bit 2: secure IMEM transfer (`SEC`).
+pub const FALCON_DMATRFCMD_SEC: u32 = 1 << 2;
+
+/// `FALCON_DMATRFCMD` bit 4: destination is IMEM (otherwise DMEM).
+pub const FALCON_DMATRFCMD_IMEM: u32 = 1 << 4;
+
+/// `FALCON_DMATRFCMD` bits `[10:8]`: 256-byte transfer size (`6 << 8`).
+pub const FALCON_DMATRFCMD_SIZE_256B: u32 = 6 << 8;
+
+/// `FALCON_DMATRFCMD` bit 16: set DMEM VA tag (`SET_DMTAG`).
+pub const FALCON_DMATRFCMD_SET_DMTAG: u32 = 1 << 16;
+
+/// `FBIF_CTL` bit 7: allow physical DMA transfers without a bound context.
+pub const FALCON_FBIF_CTL_ALLOW_PHYS_NO_CTX: u32 = 1 << 7;
+
+/// `FBIF_TRANSCFG` bits `[2:0]` mask (`TARGET [1:0] | MEM_TYPE [2]`).
+pub const FALCON_FBIF_TRANSCFG_MASK: u32 = 0x0007;
+
 /// `FBIF_TRANSCFG(0)` value selecting physical coherent system memory
-/// (`TARGET = COHERENT_SYSMEM (2) | MEM_TYPE = PHYSICAL (1 << 2)`).
-pub const FALCON_FBIF_TRANSCFG_SYS_COH: u32 = 0x0006;
+/// (`TARGET = COHERENT_SYSMEM (1) | MEM_TYPE = PHYSICAL (1 << 2)` = `0x5`).
+pub const FALCON_FBIF_TRANSCFG_SYS_COH: u32 = 0x0005;
+
+/// `RISCV_BCR_CTRL` bit 0: `VALID` (core switch acknowledged).
+pub const RISCV_BCR_CTRL_VALID: u32 = 1 << 0;
+
+/// `RISCV_BCR_CTRL` bit 4: `CORE_RISCV` (1 = RISC-V, 0 = Falcon).
+pub const RISCV_BCR_CTRL_CORE_RISCV: u32 = 1 << 4;
+
+/// `RISCV_BCR_CTRL` bit 8: `BRFETCH` (boot-ROM fetch enabled).
+pub const RISCV_BCR_CTRL_BRFETCH: u32 = 1 << 8;
 
 /// `RISCV_CPUCTL` (`0x111388`) bit 7: GA102 RISC-V active status bit.
 pub const RISCV_CPUCTL_ACTIVE_STAT: u32 = 1 << 7;
@@ -560,6 +610,21 @@ const fn ucode_fuse_reg(base: u32, ucode_id: u32) -> Option<u32> {
     base.checked_add(delta)
 }
 
+/// Decodes the GA102 ucode fuse version from a raw fuse register value
+/// (`0` when no bit is burnt, otherwise `highest_set_bit + 1` in `1..=32`).
+///
+/// Refuses any `0xbadf_xxxx` PRI error sentinel by returning `None`.
+#[must_use]
+pub const fn decode_hsfw_fuse_version(fuse_val: u32) -> Option<u32> {
+    if is_pri_error(fuse_val) {
+        return None;
+    }
+    if fuse_val == 0 {
+        return Some(0);
+    }
+    32u32.checked_sub(fuse_val.leading_zeros())
+}
+
 /// Decodes the 1-based ucode fuse version (`1..=32`) from a raw fuse register
 /// value (`1 << (v - 1)`), refusing `0` and any `0xbadf_xxxx` PRI error
 /// sentinel.
@@ -663,6 +728,10 @@ impl WprLayout {
     }
 }
 
+const MIB: u64 = 1u64 << 20;
+const PRESCRUBBED_TOP_FB: u64 = 256 * MIB;
+const GA102_HEAP_PER_GB_96K: u64 = 96 * 1024;
+const GA102_HEAP_CLIENT_ALLOC: u64 = (48 * 1024) * 2048; // 96 MiB
 const GIB_ROUND_MASK: u64 = (1u64 << 30) - 1;
 
 fn align_down(val: u64, align: u64) -> Option<u64> {
@@ -673,16 +742,26 @@ fn align_down(val: u64, align: u64) -> Option<u64> {
     Some(val & !mask)
 }
 
-/// Computes the exact GA102 top-down WPR2 layout (Inventory A §1b):
+fn align_up(val: u64, align: u64) -> Option<u64> {
+    if align == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mask = align.checked_sub(1)?;
+    Some(val.checked_add(mask)? & !mask)
+}
+
+/// Computes the exact GA102 (`570.144`) top-down WPR2 layout matching
+/// `kgspInitRm` / `kgspGetFwHeapSize`:
 ///
 /// - VGA workspace = `fb_bytes - 1 MiB`
 /// - `wpr_end` = `align_down(vga_workspace_offset, 128 KiB)`
 /// - FRTS = 1 MiB directly below `wpr_end` (`frts_offset = wpr_end - 1 MiB`)
 /// - Bootloader = `bootloader_size`, 4 KiB-aligned below FRTS
 /// - `.fwimage` = `fwimage_size`, 64 KiB-aligned below bootloader
-/// - GA102 WPR heap = `22 MiB + 8 MiB + 4 MiB/GiB`, clamped to `88..=280 MiB`,
-///   base 128 KiB-aligned below `.fwimage`
-/// - Non-WPR heap = 1 MiB directly below WPR2
+/// - GA102 WPR heap = `22 MiB + 8 MiB + align_up(96 KiB * fb_gb, 1 MiB) + 96 MiB`,
+///   clamped to `[88 MiB, min(280 MiB, prescrubbed_cap)]`, 1 MiB-aligned below `.fwimage`
+/// - `wpr_start` = `wpr_heap_offset - 1 MiB` (1 MiB slot for `GspFwWprMeta`)
+/// - Non-WPR heap = 1 MiB directly below `wpr_start`
 ///
 /// Returns `None` if any size is zero or `fb_bytes` is too small to hold the
 /// carveouts without underflow.
@@ -706,20 +785,31 @@ pub fn compute_wpr_layout(
     let fw_raw = bootloader_offset.checked_sub(fwimage_size)?;
     let fwimage_offset = align_down(fw_raw, FWIMAGE_ALIGN)?;
 
-    // Ceiling GiB count for per-GB heap scaling term.
+    let wpr_meta_size = MIB;
+    let anterior = wpr_meta_size.checked_add(NON_WPR_HEAP_SIZE)?;
+    let posterior = align_up(fb_bytes.checked_sub(fwimage_offset)?, MIB)?;
     let fb_gb = fb_bytes
         .checked_add(GIB_ROUND_MASK)
         .map_or(fb_bytes.wrapping_shr(30), |rounded| rounded.wrapping_shr(30));
-    let per_gb_term = fb_gb.checked_mul(GA102_HEAP_PER_GB)?;
-    let base_plus_os = GA102_HEAP_OS_CARVEOUT.checked_add(GA102_HEAP_BASE_OVERHEAD)?;
-    let raw_heap = base_plus_os
-        .checked_add(per_gb_term)
-        .unwrap_or(GA102_HEAP_MAX);
-    let wpr_heap_size = raw_heap.clamp(GA102_HEAP_MIN, GA102_HEAP_MAX);
 
-    let heap_raw = fwimage_offset.checked_sub(wpr_heap_size)?;
-    let wpr_heap_offset = align_down(heap_raw, WPR_END_ALIGN)?;
-    let wpr_start = wpr_heap_offset;
+    let per_gb = align_up(GA102_HEAP_PER_GB_96K.checked_mul(fb_gb)?, MIB)?;
+    let client = align_up(GA102_HEAP_CLIENT_ALLOC, MIB)?;
+    let raw_heap = GA102_HEAP_OS_CARVEOUT
+        .checked_add(GA102_HEAP_BASE_OVERHEAD)?
+        .checked_add(per_gb)?
+        .checked_add(client)?;
+
+    let max_scrubbed = anterior
+        .checked_add(posterior)
+        .and_then(|used| PRESCRUBBED_TOP_FB.checked_sub(used))
+        .map_or(GA102_HEAP_MAX, |rem| rem & !(MIB - 1));
+    let heap_cap = GA102_HEAP_MAX.min(max_scrubbed);
+    let target_heap = raw_heap.clamp(GA102_HEAP_MIN, heap_cap.max(GA102_HEAP_MIN));
+
+    let heap_raw = fwimage_offset.checked_sub(target_heap)?;
+    let wpr_heap_offset = align_down(heap_raw, MIB)?;
+    let wpr_heap_size = align_down(fwimage_offset.checked_sub(wpr_heap_offset)?, MIB)?;
+    let wpr_start = wpr_heap_offset.checked_sub(wpr_meta_size)?;
 
     let non_wpr_heap_offset = wpr_start.checked_sub(NON_WPR_HEAP_SIZE)?;
     if non_wpr_heap_offset == 0 {

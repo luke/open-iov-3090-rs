@@ -25,25 +25,32 @@
 //!    for `GSP MB0 == 0x8000_0000` (never resetting a running GSP), execute
 //!    FWSEC-SB + Booter Unload, and confirm WPR2 down.
 
+use crate::fw::BromParams;
 use crate::ga102::{
-    BAR0_SIZE, BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF, FALCON_BOOTVEC_OFF, FALCON_CPUCTL_HALTED,
-    FALCON_CPUCTL_OFF, FALCON_CPUCTL_STARTCPU, FALCON_ENGINE_OFF, FALCON_ENGINE_RESET,
-    FALCON_FBIF_TRANSCFG0_OFF, FALCON_FBIF_TRANSCFG_SYS_COH, FALCON_HWCFG2_MEM_SCRUBBING,
-    FALCON_HWCFG2_OFF, FALCON_HWCFG2_RISCV_PRESENT, FALCON_RM_OFF, FUSE_DEBUG_DIS_PROD_BIT,
-    GFW_BOOT_PROGRESS_MASK, GFW_BOOT_PROGRESS_OK, GFW_BOOT_TIMEOUT_US, GSP_FALCON_BASE,
-    GSP_FW_WPR_META_FLAG_CLOCK_BOOST, GSP_FW_WPR_META_MAGIC, GSP_FW_WPR_META_REVISION,
-    GSP_MAILBOX0_SUSPENDED, GSP_RISCV_BASE, PTIMER_PLM_WRITE_BIT, REG_BSI_SECURE_SCRATCH_14,
-    REG_FUSE_GSP_DEBUG_DIS, REG_GFW_BOOT_PLM, REG_GFW_BOOT_PROGRESS, REG_GSP_CPUCTL,
-    REG_GSP_ENGINE, REG_GSP_FALCON_OS, REG_GSP_HWCFG2, REG_GSP_MAILBOX0, REG_GSP_MAILBOX1,
-    REG_GSP_QUEUE_DOORBELL, REG_GSP_RISCV_BCR_CTRL, REG_GSP_RISCV_CPUCTL, REG_PMC_BOOT_0,
-    REG_PTIMER_PLM, REG_PTIMER_TIME_0, REG_PTIMER_TIME_1, REG_SEC2_CPUCTL, REG_SEC2_MAILBOX0,
-    REG_VBIOS_SCRATCH_0E, REG_WPR2_ADDR_HI, REG_WPR2_ADDR_LO, RISCV_BCR_CTRL_BOOT_FALCON,
-    RISCV_BCR_CTRL_BOOT_RISCV, RISCV_BCR_CTRL_OFF, RISCV_BROM_CURR_UCODE_ID_OFF,
-    RISCV_BROM_ENGIDMASK_OFF, RISCV_BROM_MOD_SEL_OFF, RISCV_BROM_MOD_SEL_RSA3K,
-    RISCV_BROM_PARAADDR0_OFF, RISCV_CPUCTL_ACTIVE_STAT, SEC2_FALCON_BASE, SEC2_RISCV_BASE,
-    WPR2_ADDR_VAL_MASK, WPR2_ADDR_VAL_SHIFT, WprLayout, gsp_ucode_fuse_reg, is_ga102_boot0,
-    is_pri_error, sec2_ucode_fuse_reg, select_fuse_sig_idx,
+    BAR0_SIZE, BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF, FALCON_BOOTVEC_OFF, FALCON_CPUCTL_ALIAS_EN,
+    FALCON_CPUCTL_ALIAS_OFF, FALCON_CPUCTL_HALTED, FALCON_CPUCTL_OFF, FALCON_CPUCTL_STARTCPU,
+    FALCON_DMACTL_OFF, FALCON_DMATRFBASE1_OFF, FALCON_DMATRFBASE_OFF, FALCON_DMATRFCMD_FULL,
+    FALCON_DMATRFCMD_IDLE, FALCON_DMATRFCMD_IMEM, FALCON_DMATRFCMD_OFF, FALCON_DMATRFCMD_SEC,
+    FALCON_DMATRFCMD_SET_DMTAG, FALCON_DMATRFCMD_SIZE_256B, FALCON_DMATRFFBOFFS_OFF,
+    FALCON_DMATRFMOFFS_OFF, FALCON_ENGINE_OFF, FALCON_ENGINE_RESET,
+    FALCON_FBIF_CTL_ALLOW_PHYS_NO_CTX, FALCON_FBIF_CTL_OFF, FALCON_FBIF_TRANSCFG0_OFF,
+    FALCON_FBIF_TRANSCFG_MASK, FALCON_FBIF_TRANSCFG_SYS_COH, FALCON_HWCFG2_MEM_SCRUBBING,
+    FALCON_HWCFG2_OFF, FALCON_HWCFG2_RISCV_PRESENT, FALCON_MAILBOX0_OFF, FALCON_MAILBOX1_OFF,
+    FALCON_RM_OFF, FUSE_DEBUG_DIS_PROD_BIT, GFW_BOOT_PROGRESS_MASK, GFW_BOOT_PROGRESS_OK,
+    GFW_BOOT_TIMEOUT_US, GFW_PLM_LEVEL0, GSP_FALCON_BASE, GSP_FW_WPR_META_FLAG_CLOCK_BOOST,
+    GSP_FW_WPR_META_MAGIC, GSP_FW_WPR_META_REVISION, GSP_MAILBOX0_SUSPENDED, GSP_RISCV_BASE,
+    PTIMER_PLM_WRITE_BIT, REG_BSI_SECURE_SCRATCH_14, REG_FUSE_GSP_DEBUG_DIS, REG_GFW_BOOT_PLM,
+    REG_GFW_BOOT_PROGRESS, REG_GSP_CPUCTL, REG_GSP_FALCON_OS, REG_GSP_HWCFG2,
+    REG_GSP_MAILBOX0, REG_GSP_MAILBOX1, REG_GSP_QUEUE_DOORBELL, REG_GSP_RISCV_BCR_CTRL,
+    REG_GSP_RISCV_CPUCTL, REG_PMC_BOOT_0, REG_PTIMER_PLM, REG_PTIMER_TIME_0, REG_PTIMER_TIME_1,
+    REG_SEC2_MAILBOX0, REG_VBIOS_SCRATCH_0E, REG_WPR2_ADDR_HI, REG_WPR2_ADDR_LO,
+    RISCV_BCR_CTRL_BOOT_RISCV, RISCV_BCR_CTRL_CORE_RISCV, RISCV_BCR_CTRL_OFF, RISCV_BCR_CTRL_VALID,
+    RISCV_BROM_CURR_UCODE_ID_OFF, RISCV_BROM_ENGIDMASK_OFF, RISCV_BROM_MOD_SEL_OFF,
+    RISCV_BROM_MOD_SEL_RSA3K, RISCV_BROM_PARAADDR0_OFF, RISCV_CPUCTL_ACTIVE_STAT, SEC2_FALCON_BASE,
+    SEC2_RISCV_BASE, WPR2_ADDR_VAL_MASK, WPR2_ADDR_VAL_SHIFT, WprLayout, decode_hsfw_fuse_version,
+    gsp_ucode_fuse_reg, is_ga102_boot0, is_pri_error, sec2_ucode_fuse_reg, select_fuse_sig_idx,
 };
+use crate::fw::HSFW_FLCN_DMEM_VA_INVALID;
 use crate::gtrace::{GtraceRing, ReplyHow, TraceDir};
 use crate::rpc_codec::{
     EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY,
@@ -114,8 +121,23 @@ pub const SEQ_OP_CORE_WAIT_FOR_HALT: u32 = 7;
 /// Sequencer opcode `8`: `CORE_RESUME`.
 pub const SEQ_OP_CORE_RESUME: u32 = 8;
 
-/// Payload size of `FN_UNLOADING_GUEST_DRIVER` (fn 47): 3 zero dwords.
-const UNLOAD_PAYLOAD_SIZE: usize = 12;
+/// Payload size of `FN_UNLOADING_GUEST_DRIVER` (fn 47): `rpc_unloading_guest_driver_v1F_07` (8 bytes).
+const UNLOAD_PAYLOAD_SIZE: usize = 8;
+
+/// Timeout for Falcon DMA engine transfers (1 s).
+pub const FALCON_DMA_TIMEOUT_US: u64 = 1_000_000;
+
+/// Timeout for Falcon BCR core-switch acknowledge (100 ms).
+pub const BCR_SWITCH_TIMEOUT_US: u64 = 100_000;
+
+/// Maximum `bufferSizeDWord` accepted in a `RUN_CPU_SEQUENCER` header.
+const SEQ_MAX_BUFFER_DWORDS: u32 = 0x40000;
+
+/// Maximum clamped `DELAY_US` duration in a `RUN_CPU_SEQUENCER` stream (1 s).
+const SEQ_DELAY_MAX_US: u32 = 1_000_000;
+
+/// Maximum clamped `REG_POLL` timeout in a `RUN_CPU_SEQUENCER` stream (10 s).
+const SEQ_POLL_TIMEOUT_MAX_US: u64 = 10_000_000;
 
 /// Two coalesced 4 KiB queue elements (covers the ~6.3 KiB first sequencer msg).
 const STATUS_RX_BUF_SIZE: usize = QUEUE_ELEM_SIZE * 2;
@@ -273,7 +295,7 @@ impl HostBootFsm {
         }
 
         let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
-        if wpr2_hi != 0 {
+        if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
             self.state = HostBootState::Faulted;
             return Err(HwError::DirtyBoard);
         }
@@ -360,21 +382,31 @@ impl HostBootFsm {
 
         // Precondition: WPR2 must be down.
         let wpr2_hi_pre = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
-        if wpr2_hi_pre != 0 {
+        if (wpr2_hi_pre.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
             self.state = HostBootState::Faulted;
             return Err(HwError::DirtyBoard);
         }
 
-        // Wait for GFW boot completion (0x118234 low byte == 0xff; 0x118128 PLM checked).
-        let _plm = read_mmio_checked(mmio, REG_GFW_BOOT_PLM)?;
-        poll_reg(
-            mmio,
-            clock,
-            REG_GFW_BOOT_PROGRESS,
-            GFW_BOOT_TIMEOUT_US,
-            1_000,
-            |v| (v & GFW_BOOT_PROGRESS_MASK) == GFW_BOOT_PROGRESS_OK,
-        )?;
+        // Wait for GFW boot completion (0x118234 low byte == 0xff; 0x118128 PLM bit 0 set; GSP halted).
+        let gfw_start = clock.mono_us();
+        let mut gfw_waited: u64 = 0;
+        loop {
+            let cpuctl = read_mmio_checked(mmio, REG_GSP_CPUCTL)?;
+            let plm = read_mmio_checked(mmio, REG_GFW_BOOT_PLM)?;
+            let prog = read_mmio_checked(mmio, REG_GFW_BOOT_PROGRESS)?;
+            if (cpuctl & FALCON_CPUCTL_HALTED) != 0
+                && (plm & GFW_PLM_LEVEL0) != 0
+                && (prog & GFW_BOOT_PROGRESS_MASK) == GFW_BOOT_PROGRESS_OK
+            {
+                break;
+            }
+            let elapsed = clock.mono_us().saturating_sub(gfw_start);
+            if elapsed >= GFW_BOOT_TIMEOUT_US || gfw_waited >= GFW_BOOT_TIMEOUT_US {
+                return Err(HwError::Timeout);
+            }
+            clock.delay_us(1_000);
+            gfw_waited = gfw_waited.saturating_add(1_000);
+        }
 
         // GSP HWCFG2 must advertise RISC-V support (bit 10).
         let hwcfg2 = read_mmio_checked(mmio, REG_GSP_HWCFG2)?;
@@ -438,6 +470,109 @@ impl HostBootFsm {
         self.gsp_sig_idx = Some(sig_idx);
         self.state = HostBootState::FwsecFrtsDone;
         Ok(sig_idx)
+    }
+
+    /// **Stage 3c (real GA102 silicon FWSEC-FRTS via BROM DMA):**
+    ///
+    /// Waits for GFW boot completion, checks RISC-V present and production
+    /// debug fuse, resets GSP into Falcon mode, DMAs the staged FWSEC V3 image
+    /// (`image_dma`, `image_size`) into IMEM/DMEM via Falcon DMA, executes
+    /// BROM RSA3K verification + FWSEC-FRTS, and verifies `VBIOS_SCRATCH_0E`
+    /// and `WPR2_ADDR_HI/LO`.
+    pub fn step_fwsec_frts_dma<M: Mmio, C: Clock>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        image_dma: u64,
+        image_size: u32,
+        brom: &BromParams,
+    ) -> Result<u32, HwError> {
+        if self.state != HostBootState::BoardClean {
+            return Err(HwError::InvalidParam);
+        }
+
+        let wpr2_hi_pre = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        if (wpr2_hi_pre.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+            self.state = HostBootState::Faulted;
+            return Err(HwError::DirtyBoard);
+        }
+
+        let gfw_start = clock.mono_us();
+        let mut gfw_waited: u64 = 0;
+        loop {
+            let cpuctl = read_mmio_checked(mmio, REG_GSP_CPUCTL)?;
+            let plm = read_mmio_checked(mmio, REG_GFW_BOOT_PLM)?;
+            let prog = read_mmio_checked(mmio, REG_GFW_BOOT_PROGRESS)?;
+            if (cpuctl & FALCON_CPUCTL_HALTED) != 0
+                && (plm & GFW_PLM_LEVEL0) != 0
+                && (prog & GFW_BOOT_PROGRESS_MASK) == GFW_BOOT_PROGRESS_OK
+            {
+                break;
+            }
+            let elapsed = clock.mono_us().saturating_sub(gfw_start);
+            if elapsed >= GFW_BOOT_TIMEOUT_US || gfw_waited >= GFW_BOOT_TIMEOUT_US {
+                return Err(HwError::Timeout);
+            }
+            clock.delay_us(1_000);
+            gfw_waited = gfw_waited.saturating_add(1_000);
+        }
+
+        let hwcfg2 = read_mmio_checked(mmio, REG_GSP_HWCFG2)?;
+        if (hwcfg2 & FALCON_HWCFG2_RISCV_PRESENT) == 0 {
+            return Err(HwError::UnsupportedHardware);
+        }
+
+        let dbg_fuse = read_mmio_checked(mmio, REG_FUSE_GSP_DEBUG_DIS)?;
+        if (dbg_fuse & FUSE_DEBUG_DIS_PROD_BIT) == 0 {
+            return Err(HwError::UnsupportedHardware);
+        }
+
+        let fuse_reg = gsp_ucode_fuse_reg(brom.ucode_id).ok_or(HwError::InvalidParam)?;
+        let fuse_val = read_mmio_checked(mmio, fuse_reg)?;
+        let fuse_ver = decode_hsfw_fuse_version(fuse_val).ok_or(HwError::PriError)?;
+
+        reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0)?;
+        ga10x_hs_exec_brom(
+            mmio,
+            clock,
+            GSP_FALCON_BASE,
+            GSP_RISCV_BASE,
+            image_dma,
+            image_size,
+            brom,
+            None,
+            None,
+            BROM_HALT_TIMEOUT_US,
+        )?;
+
+        let scratch_0e = read_mmio_checked(mmio, REG_VBIOS_SCRATCH_0E)?;
+        let frts_err = scratch_0e.wrapping_shr(16);
+        if frts_err != 0 {
+            return Err(HwError::GspStatus(frts_err));
+        }
+
+        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_hi_val = wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_hi_val == 0 {
+            return Err(HwError::GspStatus(wpr2_hi));
+        }
+
+        let wpr2_lo = read_mmio_checked(mmio, REG_WPR2_ADDR_LO)?;
+        let wpr2_lo_val = wpr2_lo.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_lo_val == 0 {
+            return Err(HwError::GspStatus(wpr2_lo));
+        }
+        if let Some(layout) = self.wpr_layout {
+            let expected = layout.expected_frts_wpr2_lo_val();
+            if u64::from(wpr2_lo_val) != expected {
+                return Err(HwError::GspStatus(wpr2_lo));
+            }
+        }
+
+        self.gsp_ucode_id = brom.ucode_id;
+        self.gsp_sig_idx = u8::try_from(fuse_ver).ok();
+        self.state = HostBootState::FwsecFrtsDone;
+        Ok(fuse_ver)
     }
 
     /// **Stage 3d (pre-boot RPCs):** Seeds PTIMER and queues fn 72
@@ -512,7 +647,7 @@ impl HostBootFsm {
         let sig_idx = select_fuse_sig_idx(fuse_val).ok_or(HwError::PriError)?;
 
         // Reset GSP into RISC-V (`0x111668 = 0x111`) and program mailboxes.
-        reset_gsp_into_riscv(mmio, clock)?;
+        reset_gsp_into_riscv(mmio, clock, self.boot_0)?;
         let (mb_lo, mb_hi) = split_u64_le(libos_args_dma);
         mmio.write32(REG_GSP_MAILBOX0, mb_lo);
         mmio.write32(REG_GSP_MAILBOX1, mb_hi);
@@ -555,6 +690,73 @@ impl HostBootFsm {
         self.sec2_sig_idx = Some(sig_idx);
         self.state = HostBootState::BooterLoaded;
         Ok(sig_idx)
+    }
+
+    /// **Stage 3d (real GA102 silicon Booter Load via SEC2 BROM DMA):**
+    ///
+    /// Resets GSP into RISC-V (`0x111668 = 0x111`), writes `libos_args_dma` to
+    /// GSP `MAILBOX0/1`, resets SEC2 into Falcon, DMAs and executes `booter_load`
+    /// with `wpr_meta_dma` in SEC2 `MAILBOX0/1`, verifies `SEC2 MB0 == 0`, writes
+    /// `GSP FALCON_OS = app_version`, and polls `0x111388` bit 7 (`ACTIVE_STAT`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_booter_load_dma<M: Mmio, C: Clock>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        app_version: u32,
+        libos_args_dma: u64,
+        wpr_meta_dma: u64,
+        image_dma: u64,
+        image_size: u32,
+        brom: &BromParams,
+    ) -> Result<u32, HwError> {
+        if self.state != HostBootState::PrebootRpcsQueued {
+            return Err(HwError::InvalidParam);
+        }
+
+        let fuse_reg = sec2_ucode_fuse_reg(brom.ucode_id).ok_or(HwError::InvalidParam)?;
+        let fuse_val = read_mmio_checked(mmio, fuse_reg)?;
+        let fuse_ver = decode_hsfw_fuse_version(fuse_val).ok_or(HwError::PriError)?;
+
+        reset_gsp_into_riscv(mmio, clock, self.boot_0)?;
+        let (libos_lo, libos_hi) = split_u64_le(libos_args_dma);
+        mmio.write32(REG_GSP_MAILBOX0, libos_lo);
+        mmio.write32(REG_GSP_MAILBOX1, libos_hi);
+
+        reset_falcon_core(mmio, clock, SEC2_FALCON_BASE, SEC2_RISCV_BASE, self.boot_0)?;
+        let (mut mb0, mut mb1) = split_u64_le(wpr_meta_dma);
+        ga10x_hs_exec_brom(
+            mmio,
+            clock,
+            SEC2_FALCON_BASE,
+            SEC2_RISCV_BASE,
+            image_dma,
+            image_size,
+            brom,
+            Some(&mut mb0),
+            Some(&mut mb1),
+            BROM_HALT_TIMEOUT_US,
+        )?;
+
+        if mb0 != 0 {
+            self.state = HostBootState::Faulted;
+            return Err(HwError::GspStatus(mb0));
+        }
+
+        mmio.write32(REG_GSP_FALCON_OS, app_version);
+        poll_reg(
+            mmio,
+            clock,
+            REG_GSP_RISCV_CPUCTL,
+            RISCV_ACTIVE_TIMEOUT_US,
+            1_000,
+            |v| (v & RISCV_CPUCTL_ACTIVE_STAT) != 0,
+        )?;
+
+        self.sec2_ucode_id = brom.ucode_id;
+        self.sec2_sig_idx = u8::try_from(fuse_ver).ok();
+        self.state = HostBootState::BooterLoaded;
+        Ok(fuse_ver)
     }
 
     /// **Stage 3e:** Polls the GSP status queue (up to 60 s, 20 ms interval),
@@ -756,9 +958,155 @@ impl HostBootFsm {
         Ok(())
     }
 
+    /// **Real GA102 Silicon Clean Teardown (DMA BROM path):**
+    ///
+    /// 1. When GSP-RM is running (`RmInitDone`), submits `fn 47`
+    ///    (`UNLOADING_GUEST_DRIVER`) and waits for `GSP MAILBOX0 == 0x8000_0000`.
+    ///    Refuses to reset a live unsuspended GSP (Rule #7).
+    /// 2. Quiesces GSP falcon (`reset_falcon_core`), runs FWSEC-SB (`0x19`) on
+    ///    GSP via BROM DMA, and runs Booter Unload on SEC2 via BROM DMA with
+    ///    `MAILBOX0 = MAILBOX1 = 0xff` (`SEC2 MB0 == 0` required).
+    /// 3. Verifies `WPR2_ADDR_HI == 0` and RISC-V inactive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn teardown_dma<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        queue: &mut Q,
+        fwsec_sb_dma: u64,
+        fwsec_sb_size: u32,
+        fwsec_sb_brom: &BromParams,
+        unload_dma: u64,
+        unload_size: u32,
+        unload_brom: &BromParams,
+        trace: Option<&mut GtraceRing<N>>,
+    ) -> Result<(), HwError> {
+        match self.state {
+            HostBootState::TornDown => return Ok(()),
+            HostBootState::Faulted => return Err(HwError::QuarantineRequired),
+            HostBootState::Unchecked | HostBootState::BoardClean => {
+                let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+                if wpr2_hi != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::QuarantineRequired);
+                }
+                self.state = HostBootState::TornDown;
+                return Ok(());
+            }
+            HostBootState::RmInitDone => {
+                let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
+                self.submit_host_rpc(
+                    mmio,
+                    clock,
+                    queue,
+                    FN_UNLOADING_GUEST_DRIVER,
+                    &unload_payload,
+                    trace,
+                )?;
+                if let Err(err) = poll_reg(
+                    mmio,
+                    clock,
+                    REG_GSP_MAILBOX0,
+                    SUSPEND_TIMEOUT_US,
+                    10_000,
+                    |v| v == GSP_MAILBOX0_SUSPENDED,
+                ) {
+                    self.state = HostBootState::Faulted;
+                    return Err(err);
+                }
+                // Quiesce GSP falcon after confirmed processor suspend.
+                let _ = reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0);
+            }
+            HostBootState::BooterLoaded => {
+                // If RISC-V is active and not suspended, never reset GSP!
+                let rv = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
+                let mb0 = read_mmio_checked(mmio, REG_GSP_MAILBOX0)?;
+                if (rv & RISCV_CPUCTL_ACTIVE_STAT) != 0 && mb0 != GSP_MAILBOX0_SUSPENDED {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::QuarantineRequired);
+                }
+                let _ = reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0);
+            }
+            HostBootState::FwsecFrtsDone | HostBootState::PrebootRpcsQueued => {}
+        }
+
+        // FWSEC-SB (cmd 0x19) on GSP falcon (best-effort if WPR2 is still up).
+        let wpr2_now = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_val = wpr2_now.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_val != 0 {
+            if fwsec_sb_dma != 0 && fwsec_sb_size != 0 {
+                let _ = reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0);
+                let _ = ga10x_hs_exec_brom(
+                    mmio,
+                    clock,
+                    GSP_FALCON_BASE,
+                    GSP_RISCV_BASE,
+                    fwsec_sb_dma,
+                    fwsec_sb_size,
+                    fwsec_sb_brom,
+                    None,
+                    None,
+                    BROM_HALT_TIMEOUT_US,
+                );
+            }
+
+            // Booter Unload on SEC2 falcon with MAILBOX0 = MAILBOX1 = 0xff.
+            reset_falcon_core(mmio, clock, SEC2_FALCON_BASE, SEC2_RISCV_BASE, self.boot_0)?;
+            let mut mb0: u32 = 0xff;
+            let mut mb1: u32 = 0xff;
+            ga10x_hs_exec_brom(
+                mmio,
+                clock,
+                SEC2_FALCON_BASE,
+                SEC2_RISCV_BASE,
+                unload_dma,
+                unload_size,
+                unload_brom,
+                Some(&mut mb0),
+                Some(&mut mb1),
+                BROM_HALT_TIMEOUT_US,
+            )?;
+            if mb0 != 0 {
+                self.state = HostBootState::Faulted;
+                return Err(HwError::GspStatus(mb0));
+            }
+        }
+
+        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_hi_val = wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        let rv_ctl = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
+        if wpr2_hi_val != 0 || (rv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+            self.state = HostBootState::Faulted;
+            return Err(HwError::QuarantineRequired);
+        }
+
+        self.state = HostBootState::TornDown;
+        Ok(())
+    }
+
     // -----------------------------------------------------------------------
     // Internal RPC submit and CPU sequencer execution
     // -----------------------------------------------------------------------
+
+    /// Submits a framed host RPC on the GSP command queue using this FSM's
+    /// monotonic `tx_seq` counter and rings the GSP queue doorbell (`0x110c00`).
+    pub fn submit_rpc<M: Mmio, C: Clock, Q: GspQueue>(
+        &mut self,
+        mmio: &mut M,
+        clock: &C,
+        queue: &mut Q,
+        function: u32,
+        payload: &[u8],
+    ) -> Result<(), HwError> {
+        self.submit_host_rpc(
+            mmio,
+            clock,
+            queue,
+            function,
+            payload,
+            Option::<&mut GtraceRing<1>>::None,
+        )
+    }
 
     fn submit_host_rpc<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
         &mut self,
@@ -771,7 +1119,7 @@ impl HostBootFsm {
     ) -> Result<(), HwError> {
         let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::BufferTooSmall)?;
         let seq = self.tx_seq;
-        let rpc_hdr = RpcHeader::new(function, payload_u32, seq).ok_or(HwError::BufferTooSmall)?;
+        let rpc_hdr = RpcHeader::new_tx(function, payload_u32).ok_or(HwError::BufferTooSmall)?;
 
         let mut buf = [0u8; QUEUE_ELEM_SIZE];
         let total_bytes = encode_record(seq, &rpc_hdr, payload, &mut buf)?;
@@ -807,8 +1155,12 @@ impl HostBootFsm {
             return Err(HwError::BadProtocol);
         }
         let buf_dwords = read_le_u32(payload, 0).ok_or(HwError::BadProtocol)?;
-        let buf_dwords_usize = usize::try_from(buf_dwords).map_err(|_| HwError::BadProtocol)?;
-        let cmd_bytes = buf_dwords_usize
+        let cmd_index = read_le_u32(payload, 4).ok_or(HwError::BadProtocol)?;
+        if buf_dwords == 0 || buf_dwords > SEQ_MAX_BUFFER_DWORDS || cmd_index >= buf_dwords {
+            return Err(HwError::BadProtocol);
+        }
+        let cmd_dwords_usize = usize::try_from(cmd_index).map_err(|_| HwError::BadProtocol)?;
+        let cmd_bytes = cmd_dwords_usize
             .checked_mul(4)
             .ok_or(HwError::BadProtocol)?;
         let cmd_end = SEQ_HDR_SIZE
@@ -847,7 +1199,9 @@ impl HostBootFsm {
             SEQ_OP_REG_MODIFY => exec_seq_reg_modify(mmio, clock, step.stream, cursor, trace),
             SEQ_OP_REG_POLL => exec_seq_reg_poll(mmio, clock, step.stream, cursor),
             SEQ_OP_DELAY_US => {
-                let delay = read_le_u32(step.stream, cursor).ok_or(HwError::BadProtocol)?;
+                let delay = read_le_u32(step.stream, cursor)
+                    .ok_or(HwError::BadProtocol)?
+                    .min(SEQ_DELAY_MAX_US);
                 clock.delay_us(u64::from(delay));
                 cursor.checked_add(4).ok_or(HwError::BadProtocol)
             }
@@ -868,11 +1222,12 @@ impl HostBootFsm {
                 cursor.checked_add(8).ok_or(HwError::BadProtocol)
             }
             SEQ_OP_CORE_RESET => {
-                reset_gsp_into_riscv(mmio, clock)?;
+                reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0)?;
+                falcon_disable_ctx_req(mmio, GSP_FALCON_BASE)?;
                 Ok(cursor)
             }
             SEQ_OP_CORE_START => {
-                mmio.write32(REG_GSP_CPUCTL, FALCON_CPUCTL_STARTCPU);
+                falcon_start_cpu(mmio, GSP_FALCON_BASE)?;
                 Ok(cursor)
             }
             SEQ_OP_CORE_WAIT_FOR_HALT => {
@@ -887,7 +1242,13 @@ impl HostBootFsm {
                 Ok(cursor)
             }
             SEQ_OP_CORE_RESUME => {
-                exec_core_resume(mmio, clock, step.ctx.app_version, step.ctx.libos_args_dma)?;
+                exec_core_resume(
+                    mmio,
+                    clock,
+                    self.boot_0,
+                    step.ctx.app_version,
+                    step.ctx.libos_args_dma,
+                )?;
                 Ok(cursor)
             }
             _ => Err(HwError::BadProtocol),
@@ -968,9 +1329,10 @@ fn exec_seq_reg_poll<M: Mmio, C: Clock>(
     let timeout_us = if timeout == 0 {
         DEFAULT_SEQ_POLL_TIMEOUT_US
     } else {
-        u64::from(timeout)
+        u64::from(timeout).clamp(1, SEQ_POLL_TIMEOUT_MAX_US)
     };
-    poll_reg(mmio, clock, addr, timeout_us, 100, |v| (v & mask) == val)?;
+    let step_us = if timeout_us > 100_000 { 1_000 } else { 10 };
+    poll_reg(mmio, clock, addr, timeout_us, step_us, |v| (v & mask) == val)?;
     cursor.checked_add(20).ok_or(HwError::BadProtocol)
 }
 
@@ -1035,9 +1397,65 @@ fn poll_reg<M: Mmio, C: Clock, F: Fn(u32) -> bool>(
     }
 }
 
-/// Resets a falcon (GSP or SEC2) into Falcon mode:
-/// engine reset pulse -> wait `HWCFG2.MEM_SCRUBBING` clear -> `FALCON_RM =
-/// pmc_boot_0` -> `RISCV_BCR_CTRL = BOOT_FALCON (0x1)`.
+/// GA102 `ga10x_reset_hw`: refuses PRI errors, pulses `FALCON_ENGINE.RESET`
+/// with 10 propagation reads on each edge, waits for `HWCFG2.MEM_SCRUBBING`
+/// to clear, and programs `FALCON_RM = pmc_boot_0`.
+fn ga10x_reset_hw<M: Mmio, C: Clock>(
+    mmio: &mut M,
+    clock: &mut C,
+    falcon_base: u32,
+    pmc_boot_0: u32,
+) -> Result<(), HwError> {
+    let engine_reg = reg_off(falcon_base, FALCON_ENGINE_OFF)?;
+    let hwcfg2_reg = reg_off(falcon_base, FALCON_HWCFG2_OFF)?;
+    let rm_reg = reg_off(falcon_base, FALCON_RM_OFF)?;
+
+    let engine = read_mmio_checked(mmio, engine_reg)?;
+    let _hwcfg2 = read_mmio_checked(mmio, hwcfg2_reg)?;
+
+    mmio.write32(engine_reg, engine | FALCON_ENGINE_RESET);
+    for _ in 0..10 {
+        let _ = mmio.read32(engine_reg);
+    }
+    let engine2 = read_mmio_checked(mmio, engine_reg)?;
+    mmio.write32(engine_reg, engine2 & !FALCON_ENGINE_RESET);
+    for _ in 0..10 {
+        let _ = mmio.read32(engine_reg);
+    }
+
+    poll_reg(mmio, clock, hwcfg2_reg, MEM_SCRUB_TIMEOUT_US, 50, |v| {
+        (v & FALCON_HWCFG2_MEM_SCRUBBING) == 0
+    })?;
+
+    mmio.write32(rm_reg, pmc_boot_0);
+    Ok(())
+}
+
+/// Switches a GA102 falcon from RISC-V back to Falcon mode if `CORE_RISCV` is set.
+fn ga10x_switch_to_falcon<M: Mmio, C: Clock>(
+    mmio: &mut M,
+    clock: &mut C,
+    falcon_base: u32,
+    riscv_base: u32,
+) -> Result<(), HwError> {
+    let hwcfg2_reg = reg_off(falcon_base, FALCON_HWCFG2_OFF)?;
+    if (read_mmio_checked(mmio, hwcfg2_reg)? & FALCON_HWCFG2_RISCV_PRESENT) == 0 {
+        return Ok(());
+    }
+    let bcr_reg = reg_off(riscv_base, RISCV_BCR_CTRL_OFF)?;
+    let bcr = read_mmio_checked(mmio, bcr_reg)?;
+    if (bcr & RISCV_BCR_CTRL_CORE_RISCV) == 0 {
+        return Ok(());
+    }
+    mmio.write32(bcr_reg, 0);
+    poll_reg(mmio, clock, bcr_reg, BCR_SWITCH_TIMEOUT_US, 20, |v| {
+        (v & RISCV_BCR_CTRL_VALID) != 0
+    })?;
+    Ok(())
+}
+
+/// Resets a falcon (GSP or SEC2) into Falcon mode (`ga10x_reset_hw` +
+/// `ga10x_switch_to_falcon`).
 fn reset_falcon_core<M: Mmio, C: Clock>(
     mmio: &mut M,
     clock: &mut C,
@@ -1045,42 +1463,211 @@ fn reset_falcon_core<M: Mmio, C: Clock>(
     riscv_base: u32,
     pmc_boot_0: u32,
 ) -> Result<(), HwError> {
-    let engine_reg = reg_off(falcon_base, FALCON_ENGINE_OFF)?;
-    let hwcfg2_reg = reg_off(falcon_base, FALCON_HWCFG2_OFF)?;
-    let rm_reg = reg_off(falcon_base, FALCON_RM_OFF)?;
-    let bcr_reg = reg_off(riscv_base, RISCV_BCR_CTRL_OFF)?;
-
-    mmio.write32(engine_reg, FALCON_ENGINE_RESET);
-    clock.delay_us(10);
-    mmio.write32(engine_reg, 0);
-
-    poll_reg(mmio, clock, hwcfg2_reg, MEM_SCRUB_TIMEOUT_US, 100, |v| {
-        (v & FALCON_HWCFG2_MEM_SCRUBBING) == 0
-    })?;
-
-    mmio.write32(rm_reg, pmc_boot_0);
-    mmio.write32(bcr_reg, RISCV_BCR_CTRL_BOOT_FALCON);
-    Ok(())
+    ga10x_reset_hw(mmio, clock, falcon_base, pmc_boot_0)?;
+    ga10x_switch_to_falcon(mmio, clock, falcon_base, riscv_base)
 }
 
-/// Resets GSP into RISC-V mode:
-/// engine reset pulse -> wait `HWCFG2.MEM_SCRUBBING` clear ->
-/// `RISCV_BCR_CTRL (0x111668) = 0x111 (CORE_RISCV | VALID | BRFETCH)`.
-fn reset_gsp_into_riscv<M: Mmio, C: Clock>(mmio: &mut M, clock: &mut C) -> Result<(), HwError> {
-    mmio.write32(REG_GSP_ENGINE, FALCON_ENGINE_RESET);
-    clock.delay_us(10);
-    mmio.write32(REG_GSP_ENGINE, 0);
-
-    poll_reg(mmio, clock, REG_GSP_HWCFG2, MEM_SCRUB_TIMEOUT_US, 100, |v| {
-        (v & FALCON_HWCFG2_MEM_SCRUBBING) == 0
-    })?;
-
+/// Resets GSP into RISC-V mode (`ga10x_reset_hw` + `RISCV_BCR_CTRL = 0x111`).
+fn reset_gsp_into_riscv<M: Mmio, C: Clock>(
+    mmio: &mut M,
+    clock: &mut C,
+    pmc_boot_0: u32,
+) -> Result<(), HwError> {
+    ga10x_reset_hw(mmio, clock, GSP_FALCON_BASE, pmc_boot_0)?;
     mmio.write32(REG_GSP_RISCV_BCR_CTRL, RISCV_BCR_CTRL_BOOT_RISCV);
     Ok(())
 }
 
+/// Disables context requirement on a falcon (`FBIF_CTL |= ALLOW_PHYS_NO_CTX`, `DMACTL = 0`).
+fn falcon_disable_ctx_req<M: Mmio>(mmio: &mut M, falcon_base: u32) -> Result<(), HwError> {
+    let fbif_ctl = reg_off(falcon_base, FALCON_FBIF_CTL_OFF)?;
+    let dmactl = reg_off(falcon_base, FALCON_DMACTL_OFF)?;
+    let cur = read_mmio_checked(mmio, fbif_ctl)?;
+    mmio.write32(fbif_ctl, cur | FALCON_FBIF_CTL_ALLOW_PHYS_NO_CTX);
+    mmio.write32(dmactl, 0);
+    Ok(())
+}
+
+/// Starts a falcon CPU, honoring `CPUCTL.ALIAS_EN` (`FALCON_CPUCTL_ALIAS`).
+fn falcon_start_cpu<M: Mmio>(mmio: &mut M, falcon_base: u32) -> Result<(), HwError> {
+    let cpuctl_reg = reg_off(falcon_base, FALCON_CPUCTL_OFF)?;
+    let alias_reg = reg_off(falcon_base, FALCON_CPUCTL_ALIAS_OFF)?;
+    let cpuctl = read_mmio_checked(mmio, cpuctl_reg)?;
+    if (cpuctl & FALCON_CPUCTL_ALIAS_EN) != 0 {
+        mmio.write32(alias_reg, FALCON_CPUCTL_STARTCPU);
+    } else {
+        mmio.write32(cpuctl_reg, FALCON_CPUCTL_STARTCPU);
+    }
+    Ok(())
+}
+
+/// Transfers `size` bytes in 256-byte Falcon DMA bursts from sysmem `src` to
+/// Falcon IMEM/DMEM (`s_dmaTransfer_GA102`).
+#[allow(clippy::too_many_arguments)]
+fn ga10x_dma_transfer<M: Mmio, C: Clock>(
+    mmio: &mut M,
+    clock: &mut C,
+    falcon_base: u32,
+    mut dest: u32,
+    mut mem_off: u32,
+    src: u64,
+    size: u32,
+    cmd: u32,
+) -> Result<(), HwError> {
+    let trf_base_lo = reg_off(falcon_base, FALCON_DMATRFBASE_OFF)?;
+    let trf_base_hi = reg_off(falcon_base, FALCON_DMATRFBASE1_OFF)?;
+    let moffs_reg = reg_off(falcon_base, FALCON_DMATRFMOFFS_OFF)?;
+    let fboffs_reg = reg_off(falcon_base, FALCON_DMATRFFBOFFS_OFF)?;
+    let cmd_reg = reg_off(falcon_base, FALCON_DMATRFCMD_OFF)?;
+
+    poll_reg(mmio, clock, cmd_reg, FALCON_DMA_TIMEOUT_US, 5, |v| {
+        (v & FALCON_DMATRFCMD_FULL) == 0
+    })?;
+
+    let (src_lo, src_hi) = split_u64_le(src.wrapping_shr(8));
+    mmio.write32(trf_base_lo, src_lo);
+    mmio.write32(trf_base_hi, src_hi & 0x1ff);
+
+    let mut done: u32 = 0;
+    while done < size {
+        poll_reg(mmio, clock, cmd_reg, FALCON_DMA_TIMEOUT_US, 5, |v| {
+            (v & FALCON_DMATRFCMD_FULL) == 0
+        })?;
+        mmio.write32(moffs_reg, dest & 0x00ff_ffff);
+        mmio.write32(fboffs_reg, mem_off);
+        mmio.write32(cmd_reg, cmd);
+        done = done.checked_add(256).ok_or(HwError::InvalidParam)?;
+        dest = dest.wrapping_add(256);
+        mem_off = mem_off.wrapping_add(256);
+    }
+
+    poll_reg(mmio, clock, cmd_reg, FALCON_DMA_TIMEOUT_US, 5, |v| {
+        (v & FALCON_DMATRFCMD_IDLE) != 0
+    })?;
+    Ok(())
+}
+
+/// Real GA102 `kgspExecuteHsFalcon_GA102`: configures FBIF coherent sysmem,
+/// DMAs secure IMEM and non-secure DMEM from `image_dma`, programs the FALCON2
+/// BROM PKC registers (`0x210/0x19c/0x198/0x180`), writes `BOOTVEC` + optional
+/// `MAILBOX0/1`, starts the CPU, waits for `CPUCTL.HALTED`, and reads back
+/// `MAILBOX0/1`.
+#[allow(clippy::too_many_arguments)]
+pub fn ga10x_hs_exec_brom<M: Mmio, C: Clock>(
+    mmio: &mut M,
+    clock: &mut C,
+    falcon_base: u32,
+    riscv_base: u32,
+    image_dma: u64,
+    image_size: u32,
+    p: &BromParams,
+    mut mb0: Option<&mut u32>,
+    mut mb1: Option<&mut u32>,
+    timeout_us: u64,
+) -> Result<(), HwError> {
+    if image_dma == 0 || image_size == 0 || p.imem_size == 0 || p.dmem_size == 0 {
+        return Err(HwError::InvalidParam);
+    }
+    let code_end = u64::from(p.code_off)
+        .checked_add(u64::from(p.imem_size))
+        .ok_or(HwError::InvalidParam)?;
+    let data_end = u64::from(p.data_off)
+        .checked_add(u64::from(p.dmem_size))
+        .ok_or(HwError::InvalidParam)?;
+    if code_end > u64::from(image_size) || data_end > u64::from(image_size) || p.code_off < p.imem_va
+    {
+        return Err(HwError::InvalidParam);
+    }
+
+    falcon_disable_ctx_req(mmio, falcon_base)?;
+
+    let transcfg_reg = reg_off(falcon_base, FALCON_FBIF_TRANSCFG0_OFF)?;
+    let cur_tc = read_mmio_checked(mmio, transcfg_reg)?;
+    mmio.write32(
+        transcfg_reg,
+        (cur_tc & !FALCON_FBIF_TRANSCFG_MASK) | FALCON_FBIF_TRANSCFG_SYS_COH,
+    );
+
+    // IMEM, secure: source adjusted so mem_off == imem_va.
+    let imem_cmd = FALCON_DMATRFCMD_SIZE_256B | FALCON_DMATRFCMD_IMEM | FALCON_DMATRFCMD_SEC;
+    let imem_src = image_dma
+        .checked_add(u64::from(p.code_off))
+        .and_then(|v| v.checked_sub(u64::from(p.imem_va)))
+        .ok_or(HwError::InvalidParam)?;
+    ga10x_dma_transfer(
+        mmio,
+        clock,
+        falcon_base,
+        p.imem_pa,
+        p.imem_va,
+        imem_src,
+        p.imem_size,
+        imem_cmd,
+    )?;
+
+    // DMEM, non-secure.
+    let mut dmem_cmd = FALCON_DMATRFCMD_SIZE_256B;
+    let mut dmem_src = image_dma
+        .checked_add(u64::from(p.data_off))
+        .ok_or(HwError::InvalidParam)?;
+    let mut dmem_mem_off: u32 = 0;
+    if p.dmem_va != HSFW_FLCN_DMEM_VA_INVALID {
+        dmem_cmd |= FALCON_DMATRFCMD_SET_DMTAG;
+        dmem_src = dmem_src
+            .checked_sub(u64::from(p.dmem_va))
+            .ok_or(HwError::InvalidParam)?;
+        dmem_mem_off = p.dmem_va;
+    }
+    ga10x_dma_transfer(
+        mmio,
+        clock,
+        falcon_base,
+        p.dmem_pa,
+        dmem_mem_off,
+        dmem_src,
+        p.dmem_size,
+        dmem_cmd,
+    )?;
+
+    // Boot ROM PKC registers.
+    let para_reg = reg_off(riscv_base, RISCV_BROM_PARAADDR0_OFF)?;
+    let engid_reg = reg_off(riscv_base, RISCV_BROM_ENGIDMASK_OFF)?;
+    let ucode_reg = reg_off(riscv_base, RISCV_BROM_CURR_UCODE_ID_OFF)?;
+    let modsel_reg = reg_off(riscv_base, RISCV_BROM_MOD_SEL_OFF)?;
+    mmio.write32(para_reg, p.sig_dmem_addr);
+    mmio.write32(engid_reg, p.engine_id_mask);
+    mmio.write32(ucode_reg, p.ucode_id & 0xff);
+    mmio.write32(modsel_reg, RISCV_BROM_MOD_SEL_RSA3K);
+
+    let bootvec_reg = reg_off(falcon_base, FALCON_BOOTVEC_OFF)?;
+    let mb0_reg = reg_off(falcon_base, FALCON_MAILBOX0_OFF)?;
+    let mb1_reg = reg_off(falcon_base, FALCON_MAILBOX1_OFF)?;
+    let cpuctl_reg = reg_off(falcon_base, FALCON_CPUCTL_OFF)?;
+
+    mmio.write32(bootvec_reg, p.imem_va);
+    if let Some(ref v) = mb0 {
+        mmio.write32(mb0_reg, **v);
+    }
+    if let Some(ref v) = mb1 {
+        mmio.write32(mb1_reg, **v);
+    }
+
+    falcon_start_cpu(mmio, falcon_base)?;
+    poll_reg(mmio, clock, cpuctl_reg, timeout_us, 500, |v| {
+        (v & FALCON_CPUCTL_HALTED) != 0
+    })?;
+
+    if let Some(ref mut v) = mb0 {
+        **v = read_mmio_checked(mmio, mb0_reg)?;
+    }
+    if let Some(ref mut v) = mb1 {
+        **v = read_mmio_checked(mmio, mb1_reg)?;
+    }
+    Ok(())
+}
+
 /// Programs FBIF coherent sysmem, RISC-V BROM RSA3K registers, `BOOTVEC`,
-/// starts the falcon, and waits until `CPUCTL.HALTED` asserts.
+/// starts the falcon, and waits until `CPUCTL.HALTED` asserts (abstract sim path).
 fn exec_brom<M: Mmio, C: Clock>(
     mmio: &mut M,
     clock: &mut C,
@@ -1102,7 +1689,7 @@ fn exec_brom<M: Mmio, C: Clock>(
     mmio.write32(ucode_reg, params.ucode_id);
     mmio.write32(modsel_reg, RISCV_BROM_MOD_SEL_RSA3K);
     mmio.write32(bootvec_reg, params.bootvec);
-    mmio.write32(cpuctl_reg, FALCON_CPUCTL_STARTCPU);
+    falcon_start_cpu(mmio, falcon_base)?;
 
     poll_reg(mmio, clock, cpuctl_reg, params.timeout_us, 1_000, |v| {
         (v & FALCON_CPUCTL_HALTED) != 0
@@ -1117,15 +1704,16 @@ fn exec_brom<M: Mmio, C: Clock>(
 fn exec_core_resume<M: Mmio, C: Clock>(
     mmio: &mut M,
     clock: &mut C,
+    pmc_boot_0: u32,
     app_version: u32,
     libos_args_dma: u64,
 ) -> Result<(), HwError> {
-    reset_gsp_into_riscv(mmio, clock)?;
+    reset_gsp_into_riscv(mmio, clock, pmc_boot_0)?;
     let (mb_lo, mb_hi) = split_u64_le(libos_args_dma);
     mmio.write32(REG_GSP_MAILBOX0, mb_lo);
     mmio.write32(REG_GSP_MAILBOX1, mb_hi);
 
-    mmio.write32(REG_SEC2_CPUCTL, FALCON_CPUCTL_STARTCPU);
+    falcon_start_cpu(mmio, SEC2_FALCON_BASE)?;
 
     poll_reg(
         mmio,

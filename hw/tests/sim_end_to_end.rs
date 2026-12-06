@@ -195,6 +195,12 @@ impl Mmio for SimGa102Mmio {
     fn write32(&mut self, off: u32, val: u32) {
         self.writes.push((off, val));
         self.regs.insert(off, val);
+        if (off == vgpu_hw::ga102::REG_GSP_RISCV_BCR_CTRL
+            || off == vgpu_hw::ga102::REG_SEC2_RISCV_BCR_CTRL)
+            && val == 0
+        {
+            self.regs.insert(off, vgpu_hw::ga102::RISCV_BCR_CTRL_VALID);
+        }
 
         // Simulate GSP Falcon STARTCPU (FWSEC-FRTS vs FWSEC-SB).
         if off == REG_GSP_CPUCTL && (val & FALCON_CPUCTL_STARTCPU) != 0 {
@@ -300,8 +306,8 @@ fn build_sequencer_payload() -> Vec<u8> {
     ops.push(SEQ_OP_CORE_RESUME);
 
     let mut payload = vec![0u8; SEQ_HDR_SIZE + ops.len() * 4];
-    payload[0..4].copy_from_slice(&(ops.len() as u32).to_le_bytes()); // bufferSizeDWord
-    payload[4..8].copy_from_slice(&3u32.to_le_bytes()); // cmdIndex = 3 ops
+    payload[0..4].copy_from_slice(&((ops.len() + 1) as u32).to_le_bytes()); // bufferSizeDWord > cmdIndex
+    payload[4..8].copy_from_slice(&(ops.len() as u32).to_le_bytes()); // cmdIndex = command dwords
     for (i, w) in ops.iter().enumerate() {
         let off = SEQ_HDR_SIZE + i * 4;
         payload[off..off + 4].copy_from_slice(&w.to_le_bytes());
@@ -909,4 +915,112 @@ fn dual_flavor_backends_forward_and_verbatim() {
     );
     assert!(sem_reached(0, u32::MAX));
     assert!(!sem_reached(u32::MAX, 0));
+}
+
+#[test]
+fn ga102_570_144_abi_encoders_and_sig_selection() {
+    use vgpu_hw::fw::{booter_sig_index, encode_frts_cmd, encode_sb_cmd, fwsec_v3_sig_offset};
+    use vgpu_hw::ga102::{
+        GSP_FW_WPR_META_MAGIC, decode_hsfw_fuse_version,
+    };
+    use vgpu_hw::wpr::{
+        BootloaderOffsets, DEFAULT_REGISTRY_SIZE, GSP_SYSTEM_INFO_SIZE, GspSystemInfoParams,
+        WPR_META_SIZE, WprSysmemAddrs, encode_default_registry, encode_gsp_args,
+        encode_gsp_fw_wpr_meta, encode_gsp_system_info, encode_libos_args,
+    };
+
+    // 1. Fuse version & signature selection on GA102 (0x3 -> fuse_ver 2)
+    assert_eq!(decode_hsfw_fuse_version(0), Some(0));
+    assert_eq!(decode_hsfw_fuse_version(0x3), Some(2));
+    assert_eq!(decode_hsfw_fuse_version(0xbadf_6003), None);
+    assert_eq!(booter_sig_index(3, 2).unwrap(), 0);
+    assert_eq!(booter_sig_index(3, 0).unwrap(), 2);
+    // sig_versions = 0b0101 (bits 0 and 2): fuse_ver 0 -> 0, fuse_ver 2 -> 384
+    assert_eq!(fwsec_v3_sig_offset(0b0101, 0, 384, 768).unwrap(), 0);
+    assert_eq!(fwsec_v3_sig_offset(0b0101, 2, 384, 768).unwrap(), 384);
+
+    // 2. Exact 24 GiB GA102 WPR2 layout (wpr_start = wpr_heap_offset - 1 MiB)
+    let fb_24g: u64 = 24 * 1024 * 1024 * 1024;
+    let layout = compute_wpr_layout(fb_24g, 0x6000, 63_500_000).unwrap();
+    assert_eq!(layout.wpr_heap_offset - layout.wpr_start, 1 << 20);
+    assert_eq!(layout.wpr_start - layout.non_wpr_heap_offset, 1 << 20);
+    assert_eq!(layout.wpr_heap_size, 129 * (1 << 20));
+
+    // 3. Exact 256-byte GspFwWprMeta offsets
+    let meta = encode_gsp_fw_wpr_meta(
+        &layout,
+        &WprSysmemAddrs {
+            radix3_dma: 0x1_0000_0000,
+            radix3_size: 63_500_000,
+            bootloader_dma: 0x1_1000_0000,
+            bootloader_size: 0x6000,
+            signature_dma: 0x1_2000_0000,
+            signature_size: 0x1000,
+        },
+        &BootloaderOffsets {
+            code_off: 0x100,
+            data_off: 0x200,
+            manifest_off: 0x300,
+        },
+    )
+    .unwrap();
+    assert_eq!(meta.len(), WPR_META_SIZE);
+    assert_eq!(
+        u64::from_le_bytes(meta[0..8].try_into().unwrap()),
+        GSP_FW_WPR_META_MAGIC
+    );
+    assert_eq!(u64::from_le_bytes(meta[0x70..0x78].try_into().unwrap()), layout.wpr_start);
+    assert_eq!(u64::from_le_bytes(meta[0x98..0xa0].try_into().unwrap()), layout.frts_offset);
+    assert_eq!(meta[0xf1], 1); // CLOCK_BOOST
+
+    // 4. LibOS args, GSP args, FRTS/SB cmds, GspSystemInfo (928 B), Registry (1344 B)
+    let mut libos = [0u8; 4096];
+    encode_libos_args(0x1000, 0x2000, 0x3000, &mut libos).unwrap();
+    assert_eq!(u64::from_le_bytes(libos[0..8].try_into().unwrap()), 0x004c_4f47_494e_4954);
+    let mut gsp_args = [0u8; 4096];
+    encode_gsp_args(0x4000, &mut gsp_args).unwrap();
+    assert_eq!(u32::from_le_bytes(gsp_args[8..12].try_into().unwrap()), 129);
+    assert_eq!(gsp_args[0x30], 1);
+
+    let frts = encode_frts_cmd(layout.frts_offset);
+    assert_eq!(u32::from_le_bytes(frts[32..36].try_into().unwrap()), (layout.frts_offset >> 12) as u32);
+    let sb = encode_sb_cmd();
+    assert_eq!(u32::from_le_bytes(sb[20..24].try_into().unwrap()), 2);
+
+    let mut sysinfo = [0u8; GSP_SYSTEM_INFO_SIZE];
+    let n_sys = encode_gsp_system_info(
+        &GspSystemInfoParams {
+            gpu_phys_addr: 0xf600_0000,
+            gpu_phys_fb_addr: 0x3000_0000_0000,
+            gpu_phys_inst_addr: 0x3006_0000_0000,
+            nv_domain_bus_device_func: 0x8100,
+            max_user_va: 0x7fff_ffff_f000,
+            pci_device_id: 0x2204_10de,
+            pci_sub_device_id: 0x403e_1458,
+            pci_revision_id: 0xa1,
+            cl_pdb_properties: 0x10,
+            b_gpu_behind_bridge: 1,
+            b_flr_supported: 1,
+            chipset_l1ss_enable: 0,
+            b_upstream_l0s_unsupported: 1,
+            b_upstream_l1_unsupported: 0,
+            upstream_address_valid: 1,
+            fhb_bus_info: [0; 10],
+            chipset_id_info: [0; 10],
+            b_is_primary: 0,
+            pcie_config_reg_link_cap: 0,
+            host_page_size: 4096,
+        },
+        &mut sysinfo,
+    )
+    .unwrap();
+    assert_eq!(n_sys, GSP_SYSTEM_INFO_SIZE);
+    assert_eq!(u32::from_le_bytes(sysinfo[80..84].try_into().unwrap()), 0x88000);
+    assert_eq!(u64::from_le_bytes(sysinfo[920..928].try_into().unwrap()), 4096);
+
+    let mut reg = [0u8; DEFAULT_REGISTRY_SIZE];
+    let n_reg = encode_default_registry(&mut reg).unwrap();
+    assert_eq!(n_reg, DEFAULT_REGISTRY_SIZE);
+    assert_eq!(u32::from_le_bytes(reg[0..4].try_into().unwrap()), 1344);
+    assert_eq!(u32::from_le_bytes(reg[4..8].try_into().unwrap()), 36);
 }

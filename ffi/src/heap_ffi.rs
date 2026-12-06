@@ -560,7 +560,46 @@ pub unsafe extern "C" fn vgpu_fbheap_in_slice(
     let Ok(sh) = slice_handle_from_c(unsafe { ptr::read(handle) }) else {
         return 0;
     };
-    u8::from(s.heap.in_slice_with_blocks(&s.bstate, &s.bowner, sh, addr, len))
+    if !s.heap.in_slice(sh, addr, len) {
+        return 0;
+    }
+    /* Defense-in-depth O(1) per-PTE check on the exact 2 MiB blocks covered by [addr, addr + len).
+     * Verus already proves `wf() && in_slice(...)` implies all slice blocks are Assigned(slot+1);
+     * checking only the accessed block span keeps PTE mirroring O(1) instead of scanning all
+     * 4,096 blocks of an 8 GiB slice on every 4 KiB page. */
+    if len > 0 {
+        let Some(end) = addr.checked_add(len) else {
+            return 0;
+        };
+        let Some(last_byte) = end.checked_sub(1) else {
+            return 0;
+        };
+        let Ok(b_first) = usize::try_from(addr.wrapping_shr(21)) else {
+            return 0;
+        };
+        let Ok(b_last) = usize::try_from(last_byte.wrapping_shr(21)) else {
+            return 0;
+        };
+        let Some(owner_usize) = sh.slot.checked_add(1) else {
+            return 0;
+        };
+        let Ok(expected_owner) = u8::try_from(owner_usize) else {
+            return 0;
+        };
+        let mut b = b_first;
+        while b <= b_last {
+            if s.bstate.get(b).copied() != Some(BlockState::Assigned)
+                || s.bowner.get(b).copied() != Some(expected_owner)
+            {
+                return 0;
+            }
+            let Some(next_b) = b.checked_add(1) else {
+                break;
+            };
+            b = next_b;
+        }
+    }
+    1
 }
 
 /// Begins and finishes releasing a live slice (`clean != 0` returns blocks to

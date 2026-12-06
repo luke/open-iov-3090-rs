@@ -687,6 +687,7 @@ int32_t vgpu_guest_bar0_read32(const struct vgpu_guest_bar0 *g, uint32_t off, ui
 int32_t vgpu_guest_bar0_write32(struct vgpu_guest_bar0 *g, uint32_t off, uint32_t val, struct vgpu_guest_trap_action *out_action);
 int32_t vgpu_guest_bar0_mark_queue_ready(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_raise_gsp_irq(struct vgpu_guest_bar0 *g);
+int32_t vgpu_guest_bar0_raise_nonstall(struct vgpu_guest_bar0 *g, uint32_t leaf0_mask, uint32_t leaf1_mask);
 uint32_t vgpu_guest_bar0_state(const struct vgpu_guest_bar0 *g);
 uint32_t vgpu_guest_bar0_window(const struct vgpu_guest_bar0 *g);
 

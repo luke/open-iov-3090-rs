@@ -29,6 +29,7 @@ SYMS := \
 	vgpu_guest_bar0_storage_size vgpu_guest_bar0_init \
 	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
 	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
+	vgpu_guest_bar0_raise_nonstall \
 	vgpu_guest_bar0_state vgpu_guest_bar0_window \
 	vgpu_handlemap_storage_size vgpu_handlemap_init \
 	vgpu_handlemap_insert vgpu_handlemap_lookup \

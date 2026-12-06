@@ -143,6 +143,15 @@ struct vgpu_rs_dev {
 	u32 next_vm_id;
 	unsigned long vm_id_bitmap; /* recycled VM IDs 1..15 (bits 0..14) */
 	u64 next_generation;
+
+	/* Phase C: Partitioned physical BAR1 hardware aperture (3x 64 MiB in [64M..256M)) */
+	phys_addr_t bar1_phys_base;
+	resource_size_t bar1_phys_len;
+	u64 bar1_vram_pd0_pa;  /* GSP-RM's live VRAM BAR1 PD0 (slots 0..31 reserved for GSP-RM) */
+	u64 bar1_vram_pt_pool; /* 2 MiB host-only VRAM pool for BAR1 PT_SMALL/PT_BIG (Verus RM-reserved) */
+	bool bar1_hw_ready;
+	void *rusd_va;
+	dma_addr_t rusd_dma;
 };
 
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */

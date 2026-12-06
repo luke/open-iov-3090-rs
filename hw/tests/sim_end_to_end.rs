@@ -1024,3 +1024,36 @@ fn ga102_570_144_abi_encoders_and_sig_selection() {
     assert_eq!(u32::from_le_bytes(reg[0..4].try_into().unwrap()), 1344);
     assert_eq!(u32::from_le_bytes(reg[4..8].try_into().unwrap()), 36);
 }
+
+#[test]
+fn guest_bar0_raise_nonstall_mask_routes_gr0_and_ce_vectors() {
+    use vgpu_hw::guest_boot::{
+        GuestBar0Model, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_SET_BASE,
+        REG_CPU_INTR_TOP_BASE, REG_CPU_INTR_TOP_EN_SET_BASE,
+    };
+
+    let mut m = GuestBar0Model::new(4u64 << 30);
+
+    // Before guest enables leaf0/top0, raising bit 0 (GR0) or bit 7 (CE3) must not inject.
+    assert!(!m.raise_nonstall_mask(0x0000_0081, 0));
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
+
+    // Enable subtree 0 top bit (bit 0) and leaf0 bits 0 (GR0) + 7 (CE3), plus leaf1 bit 0.
+    let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0081);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + 4, 0x0000_0001);
+
+    // Unmasked bits raise leaf0/leaf1 and set TOP0 bit 0; masked bits are ignored.
+    assert!(m.raise_nonstall_mask(0x0000_0083, 0x0000_0003));
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0081);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0001);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+
+    // W1C clearing leaf0 + leaf1 clears TOP0 bit 0 cleanly.
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE, 0x0000_0081);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE + 4, 0x0000_0001);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
+}

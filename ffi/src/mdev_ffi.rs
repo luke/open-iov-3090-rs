@@ -280,6 +280,27 @@ pub unsafe extern "C" fn vgpu_guest_bar0_raise_gsp_irq(g: *mut VgpuGuestBar0) ->
     VGPU_OK
 }
 
+/// Raises GA102 Subtree 0 (`LEAF[0..1]`, vectors `0..63`) non-stall engine
+/// notification bits masked by the guest's `LEAF_EN[0..1]`.
+/// Returns `1` if MSI-X vector 0 should be injected, `0` if masked/empty, or `< 0` on error.
+///
+/// # Safety
+/// `g` must be initialized.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_bar0_raise_nonstall(
+    g: *mut VgpuGuestBar0,
+    leaf0_mask: u32,
+    leaf1_mask: u32,
+) -> i32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `bar0_mut` validates null, alignment, and magic.
+    let s = match unsafe { bar0_mut(g) } {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    i32::from(s.model.raise_nonstall_mask(leaf0_mask, leaf1_mask))
+}
+
 /// Returns current guest boot FSM state (`0=Idle, 1=FwsecDone, 2=BooterDone, 3=QueueReady, 4=Unloading`).
 ///
 /// # Safety

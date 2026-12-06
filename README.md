@@ -4,6 +4,12 @@
 
 `open-iov-3090-rs` partitions a physical RTX 3090 into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-4g` × 4 or `pci-8g` × 2) with a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
 
+## Credits & Upstream Intent
+
+This project is directly inspired by **[Open-IOV](https://open-iov.org)** and the pioneering work of **Arthur Rasmusson** ([@arthurrasmusson](https://github.com/arthurrasmusson) / [arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)), who demonstrated that unmodified NVIDIA guest drivers can run over an open-source GSP-RM VFIO-mdev virtualization layer on consumer hardware (RTX 2080 / TU104) without patching drivers, firmware, or hypervisors.
+
+The intent is for this GA102 (RTX 3090) formally verified Rust implementation to be contributed to and live under the **[Open-IOV](https://open-iov.org)** project.
+
 ---
 
 ## Live 4-VM Heterogeneous Trust Reel (Single RTX 3090, `pci-4g` × 4)

@@ -1088,6 +1088,59 @@ impl HostBootFsm {
     // Internal RPC submit and CPU sequencer execution
     // -----------------------------------------------------------------------
 
+    /// Submits a framed host RPC on the GSP command queue using a caller-owned
+    /// `tx_buf` (avoiding kernel stack pressure and supporting multi-element
+    /// RPCs up to 64 KiB) and rings the GSP queue doorbell (`0x110c00`).
+    pub fn submit_rpc_with_buf<M: Mmio, Q: GspQueue>(
+        &mut self,
+        mmio: &mut M,
+        queue: &mut Q,
+        function: u32,
+        payload: &[u8],
+        tx_buf: &mut [u8],
+    ) -> Result<(), HwError> {
+        let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::BufferTooSmall)?;
+        let seq = self.tx_seq;
+        let rpc_hdr = RpcHeader::new_tx(function, payload_u32).ok_or(HwError::BufferTooSmall)?;
+        let total_bytes = encode_record(seq, &rpc_hdr, payload, tx_buf)?;
+        let record = tx_buf.get(..total_bytes).ok_or(HwError::BufferTooSmall)?;
+        queue.submit(record)?;
+        mmio.write32(REG_GSP_QUEUE_DOORBELL, 0);
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Polls the GSP status queue until a reply matching `expected_fn` arrives
+    /// (skipping asynchronous events >= `0x1000`), returning `(rpc_result,
+    /// payload_len)` with the decoded payload located at `rx_buf[0x50..0x50 + payload_len]`.
+    pub fn wait_rpc_reply<C: Clock, Q: GspQueue>(
+        &self,
+        clock: &mut C,
+        queue: &mut Q,
+        expected_fn: u32,
+        timeout_us: u64,
+        rx_buf: &mut [u8],
+    ) -> Result<(u32, usize), HwError> {
+        let start = clock.mono_us();
+        let mut waited: u64 = 0;
+        loop {
+            if let Some(n) = queue.poll_status(rx_buf)? {
+                let raw = rx_buf.get(..n).ok_or(HwError::BadProtocol)?;
+                let (_elem, rpc, payload) = decode_record(raw)?;
+                if rpc.function == expected_fn {
+                    return Ok((rpc.rpc_result, payload.len()));
+                }
+            } else {
+                let elapsed = clock.mono_us().saturating_sub(start);
+                if elapsed >= timeout_us || waited >= timeout_us {
+                    return Err(HwError::Timeout);
+                }
+                clock.delay_us(5_000);
+                waited = waited.saturating_add(5_000);
+            }
+        }
+    }
+
     /// Submits a framed host RPC on the GSP command queue using this FSM's
     /// monotonic `tx_seq` counter and rings the GSP queue doorbell (`0x110c00`).
     pub fn submit_rpc<M: Mmio, C: Clock, Q: GspQueue>(

@@ -495,6 +495,128 @@ int32_t vgpu_rpc_decode_record(
     size_t        *out_payload_len
 );
 
+/* -------------------------------------------------------------------------
+ * M4: Verus-verified FbHeap VRAM slice allocator & host RM discovery RPCs
+ * ------------------------------------------------------------------------- */
+
+struct vgpu_fbheap;
+
+struct vgpu_slice_handle {
+    uint32_t slot;
+    uint32_t vm_id;
+    uint64_t generation;
+    uint64_t epoch;
+    uint64_t base;
+    uint64_t size;
+};
+
+struct vgpu_scrub_ticket {
+    uint32_t slot;
+    uint32_t first_block;
+    uint32_t block_count;
+    uint32_t reserved;
+    uint64_t ticket;
+    uint64_t epoch;
+};
+
+struct vgpu_gsp_static_info {
+    uint64_t fb_length;
+    uint64_t bar1_pde_base;
+    uint64_t bar2_pde_base;
+    uint64_t fw_wpr_nonwpr_start;
+    uint64_t fw_wpr_frts_offset;
+    uint32_t fb_bus_width;
+    uint32_t fb_ram_type;
+    uint32_t l2_cache_size;
+    uint32_t h_internal_client;
+    uint32_t h_internal_device;
+    uint32_t h_internal_subdevice;
+    uint8_t  gpu_name[64];
+};
+
+struct vgpu_fb_region {
+    uint64_t base;
+    uint64_t limit;
+    uint64_t reserved;
+    uint32_t performance;
+    uint8_t  support_compressed;
+    uint8_t  support_iso;
+    uint8_t  is_protected;
+    uint8_t  pad;
+};
+
+struct vgpu_fb_region_info {
+    uint32_t              num_regions;
+    uint32_t              reserved;
+    struct vgpu_fb_region regions[16];
+};
+
+size_t  vgpu_fbheap_storage_size(void);
+size_t  vgpu_fbheap_storage_align(void);
+int32_t vgpu_fbheap_init(struct vgpu_fbheap *storage);
+int32_t vgpu_fbheap_note_rm_alloc(struct vgpu_fbheap *h, uint64_t base, uint64_t size);
+int32_t vgpu_fbheap_build(struct vgpu_fbheap *h, uint64_t fb_length, uint64_t usable_base, uint64_t usable_size);
+int32_t vgpu_fbheap_scrub_begin(struct vgpu_fbheap *h, uint32_t first_block, uint32_t count, struct vgpu_scrub_ticket *out_ticket);
+int32_t vgpu_fbheap_scrub_submit(struct vgpu_fbheap *h, const struct vgpu_scrub_ticket *ticket, uint64_t *out_fence);
+int32_t vgpu_fbheap_scrub_done(struct vgpu_fbheap *h, const struct vgpu_scrub_ticket *ticket, uint64_t fence, uint8_t ok, uint8_t trusted);
+int32_t vgpu_fbheap_alloc_slice(struct vgpu_fbheap *h, uint32_t vm_id, uint64_t generation, uint64_t size_bytes, struct vgpu_slice_handle *out_handle);
+uint8_t vgpu_fbheap_in_slice(const struct vgpu_fbheap *h, const struct vgpu_slice_handle *handle, uint64_t addr, uint64_t len);
+int32_t vgpu_fbheap_release_slice(struct vgpu_fbheap *h, const struct vgpu_slice_handle *handle, uint8_t clean);
+
+int32_t vgpu_rm_probe_static_info(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint8_t                     *tx_buf,
+    size_t                       tx_cap,
+    uint8_t                     *rx_buf,
+    size_t                       rx_cap,
+    struct vgpu_gsp_static_info *out_info
+);
+
+int32_t vgpu_rm_alloc_host_client(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint8_t                     *tx_buf,
+    size_t                       tx_cap,
+    uint8_t                     *rx_buf,
+    size_t                       rx_cap,
+    uint32_t                     h_client,
+    uint32_t                     h_device,
+    uint32_t                     h_subdevice
+);
+
+int32_t vgpu_rm_get_fb_regions(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint8_t                     *tx_buf,
+    size_t                       tx_cap,
+    uint8_t                     *rx_buf,
+    size_t                       rx_cap,
+    uint32_t                     h_client,
+    uint32_t                     h_subdevice,
+    struct vgpu_fb_region_info  *out_regions
+);
+
+int32_t vgpu_rm_free_object(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint8_t                     *tx_buf,
+    size_t                       tx_cap,
+    uint8_t                     *rx_buf,
+    size_t                       rx_cap,
+    uint32_t                     h_root,
+    uint32_t                     h_parent,
+    uint32_t                     h_object
+);
+
 #ifdef __cplusplus
 }
 #endif

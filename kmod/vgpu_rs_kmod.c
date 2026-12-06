@@ -142,6 +142,18 @@ struct vgpu_rs_dev {
 	u32 stat_msg_count;
 	u32 stat_entry_off;
 	u32 stat_rp;
+
+	/* M4 host RM client & Verus-verified FbHeap */
+	u8 *rpc_tx_buf;
+	u8 *rpc_rx_buf;
+	struct vgpu_gsp_static_info static_info;
+	struct vgpu_fb_region_info fb_regions;
+	struct vgpu_fbheap *fbheap;
+	u32 host_client;
+	u32 host_device;
+	u32 host_subdevice;
+	struct vgpu_slice_handle demo_slices[2];
+	u32 demo_slice_count;
 };
 
 static struct vgpu_rs_dev *g_dev;
@@ -732,6 +744,13 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	if (!d || !d->pdev || d->boot_leaked)
 		return;
 
+	kvfree(d->fbheap);
+	d->fbheap = NULL;
+	kvfree(d->rpc_tx_buf);
+	d->rpc_tx_buf = NULL;
+	kvfree(d->rpc_rx_buf);
+	d->rpc_rx_buf = NULL;
+
 	if (d->booter_unload_va) {
 		dma_free_coherent(&d->pdev->dev, d->booter_unload_size,
 				  d->booter_unload_va, d->booter_unload_dma);
@@ -813,6 +832,27 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 
 	if (!d || !d->gsp_booted)
 		return 0;
+
+	/* Release demo slices and free host RM root client BEFORE fn 47 suspend! */
+	if (d->fbheap) {
+		u32 i;
+
+		for (i = 0; i < d->demo_slice_count; i++)
+			vgpu_fbheap_release_slice(d->fbheap, &d->demo_slices[i], 1);
+		d->demo_slice_count = 0;
+	}
+	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
+		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
+						  d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+						  d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+						  d->host_client, d->host_client,
+						  d->host_client);
+		pr_info("vgpu_rs: M4 pre-unload freed host client 0x%08x rc=%d\n",
+			d->host_client, frc);
+		d->host_client = 0;
+		d->host_device = 0;
+		d->host_subdevice = 0;
+	}
 
 	pr_info("vgpu_rs: M3.1 teardown starting (state=%u)...\n",
 		vgpu_boot_state(&d->boot));
@@ -1106,6 +1146,135 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		pci_name(d->pdev), vgpu_boot_state(&d->boot),
 		kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
 		kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+
+	/* 11. M4: Live host RM probe + root client + FB region discovery + Verus FbHeap. */
+	d->rpc_tx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	d->rpc_rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (!d->rpc_tx_buf || !d->rpc_rx_buf) {
+		rc = -ENOMEM;
+		goto err_hw;
+	}
+
+	rc = vgpu_rm_probe_static_info(&d->boot, &mmio, &clk, &qops,
+				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				       &d->static_info);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: M4 vgpu_rm_probe_static_info FAILED rc=%d\n", rc);
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: M4 static info: gpu='%s' fb=%llu MiB bus=%ub l2=%u KiB bar1_pde=0x%llx bar2_pde=0x%llx rsvd=0x%llx int=0x%x/0x%x/0x%x\n",
+		d->static_info.gpu_name, d->static_info.fb_length >> 20,
+		d->static_info.fb_bus_width, d->static_info.l2_cache_size >> 10,
+		d->static_info.bar1_pde_base, d->static_info.bar2_pde_base,
+		d->static_info.fw_wpr_nonwpr_start,
+		d->static_info.h_internal_client,
+		d->static_info.h_internal_device,
+		d->static_info.h_internal_subdevice);
+
+	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
+				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				       0xc1d00001u, 0x00800001u, 0x20800001u);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: M4 vgpu_rm_alloc_host_client FAILED rc=%d\n", rc);
+		goto err_hw;
+	}
+	d->host_client = 0xc1d00001u;
+	d->host_device = 0x00800001u;
+	d->host_subdevice = 0x20800001u;
+
+	rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
+				    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				    d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				    d->host_client, d->host_subdevice,
+				    &d->fb_regions);
+	if (rc != VGPU_OK && d->static_info.h_internal_client &&
+	    d->static_info.h_internal_subdevice) {
+		pr_info("vgpu_rs: M4 FB_GET_FB_REGION_INFO on host client rc=%d, retrying on internal client 0x%x/0x%x\n",
+			rc, d->static_info.h_internal_client,
+			d->static_info.h_internal_subdevice);
+		rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
+					    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+					    d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+					    d->static_info.h_internal_client,
+					    d->static_info.h_internal_subdevice,
+					    &d->fb_regions);
+	}
+	if (rc != VGPU_OK) {
+		pr_warn("vgpu_rs: M4 vgpu_rm_get_fb_regions rc=%d (continuing with static_info + WPR bounds)\n",
+			rc);
+		memset(&d->fb_regions, 0, sizeof(d->fb_regions));
+	}
+	pr_info("vgpu_rs: M4 FB regions (%u entries):\n", d->fb_regions.num_regions);
+	{
+		u32 r;
+		u64 usable_top = wpr.non_wpr_heap_offset & ~((2ULL << 20) - 1ULL);
+		u64 usable_base = 2ULL << 20;
+		u64 usable_size = usable_top > usable_base ? usable_top - usable_base : 0;
+		struct vgpu_scrub_ticket t0, t1;
+		uint64_t f0 = 0, f1 = 0;
+
+		for (r = 0; r < d->fb_regions.num_regions; r++) {
+			const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
+
+			pr_info("vgpu_rs:   region[%u]: [0x%llx..0x%llx] rsvd=0x%llx prot=%u comp=%u\n",
+				r, reg->base, reg->limit, reg->reserved,
+				reg->is_protected, reg->support_compressed);
+		}
+
+		d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
+		if (!d->fbheap) {
+			rc = -ENOMEM;
+			goto err_hw;
+		}
+		rc = vgpu_fbheap_init(d->fbheap);
+		if (rc != VGPU_OK)
+			goto err_hw;
+		/* Record top WPR/non-WPR carveout as RM reserved. */
+		rc = vgpu_fbheap_note_rm_alloc(d->fbheap, wpr.non_wpr_heap_offset,
+					       fb_bytes - wpr.non_wpr_heap_offset);
+		if (rc != VGPU_OK)
+			goto err_hw;
+		rc = vgpu_fbheap_build(d->fbheap, d->static_info.fb_length,
+				       usable_base, usable_size);
+		if (rc != VGPU_OK) {
+			pr_err("vgpu_rs: M4 vgpu_fbheap_build FAILED rc=%d\n", rc);
+			goto err_hw;
+		}
+		/* Scrub and allocate two disjoint 4 GiB VRAM slices (2048 x 2 MiB blocks each). */
+		rc = vgpu_fbheap_scrub_begin(d->fbheap, 1, 2048, &t0);
+		if (rc == VGPU_OK)
+			rc = vgpu_fbheap_scrub_submit(d->fbheap, &t0, &f0);
+		if (rc == VGPU_OK)
+			rc = vgpu_fbheap_scrub_done(d->fbheap, &t0, f0, 1, 1);
+		if (rc == VGPU_OK)
+			rc = vgpu_fbheap_scrub_begin(d->fbheap, 2049, 2048, &t1);
+		if (rc == VGPU_OK)
+			rc = vgpu_fbheap_scrub_submit(d->fbheap, &t1, &f1);
+		if (rc == VGPU_OK)
+			rc = vgpu_fbheap_scrub_done(d->fbheap, &t1, f1, 1, 1);
+		if (rc != VGPU_OK) {
+			pr_err("vgpu_rs: M4 FbHeap scrub transitions FAILED rc=%d\n", rc);
+			goto err_hw;
+		}
+		rc = vgpu_fbheap_alloc_slice(d->fbheap, 1, 1, 4ULL << 30, &d->demo_slices[0]);
+		if (rc == VGPU_OK)
+			rc = vgpu_fbheap_alloc_slice(d->fbheap, 2, 1, 4ULL << 30, &d->demo_slices[1]);
+		if (rc != VGPU_OK) {
+			pr_err("vgpu_rs: M4 FbHeap alloc_slice FAILED rc=%d\n", rc);
+			goto err_hw;
+		}
+		d->demo_slice_count = 2;
+		pr_info("vgpu_rs: M4 VERUS FbHeap PASS: usable=%llu MiB | VM1 slice=[0x%llx..0x%llx) (%llu MiB) | VM2 slice=[0x%llx..0x%llx) (%llu MiB)\n",
+			usable_size >> 20,
+			d->demo_slices[0].base,
+			d->demo_slices[0].base + d->demo_slices[0].size,
+			d->demo_slices[0].size >> 20,
+			d->demo_slices[1].base,
+			d->demo_slices[1].base + d->demo_slices[1].size,
+			d->demo_slices[1].size >> 20);
+	}
 	return 0;
 
 err_hw:

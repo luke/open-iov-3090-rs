@@ -28,6 +28,8 @@ use vgpu_hw::traits::{Clock, GspQueue, HwError, Mmio};
 
 mod boot_ffi;
 pub use boot_ffi::*;
+mod heap_ffi;
+pub use heap_ffi::*;
 
 #[cfg(kani)]
 mod kani_proofs;

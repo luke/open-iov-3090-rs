@@ -16,6 +16,7 @@ pub mod gtrace;
 pub mod guest_boot;
 pub mod host_boot;
 pub mod proxy;
+pub mod rm_client;
 pub mod rpc_codec;
 pub mod traits;
 pub mod wpr;

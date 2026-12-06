@@ -19,7 +19,13 @@ SYMS := \
 	vgpu_wpr_encode_meta vgpu_wpr_encode_libos_args vgpu_wpr_encode_gsp_args \
 	vgpu_wpr_encode_system_info vgpu_wpr_encode_default_registry \
 	vgpu_boot_fwsec_frts_dma vgpu_boot_booter_load_dma \
-	vgpu_boot_teardown_dma vgpu_boot_submit_rpc vgpu_rpc_decode_record
+	vgpu_boot_teardown_dma vgpu_boot_submit_rpc vgpu_rpc_decode_record \
+	vgpu_fbheap_storage_size vgpu_fbheap_storage_align vgpu_fbheap_init \
+	vgpu_fbheap_note_rm_alloc vgpu_fbheap_build vgpu_fbheap_scrub_begin \
+	vgpu_fbheap_scrub_submit vgpu_fbheap_scrub_done vgpu_fbheap_alloc_slice \
+	vgpu_fbheap_in_slice vgpu_fbheap_release_slice \
+	vgpu_rm_probe_static_info vgpu_rm_alloc_host_client \
+	vgpu_rm_get_fb_regions vgpu_rm_free_object
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

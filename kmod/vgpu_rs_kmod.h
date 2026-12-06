@@ -141,7 +141,8 @@ struct vgpu_rs_dev {
 	struct mutex mdev_lock;
 	struct list_head mdev_list;
 	u32 next_vm_id;
-	unsigned long vm_id_bitmap; /* recycled VM IDs 1..15 (bits 0..14) */
+	unsigned long vm_id_bitmap;     /* recycled VM IDs 1..24 (bits 0..23) */
+	unsigned long bar1_slot_bitmap; /* Phase C EPT BAR1 slots 0..2 (bits 0..2) */
 	u64 next_generation;
 
 	/* Phase C: Partitioned physical BAR1 hardware aperture (3x 64 MiB in [64M..256M)) */

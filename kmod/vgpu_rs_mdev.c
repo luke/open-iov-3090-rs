@@ -202,8 +202,11 @@ struct vgpu_rs_mdev {
 	struct list_head run_list;
 	u32 run_count;
 
-	/* Per-VM handle namespace base & tracked root clients for clean unload */
+	/* Per-VM handle namespace base, Verus HandleMap/TokenMap, & tracked root clients */
 	u32 handle_prefix;
+	struct mutex map_lock;
+	void *hmap;
+	void *tmap;
 	u32 root_clients[256];
 	u32 root_client_count;
 	bool teardown_quarantined;
@@ -459,17 +462,35 @@ static bool mdev_fbheap_in_slice(struct vgpu_rs_dev *d, const struct vgpu_slice_
 }
 
 /* -------------------------------------------------------------------------
- * mdev type definitions (4 GiB and 8 GiB real RTX 3090 VRAM slices)
+ * mdev type definitions (1/2/4/8 GiB real RTX 3090 VRAM slices, up to 24 VMs)
  * ------------------------------------------------------------------------- */
 
-static struct vgpu_mdev_type_desc g_mdev_types[2] = {
+#define VGPU_MDEV_MAX_VMS 24u
+
+static struct vgpu_mdev_type_desc g_mdev_types[4] = {
+	{
+		.mtype = {
+			.sysfs_name = "1g",
+			.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)",
+		},
+		.vram_bytes = 1ULL << 30,
+		.max_instances = 20,
+	},
+	{
+		.mtype = {
+			.sysfs_name = "2g",
+			.pretty_name = "RTX 3090 2GiB VRAM Slice (Verus-verified)",
+		},
+		.vram_bytes = 2ULL << 30,
+		.max_instances = 10,
+	},
 	{
 		.mtype = {
 			.sysfs_name = "4g",
 			.pretty_name = "RTX 3090 4GiB VRAM Slice (Verus-verified)",
 		},
 		.vram_bytes = 4ULL << 30,
-		.max_instances = 4,
+		.max_instances = 5,
 	},
 	{
 		.mtype = {
@@ -481,9 +502,11 @@ static struct vgpu_mdev_type_desc g_mdev_types[2] = {
 	},
 };
 
-static struct mdev_type *g_mdev_type_ptrs[2] = {
+static struct mdev_type *g_mdev_type_ptrs[4] = {
 	&g_mdev_types[0].mtype,
 	&g_mdev_types[1].mtype,
+	&g_mdev_types[2].mtype,
+	&g_mdev_types[3].mtype,
 };
 
 /* -------------------------------------------------------------------------
@@ -3210,12 +3233,12 @@ static void guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	if (!timed_out)
 		m->root_client_count = 0;
 
-	mutex_lock(&d->heap_lock);
-	if (d->hmap)
-		vgpu_handlemap_purge_owner(d->hmap, m->vm_id, m->generation);
-	if (d->tmap)
-		vgpu_tokenmap_purge_owner(d->tmap, m->vm_id, m->generation);
-	mutex_unlock(&d->heap_lock);
+	mutex_lock(&m->map_lock);
+	if (m->hmap)
+		vgpu_handlemap_purge_owner(m->hmap, m->vm_id, m->generation);
+	if (m->tmap)
+		vgpu_tokenmap_purge_owner(m->tmap, m->vm_id, m->generation);
+	mutex_unlock(&m->map_lock);
 
 	/* Release unfinished golden-context ownership & stale metadata if this VM unloaded/crashed mid-init (Astra M4). */
 	mutex_lock(&g_golden_lock);
@@ -3454,11 +3477,11 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		if (ch->work_token == host_tok && ch->guest_token == guest_tok)
 			return;
 
-		mutex_lock(&d->heap_lock);
+		mutex_lock(&m->map_lock);
 		if (ch->guest_token)
-			(void)vgpu_tokenmap_remove(d->tmap, m->vm_id, m->generation, ch->guest_token);
-		irc = vgpu_tokenmap_insert(d->tmap, m->vm_id, m->generation, guest_tok, host_tok);
-		mutex_unlock(&d->heap_lock);
+			(void)vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation, ch->guest_token);
+		irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation, guest_tok, host_tok);
+		mutex_unlock(&m->map_lock);
 		if (irc == VGPU_OK) {
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
@@ -3474,9 +3497,9 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		u32 host_tok = 0x00010000u | ((guest_chid + vm_chid_off) & 0xffffu);
 		int irc;
 
-		mutex_lock(&d->heap_lock);
-		irc = vgpu_tokenmap_insert(d->tmap, m->vm_id, m->generation, guest_tok, host_tok);
-		mutex_unlock(&d->heap_lock);
+		mutex_lock(&m->map_lock);
+		irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation, guest_tok, host_tok);
+		mutex_unlock(&m->map_lock);
 		if (irc == VGPU_OK) {
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
@@ -3539,18 +3562,19 @@ static bool mdev_is_foreign_root_handle(struct vgpu_rs_mdev *m, u32 gh)
 		return false;
 	if (mdev_is_internal_handle(d, gh))
 		return false;
-	/* Host client is 0xc1d00001; guest VMs use 0xc1d1xxxx..0xc1dfxxxx.
-	 * Guest-visible roots always use 0xc1d0xxxx (remapped via HandleMap to m->handle_prefix).
-	 * A raw 0xc1d1xxxx..0xc1dfxxxx from a guest is never a valid guest handle — reject it! */
-	if (pfx >= 0xc1d10000u && pfx <= 0xc1df0000u)
+	/* Host client is 0xc1d00001; guest VMs use disjoint 0xc1a1xxxx..0xc1b8xxxx (24 VMs).
+	 * Guest-visible roots always use 0xc1d0xxxx (remapped via per-VM HandleMap to m->handle_prefix).
+	 * Any raw VM prefix (0xc1a1..0xc1b8 or 0xc1d1..0xc1df) from a guest is forged — reject it! */
+	if ((pfx >= 0xc1a10000u && pfx <= 0xc1b80000u) ||
+	    (pfx >= 0xc1d10000u && pfx <= 0xc1df0000u))
 		return true;
 	if (gh == d->host_client) {
-		/* Allow only if this VM itself owns guest handle 0xc1d00001 in HandleMap (remapped to 0xc1d<vm>0001). */
+		/* Allow only if this VM itself owns guest handle 0xc1d00001 in its HandleMap. */
 		u32 hh = 0;
 		bool owned;
-		mutex_lock(&d->heap_lock);
-		owned = (vgpu_handlemap_lookup(d->hmap, m->vm_id, m->generation, gh, &hh, NULL) == VGPU_OK);
-		mutex_unlock(&d->heap_lock);
+		mutex_lock(&m->map_lock);
+		owned = (vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation, gh, &hh, NULL) == VGPU_OK);
+		mutex_unlock(&m->map_lock);
 		return !owned;
 	}
 	return false;
@@ -3566,9 +3590,9 @@ static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
 		return 0;
 	if (mdev_is_internal_handle(d, gh))
 		return gh;
-	mutex_lock(&d->heap_lock);
-	rc = vgpu_handlemap_lookup(d->hmap, m->vm_id, m->generation, gh, &hh, NULL);
-	mutex_unlock(&d->heap_lock);
+	mutex_lock(&m->map_lock);
+	rc = vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation, gh, &hh, NULL);
+	mutex_unlock(&m->map_lock);
 	if (rc == VGPU_OK)
 		return hh;
 	/* Never let a miss pass through a foreign 0xc1dXxxxx root handle (Astra #4). */
@@ -3801,9 +3825,10 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			if (hc) {
 				u32 pfx = hc & 0xffff0000u;
 				/* Guest root handles live in 0xc1d0xxxx (including 0xc1d00001) and are
-				 * unconditionally rewritten into this VM's disjoint prefix (0xc1d<vm>xxxx).
-				 * Reject forged cross-VM prefixes (0xc1d1..0xc1df) and internal GSP handles. */
-				if ((pfx >= 0xc1d10000u && pfx <= 0xc1df0000u) ||
+				 * unconditionally rewritten into this VM's disjoint prefix (0xc1a00000 + vm_id<<16).
+				 * Reject forged cross-VM prefixes and internal GSP handles. */
+				if ((pfx >= 0xc1a10000u && pfx <= 0xc1b80000u) ||
+				    (pfx >= 0xc1d10000u && pfx <= 0xc1df0000u) ||
 				    mdev_is_internal_handle(d, hc)) {
 					guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 					return;
@@ -4005,17 +4030,17 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			int hrc;
 			if (!chosen)
 				chosen = host_hc;
-			mutex_lock(&d->heap_lock);
-			hrc = vgpu_handlemap_insert(d->hmap, m->vm_id, m->generation, hc, chosen, hcls);
-			mutex_unlock(&d->heap_lock);
+			mutex_lock(&m->map_lock);
+			hrc = vgpu_handlemap_insert(m->hmap, m->vm_id, m->generation, hc, chosen, hcls);
+			mutex_unlock(&m->map_lock);
 			if (hrc != VGPU_OK || !guest_track_root_client(m, chosen)) {
 				pr_err("vgpu_rs[vm%u]: HandleMap/root tracking full for 0x%x — freeing\n",
 				       m->vm_id, chosen);
 				vgpu_rs_host_free_object(d, chosen, chosen, chosen);
 				if (hrc == VGPU_OK) {
-					mutex_lock(&d->heap_lock);
-					vgpu_handlemap_remove(d->hmap, m->vm_id, m->generation, hc, NULL);
-					mutex_unlock(&d->heap_lock);
+					mutex_lock(&m->map_lock);
+					vgpu_handlemap_remove(m->hmap, m->vm_id, m->generation, hc, NULL);
+					mutex_unlock(&m->map_lock);
 				}
 				guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 				return;
@@ -5023,14 +5048,14 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 							    ((m->chans[k].flags >> 8) & 7u);
 						guest_tok = (host_tok & 0xffff0000u) | (gchid & 0xffffu);
 					}
-					mutex_lock(&d->heap_lock);
+					mutex_lock(&m->map_lock);
 					if (m->chans[k].guest_token)
-						(void)vgpu_tokenmap_remove(d->tmap, m->vm_id,
+						(void)vgpu_tokenmap_remove(m->tmap, m->vm_id,
 									   m->generation,
 									   m->chans[k].guest_token);
-					irc = vgpu_tokenmap_insert(d->tmap, m->vm_id, m->generation,
+					irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
 								   guest_tok, host_tok);
-					mutex_unlock(&d->heap_lock);
+					mutex_unlock(&m->map_lock);
 					if (irc == VGPU_OK) {
 						m->chans[k].guest_token = guest_tok;
 						m->chans[k].work_token = host_tok;
@@ -5134,9 +5159,9 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		}
 		if (hr == ho) {
 			u32 k;
-			mutex_lock(&d->heap_lock);
-			vgpu_handlemap_remove(d->hmap, m->vm_id, m->generation, hr, NULL);
-			mutex_unlock(&d->heap_lock);
+			mutex_lock(&m->map_lock);
+			vgpu_handlemap_remove(m->hmap, m->vm_id, m->generation, hr, NULL);
+			mutex_unlock(&m->map_lock);
 			for (k = 0; k < ARRAY_SIZE(m->root_clients); k++) {
 				if (m->root_clients[k] == host_hr)
 					m->root_clients[k] = 0;
@@ -5145,13 +5170,13 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 				if (m->chans[k].active && m->chans[k].hc == hr) {
 					unsigned long pflags;
-					mutex_lock(&d->heap_lock);
+					mutex_lock(&m->map_lock);
 					if (m->chans[k].guest_token)
-						vgpu_tokenmap_remove(d->tmap, m->vm_id, m->generation,
+						vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
 								     m->chans[k].guest_token);
 					if (m->chans[k].work_token)
-						vgpu_tokenmap_remove_by_host(d->tmap, m->chans[k].work_token);
-					mutex_unlock(&d->heap_lock);
+						vgpu_tokenmap_remove_by_host(m->tmap, m->chans[k].work_token);
+					mutex_unlock(&m->map_lock);
 					spin_lock_irqsave(&m->pdb_lock, pflags);
 					m->chans[k].active = false;
 					spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -5169,13 +5194,13 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				struct vgpu_guest_chan *ch = &m->chans[k];
 				if (ch->active && ch->hc == hr && ch->ho == ho) {
 					unsigned long pflags;
-					mutex_lock(&d->heap_lock);
+					mutex_lock(&m->map_lock);
 					if (ch->guest_token)
-						vgpu_tokenmap_remove(d->tmap, m->vm_id, m->generation,
+						vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
 								     ch->guest_token);
 					if (ch->work_token)
-						vgpu_tokenmap_remove_by_host(d->tmap, ch->work_token);
-					mutex_unlock(&d->heap_lock);
+						vgpu_tokenmap_remove_by_host(m->tmap, ch->work_token);
+					mutex_unlock(&m->map_lock);
 					spin_lock_irqsave(&m->pdb_lock, pflags);
 					ch->active = false;
 					spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -6288,10 +6313,10 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						   m->vm_id, act.arg_u32);
 				break;
 			}
-			mutex_lock(&d->heap_lock);
-			tlk_rc = vgpu_tokenmap_lookup(d->tmap, m->vm_id, m->generation,
+			mutex_lock(&m->map_lock);
+			tlk_rc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
 						      act.arg_u32, &host_tok);
-			mutex_unlock(&d->heap_lock);
+			mutex_unlock(&m->map_lock);
 			if (tlk_rc != VGPU_OK) {
 				/* Try GSP-RM token query first; for GA102 OpenRM channels where GSP-RM
 				 * returns NV_ERR_NOT_SUPPORTED (0x40), bind strictly within this VM's
@@ -6338,14 +6363,14 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 							u32 host_chid = matched_gchid ? (req_chid + vm_chid_off) : ch->cid;
 							u32 bound_host_tok = (req_runlist << 16) | (host_chid & 0xffffu);
 							int irc;
-							mutex_lock(&d->heap_lock);
+							mutex_lock(&m->map_lock);
 							if (ch->guest_token && ch->guest_token != act.arg_u32)
-								(void)vgpu_tokenmap_remove(d->tmap, m->vm_id,
+								(void)vgpu_tokenmap_remove(m->tmap, m->vm_id,
 											   m->generation,
 											   ch->guest_token);
-							irc = vgpu_tokenmap_insert(d->tmap, m->vm_id, m->generation,
+							irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
 										   act.arg_u32, bound_host_tok);
-							mutex_unlock(&d->heap_lock);
+							mutex_unlock(&m->map_lock);
 							if (irc == VGPU_OK) {
 								ch->guest_token = act.arg_u32;
 								ch->work_token = bound_host_tok;
@@ -6357,10 +6382,10 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 				}
 				mutex_unlock(&m->chan_lock);
 
-				mutex_lock(&d->heap_lock);
-				tlk_rc = vgpu_tokenmap_lookup(d->tmap, m->vm_id, m->generation,
+				mutex_lock(&m->map_lock);
+				tlk_rc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
 							      act.arg_u32, &host_tok);
-				mutex_unlock(&d->heap_lock);
+				mutex_unlock(&m->map_lock);
 			}
 			if (tlk_rc == VGPU_OK) {
 				/* Fail-closed: safe starts false and becomes true ONLY when a live,
@@ -6566,6 +6591,10 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 
 	kvfree(m->bar0_model);
 	m->bar0_model = NULL;
+	kvfree(m->hmap);
+	m->hmap = NULL;
+	kvfree(m->tmap);
+	m->tmap = NULL;
 	kvfree(m->rpc_req_buf);
 	kvfree(m->rpc_tx_host_buf);
 	kvfree(m->rpc_rsp_buf);
@@ -7835,6 +7864,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	mutex_init(&m->chan_lock);
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);
+	mutex_init(&m->map_lock);
 	init_completion(&m->reset_done);
 	INIT_LIST_HEAD(&m->pin_list);
 	INIT_LIST_HEAD(&m->run_list);
@@ -7865,20 +7895,29 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	atomic_set(&m->reset_pending, 0);
 
 	m->bar0_model = kvzalloc(vgpu_guest_bar0_storage_size(), GFP_KERNEL);
+	m->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
+	m->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
 	m->rpc_req_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_tx_host_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_rsp_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_frame_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
-	if (!m->bar0_model || !m->rpc_req_buf || !m->rpc_tx_host_buf ||
-	    !m->rpc_rsp_buf || !m->rpc_frame_buf) {
+	m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS;
+	if (!m->bar0_model || !m->hmap || !m->tmap || !m->rpc_req_buf ||
+	    !m->rpc_tx_host_buf || !m->rpc_rsp_buf || !m->rpc_frame_buf) {
 		rc = -ENOMEM;
+		goto err_put;
+	}
+	if (vgpu_handlemap_init(m->hmap) != VGPU_OK ||
+	    vgpu_tokenmap_init(m->tmap) != VGPU_OK) {
+		rc = -EINVAL;
 		goto err_put;
 	}
 
 	mutex_lock(&d->mdev_lock);
 	{
-		unsigned long bit = find_first_zero_bit(&d->vm_id_bitmap, 15);
-		if (bit >= 15) {
+		unsigned long bit = find_first_zero_bit(&d->vm_id_bitmap, VGPU_MDEV_MAX_VMS);
+		unsigned long bslot;
+		if (bit >= VGPU_MDEV_MAX_VMS) {
 			mutex_unlock(&d->mdev_lock);
 			rc = -ENOSPC;
 			goto err_put;
@@ -7886,12 +7925,20 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 		set_bit(bit, &d->vm_id_bitmap);
 		m->vm_id = (u32)(bit + 1);
 		d->next_vm_id = m->vm_id;
+		bslot = find_first_zero_bit(&d->bar1_slot_bitmap, VGPU_MDEV_BAR1_MAX_SLOTS);
+		if (bslot < VGPU_MDEV_BAR1_MAX_SLOTS) {
+			set_bit(bslot, &d->bar1_slot_bitmap);
+			m->bar1_slot = (u32)bslot;
+		} else {
+			m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS;
+		}
 	}
 	m->generation = ++d->next_generation;
-	m->handle_prefix = 0xc1d00000u | ((m->vm_id & 0x0fu) << 16);
-	m->bar1_slot = m->vm_id - 1u;
-	m->bar1_hw_off = ((u64)VGPU_MDEV_BAR1_BASE_SLOT << 21) +
-			 (u64)m->bar1_slot * VGPU_MDEV_BAR1_MMAP_SIZE;
+	m->handle_prefix = 0xc1a00000u + (m->vm_id << 16);
+	m->bar1_hw_off = (m->bar1_slot < VGPU_MDEV_BAR1_MAX_SLOTS)
+		? (((u64)VGPU_MDEV_BAR1_BASE_SLOT << 21) +
+		   (u64)m->bar1_slot * VGPU_MDEV_BAR1_MMAP_SIZE)
+		: 0ULL;
 	memset(m->bar1_pd0_cache, 0, sizeof(m->bar1_pd0_cache));
 	atomic_set(&m->bar1_hw_dirty, 1);
 	m->bar1_hw_synced = false;
@@ -7941,9 +7988,11 @@ err_slice:
 		m->slice_valid = false;
 	}
 err_put:
-	if (m->vm_id >= 1u && m->vm_id <= 15u) {
+	if (m->vm_id >= 1u && m->vm_id <= VGPU_MDEV_MAX_VMS) {
 		mutex_lock(&d->mdev_lock);
 		clear_bit(m->vm_id - 1u, &d->vm_id_bitmap);
+		if (m->bar1_slot < VGPU_MDEV_BAR1_MAX_SLOTS)
+			clear_bit(m->bar1_slot, &d->bar1_slot_bitmap);
 		mutex_unlock(&d->mdev_lock);
 	}
 	vfio_put_device(&m->vdev);
@@ -7966,8 +8015,12 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 
 	mutex_lock(&d->mdev_lock);
 	list_del(&m->list);
-	if (!m->teardown_quarantined && m->vm_id >= 1u && m->vm_id <= 15u)
-		clear_bit(m->vm_id - 1u, &d->vm_id_bitmap);
+	if (!m->teardown_quarantined) {
+		if (m->vm_id >= 1u && m->vm_id <= VGPU_MDEV_MAX_VMS)
+			clear_bit(m->vm_id - 1u, &d->vm_id_bitmap);
+		if (m->bar1_slot < VGPU_MDEV_BAR1_MAX_SLOTS)
+			clear_bit(m->bar1_slot, &d->bar1_slot_bitmap);
+	}
 	mutex_unlock(&d->mdev_lock);
 
 	guest_free_all_root_clients(m);
@@ -8016,7 +8069,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 
 static struct mdev_driver vgpu_rs_mdev_driver = {
 	.device_api = VFIO_DEVICE_API_PCI_STRING,
-	.max_instances = 4,
+	.max_instances = VGPU_MDEV_MAX_VMS,
 	.probe = vgpu_mdev_probe,
 	.remove = vgpu_mdev_remove,
 	.get_available = vgpu_mdev_get_available,
@@ -8065,8 +8118,8 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		return rc;
 	}
 	d->mdev_parent_registered = true;
-	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: 4g x4, 8g x2)\n",
-		pci_name(d->pdev));
+	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: 1g x20, 2g x10, 4g x5, 8g x2; max %u VMs)\n",
+		pci_name(d->pdev), VGPU_MDEV_MAX_VMS);
 	return 0;
 }
 

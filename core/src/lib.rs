@@ -44,6 +44,7 @@ pub mod bar1_rebar;
 pub mod ce_guard;
 pub mod fbheap;
 pub mod gmmu;
+pub mod gmmu_ga102;
 pub mod handles;
 pub mod kind;
 pub mod leaf;

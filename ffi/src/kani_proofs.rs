@@ -13,6 +13,10 @@
 
 use core::ptr;
 
+use super::mmu_ffi::{
+    vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
+    vgpu_translate_vas_leaf_v1,
+};
 use super::tcb_ffi::{
     VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_FENCE_UNKNOWN,
     VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_PREEMPT, VgpuBar1LayoutC, VgpuBar1SlotC,
@@ -1144,6 +1148,61 @@ fn prove_build_sys_leaf_v1_clears_priv_and_sanitizes_kind() {
             assert_eq!(hpte & (1u64 << 5), 0);
             assert!((hpte >> 56) <= 0x06);
             assert_eq!(((hpte >> 8) & 0x0fff_ffff_ffff) << 12, hdma);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_ga102_va_indices_8bit_pd0_and_pde_decode() {
+    let va: u64 = kani::any();
+    let mut idx = [0u16; 7];
+    unsafe {
+        assert_eq!(vgpu_ga102_va_indices_v1(va, ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ga102_va_indices_v1(va, idx.as_mut_ptr()), VGPU_OK);
+        assert!(idx[0] < 4); // 2-bit PD3
+        assert!(idx[1] < 512); // 9-bit PD2
+        assert!(idx[2] < 512); // 9-bit PD1
+        assert!(idx[3] < 256); // 8-bit PD0 (never 9-bit!)
+        assert!(idx[4] < 32); // 5-bit PT_BIG
+        assert!(idx[5] < 512); // 9-bit PT_SMALL
+        assert!(idx[6] < 4096); // 12-bit off4k
+
+        let entry: u64 = kani::any();
+        let mut pa: u64 = 0;
+        let tag = vgpu_gmmu_decode_pde_v1(entry, 0, &mut pa);
+        if tag == 2 || tag == 3 {
+            assert_eq!(entry & 1, 0);
+            assert_eq!(pa & 0xfff, 0);
+        }
+        let big_tag = vgpu_gmmu_decode_pde_v1(entry, 1, &mut pa);
+        if big_tag == 2 || big_tag == 3 {
+            assert_eq!(entry & 1, 0);
+            assert_eq!(pa & 0xff, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_astra_c1_bar1_exclusion_and_vas_ro() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let inst: u64 = 0x0010_6000;
+    let insts = [inst];
+    let gpte: u64 = kani::any();
+    unsafe {
+        // BAR1: any leaf overlapping inst_base MUST be zero (INVALID).
+        let bar1_h = vgpu_translate_bar1_leaf_v1(sl_base, sl_size, gpte, 0x1000, insts.as_ptr(), 1);
+        if bar1_h != 0 {
+            let gpa = ((gpte >> 8) & 0x01ff_ffff) << 12;
+            assert!(gpa != inst);
+        }
+        // VAS: any valid leaf overlapping inst_base MUST have READ_ONLY (bit 6) set.
+        let vas_h = vgpu_translate_vas_leaf_v1(sl_base, sl_size, gpte, 0x1_0000, insts.as_ptr(), 1);
+        if vas_h != 0 {
+            let gpa = ((gpte >> 8) & 0x01ff_ffff) << 12;
+            if gpa <= inst && gpa + 0x1_0000 > inst {
+                assert_ne!(vas_h & (1u64 << 6), 0);
+            }
         }
     }
 }

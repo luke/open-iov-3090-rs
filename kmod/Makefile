@@ -2,7 +2,8 @@
 KDIR ?= /lib/modules/$(shell uname -r)/build
 RUSTFLAGS_KMOD := -Crelocation-model=static -Ccode-model=kernel \
 	-Zretpoline-external-thunk -Zfunction-return=thunk-extern \
-	-Cforce-frame-pointers=yes -Cpanic=abort -Cdebuginfo=0 -Zplt=yes
+	-Cforce-frame-pointers=yes -Cpanic=abort -Cdebuginfo=0 -Zplt=yes \
+	-Cdebug-assertions=no -Coverflow-checks=yes
 
 A := ../target/x86_64-unknown-none/release/libvgpu_staticlib.a
 
@@ -56,7 +57,11 @@ SYMS := \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
 	vgpu_policy_internal_ctrl_v1 vgpu_policy_deferred_icmd_v1 \
 	vgpu_policy_foreign_root_v1 vgpu_policy_engine_runlist_v1 \
-	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1
+	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1 \
+	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 vgpu_ga102_va_indices_v1 \
+	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
+	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
+	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -80,7 +85,11 @@ TCB_SYMS := \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
 	vgpu_policy_internal_ctrl_v1 vgpu_policy_deferred_icmd_v1 \
 	vgpu_policy_foreign_root_v1 vgpu_policy_engine_runlist_v1 \
-	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1
+	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1 \
+	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 vgpu_ga102_va_indices_v1 \
+	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
+	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
+	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

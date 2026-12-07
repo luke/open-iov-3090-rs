@@ -15,6 +15,7 @@ pub mod ga102;
 pub mod gtrace;
 pub mod guest_boot;
 pub mod host_boot;
+pub mod mdev_mmu;
 pub mod proxy;
 pub mod rm_client;
 pub mod rpc_codec;

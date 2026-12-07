@@ -881,6 +881,114 @@ uint32_t vgpu_policy_engine_runlist_v1(uint32_t req_runlist, uint32_t has_work_t
 int32_t  vgpu_build_vid_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, uint32_t force_ro, uint32_t vol_policy, uint64_t *out_hpte);
 int32_t  vgpu_build_sys_leaf_v1(uint64_t gpte, uint64_t hdma, uint64_t leaf_bytes, uint64_t *out_hpte);
 
+/* -------------------------------------------------------------------------
+ * Phase 3 C-TCB shrink exports: GA102 5-level GMMU V2 Walker, Physical BAR1
+ * VRAM-PT Mirror Engine, and Channel VAS 5-Level Mirror Engine
+ * ------------------------------------------------------------------------- */
+
+#define VGPU_WALK_ROOT_SINGLE_PD3E 0u
+#define VGPU_WALK_ROOT_CHAN_PDB    1u
+#define VGPU_MAX_WALK_VID_PTS      6u
+
+typedef int32_t (*vgpu_read_guest_mem_fn)(void *ctx, uint64_t pa, uint32_t is_sys, uint8_t *dst, size_t len);
+typedef int32_t (*vgpu_write_vram_fn)(void *ctx, uint64_t vram_pa, const uint8_t *src, size_t len);
+typedef void    (*vgpu_note_addr_fn)(void *ctx, uint64_t addr);
+
+struct vgpu_walk_result {
+    uint32_t found;
+    uint32_t is_sys;
+    uint32_t all_pt_vid;
+    uint32_t vid_pt_cnt;
+    uint64_t pa_pg;
+    uint64_t vid_pt_pages[VGPU_MAX_WALK_VID_PTS];
+};
+
+int32_t  vgpu_gmmu_walk_v1(uint32_t root_kind, uint64_t root_val, uint32_t root_is_sys, uint64_t va, uint32_t dirty_path_only, void *ctx, vgpu_read_guest_mem_fn read_fn, struct vgpu_walk_result *out_res);
+uint32_t vgpu_gmmu_decode_pde_v1(uint64_t entry, uint32_t is_big_pt, uint64_t *out_pa);
+int32_t  vgpu_ga102_va_indices_v1(uint64_t va, uint16_t *out_idx);
+
+struct vgpu_bar1_mirror_ops {
+    void                  *ctx;
+    vgpu_read_guest_mem_fn read_guest;
+    vgpu_write_vram_fn     write_vram;
+    vgpu_note_addr_fn      note_pt_bloom;
+    vgpu_note_addr_fn      note_mapped_4k;
+    vgpu_note_addr_fn      note_mapped_2m;
+};
+
+struct vgpu_bar1_mirror_stats {
+    uint32_t changed;
+    uint32_t has_mapped_vram;
+    uint32_t vid_cnt;
+    uint32_t sys_cnt;
+};
+
+struct vgpu_bar1_scratch;
+size_t  vgpu_bar1_scratch_size(void);
+int32_t vgpu_bar1_mirror_pd0_v1(
+    const struct vgpu_bar1_mirror_ops *ops,
+    uint64_t slice_base, uint64_t slice_size,
+    const uint64_t *g_pd0, uint32_t pd0_slots,
+    uint64_t pt_small_base, uint64_t pt_big_base, uint64_t pt_big_stride,
+    const uint64_t *insts, uint32_t inst_cnt,
+    uint64_t *pd0_cache, uint64_t *pt_hash,
+    struct vgpu_bar1_scratch *scratch,
+    struct vgpu_bar1_mirror_stats *out_stats
+);
+
+struct vgpu_vas_pt_info {
+    uint64_t hdl;
+    uint64_t host_dma;
+    uint32_t dirty;
+    uint32_t child_dirty;
+    uint32_t has_sys_desc;
+    uint32_t gcopy_valid;
+    uint32_t hash_valid;
+    int32_t  reserved_slot;
+    uint64_t last_hash;
+};
+
+typedef int32_t  (*vgpu_vas_acquire_fn)(void *ctx, uint64_t guest_pa, uint32_t is_sys, uint8_t level, uint64_t parent_hdl, struct vgpu_vas_pt_info *out_info);
+typedef int32_t  (*vgpu_vas_read_guest_fn)(void *ctx, uint64_t hdl, uint64_t *dst_u64, size_t count_u64);
+typedef uint64_t (*vgpu_vas_read_host_fn)(void *ctx, uint64_t hdl, size_t idx);
+typedef void     (*vgpu_vas_write_host_fn)(void *ctx, uint64_t hdl, size_t idx, uint64_t val);
+typedef void     (*vgpu_vas_finish_fn)(void *ctx, uint64_t hdl, uint64_t parent_hdl, uint32_t is_sys_node, uint32_t has_sys_desc, uint32_t set_hash, uint64_t new_hash, uint32_t hash_valid, uint32_t clear_child_dirty, uint32_t barrier);
+typedef int32_t  (*vgpu_vas_pin_gpa_fn)(void *ctx, uint64_t gpa, uint64_t *out_dma, uint32_t *out_in_2m);
+typedef void     (*vgpu_vas_cond_resched_fn)(void *ctx);
+
+struct vgpu_vas_mirror_ops {
+    void                    *ctx;
+    vgpu_vas_acquire_fn      pt_acquire;
+    vgpu_vas_read_guest_fn   pt_read_guest;
+    vgpu_vas_read_host_fn    pt_read_host;
+    vgpu_vas_write_host_fn   pt_write_host;
+    vgpu_vas_finish_fn       pt_finish;
+    vgpu_vas_pin_gpa_fn      pin_gpa;
+    vgpu_vas_cond_resched_fn cond_resched;
+};
+
+struct vgpu_vas_mirror_result {
+    uint32_t ok;
+    uint32_t vid_cnt;
+    uint32_t sys_cnt;
+    uint32_t reserved;
+    uint64_t pd3_dma;
+};
+
+struct vgpu_vas_scratch;
+size_t   vgpu_vas_scratch_size(void);
+int32_t  vgpu_vas_mirror_pd3_v1(
+    const struct vgpu_vas_mirror_ops *ops,
+    uint64_t slice_base, uint64_t slice_size,
+    uint64_t pdb_pa, uint32_t pdb_sys,
+    const uint64_t *g_pd3,
+    const uint64_t *insts, uint32_t inst_cnt,
+    struct vgpu_vas_scratch *scratch,
+    struct vgpu_vas_mirror_result *out_res
+);
+uint64_t vgpu_translate_bar1_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
+uint64_t vgpu_translate_vas_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
+
 #ifdef __cplusplus
 }
 #endif

@@ -221,11 +221,25 @@ struct vgpu_rs_mdev {
 	struct vgpu_release_fsm *rel_fsm;
 	struct vgpu_fence_queue *fence_q;
 	u64 fence_overlay_seq[16]; /* exact overlay owner_seq per fence_q slot (Astra R6 #8) */
-	bool rpc_alloc_inflight;   /* pin_lock-protected: active RPC_FN_GSP_RM_ALLOC holding pinned descriptors (Astra R7 #10) */
+	bool rpc_alloc_inflight;   /* pin_lock-protected: active RPC_FN_GSP_RM_ALLOC (Astra R7/R8 #10) */
+	bool rpc_alloc_canceled;   /* pin_lock-protected: canceled by overlapping unmap before submit */
+	bool rpc_alloc_submitted;  /* pin_lock-protected: ALLOC currently in host_raw_rpc */
+	bool rpc_alloc_committed;  /* pin_lock-protected: channel published via alloc_chan_commit */
+	bool rpc_alloc_definitely_rejected; /* pin_lock-protected: firmware explicitly rejected ALLOC */
+	bool rpc_alloc_untracked;  /* pin_lock-protected: submitted ALLOC ended ambiguously (transport err / short reply) */
+	u32 rpc_alloc_host_hc;
+	u32 rpc_alloc_hp;
+	u32 rpc_alloc_ho;
 	u64 rpc_alloc_pin_lo[16];
 	u64 rpc_alloc_pin_hi[16];
 	u32 rpc_alloc_pin_cnt;
 	bool rpc_alloc_pin_ovf;
+	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
+	u64 unmap_inval_hi;
+	bool unmap_inval_active;
+	wait_queue_head_t alloc_wq;
+	wait_queue_head_t reconcile_wq;
+	u32 ce_reconcile_pending;  /* chan_lock-protected: active post-CE overlay-detach reconciliations (Astra R8 #8) */
 	struct vgpu_bar1_scratch *bar1_scratch;
 	struct vgpu_vas_scratch *vas_scratch;
 	struct vgpu_ce_batch_state *ce_batch_state;
@@ -342,9 +356,11 @@ struct vgpu_rs_mdev {
 		u32 ctrl_sys_cnt;
 		bool ctrl_sys_overflow;
 		u8 guest_pdb[8];
+		u32 pdb_epoch;         /* pdb_lock-protected authoritative PDB change epoch (Astra R8 #3) */
 		u64 mirror_pd3_dma;
 		u64 pd3_cache[4];
 		u32 pd3_cache_gen;
+		u32 pd3_cache_pdb_epoch;
 	} chans[256];
 	struct {
 		bool active;
@@ -488,9 +504,10 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 static int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
 				  bool is_bar, u32 gen, u64 *out_pa, bool *out_sys,
 				  bool *out_gen_changed);
-static int mdev_gmmu_v2_walk(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
-			     bool is_bar, u64 *out_pa, bool *out_sys);
+static int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
+			      u64 *out_pa, bool *out_sys);
 static void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 len);
+static bool mdev_interval_overlaps(u64 lo, u64 hi, u64 u_lo, u64 u_hi);
 
 enum vgpu_singleton_state {
 	VGPU_SGL_UNCLAIMED = 0,
@@ -793,9 +810,28 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 	if (!READ_ONCE(m->queue_linked) || !m->rpc_frame_buf)
 		return -ENODEV;
 
-	if (mdev_bar1_needs_sync(m) &&
-	    READ_ONCE(m->bar2_pd3e) && !READ_ONCE(m->bar1_revoked))
-		(void)mdev_sync_bar1_hw(m);
+	/* Keep status delivery independent of BAR1 programming on error/quarantine paths;
+	 * on normal success replies, put optional BAR1 sync behind hardware admission (Astra R8 #4). */
+	if (rpc_result == 0u && mdev_bar1_needs_sync(m) &&
+	    READ_ONCE(m->bar2_pd3e) && !READ_ONCE(m->bar1_revoked)) {
+		bool admitted;
+
+		mutex_lock(&m->chan_lock);
+		admitted = !m->teardown_quarantined &&
+			   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+		if (admitted)
+			m->active_doorbells++;
+		mutex_unlock(&m->chan_lock);
+		if (admitted) {
+			(void)mdev_sync_bar1_hw(m);
+			mutex_lock(&m->chan_lock);
+			if (m->active_doorbells > 0u)
+				m->active_doorbells--;
+			if (m->active_doorbells == 0u)
+				wake_up_all(&m->doorbell_wq);
+			mutex_unlock(&m->chan_lock);
+		}
+	}
 
 	rc = vgpu_rpc_encode_reply(m->q_stat_seq, function, rpc_result, rpc_seq,
 				   payload, payload_len,
@@ -1056,6 +1092,13 @@ static int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 		return -ENODEV;
 
 	mutex_lock(&m->pin_lock);
+	/* Reject new pins overlapping an active VFIO unmap invalidation window (Astra R8 #10). */
+	if (m->unmap_inval_active &&
+	    mdev_interval_overlaps(iova, iova + PAGE_SIZE,
+				   m->unmap_inval_lo, m->unmap_inval_hi)) {
+		mutex_unlock(&m->pin_lock);
+		return -EBUSY;
+	}
 	/* Fast path 1: O(1) hit in aligned 2 MiB coalesced IOMMU run cache */
 	hlist_for_each_entry(re, &m->run_ht[rbkt], hnode) {
 		if (re->iova == base2m && re->npages == 512u) {
@@ -1083,8 +1126,12 @@ static int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 
 	/* Slow path A: lazily pin and IOMMU-coalesce the enclosing aligned 2 MiB
 	 * guest RAM block via dma_map_sgtable so AMD-Vi/VT-d installs a single
-	 * contiguous ascending 2 MiB IOVA (and 2 MiB IOMMU hugepage on THP RAM). */
-	{
+	 * contiguous ascending 2 MiB IOVA (and 2 MiB IOMMU hugepage on THP RAM).
+	 * Skip 2 MiB coalescing if the enclosing 2 MiB block overlaps an active
+	 * VFIO unmap invalidation window (fall through to 4 KiB pin, Astra R8 #10). */
+	if (!(m->unmap_inval_active &&
+	      mdev_interval_overlaps(base2m, base2m + (2ULL << 20),
+				     m->unmap_inval_lo, m->unmap_inval_hi))) {
 		struct page **pages = kmalloc_array(512u, sizeof(struct page *), GFP_KERNEL);
 		u32 pinned = 0;
 
@@ -2301,8 +2348,9 @@ static int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 		}
 	}
 	/* Publish Preparing channels to Active only after inst_base protection,
-	 * mirror install, and MMU flush all succeeded (Verus submission contract). */
-	if (ret == 0 && !m->mmu_flush_pending) {
+	 * mirror install, MMU flush, and any pending post-CE overlay-detach
+	 * reconciliation have all succeeded (Verus submission contract & Astra R8 #8). */
+	if (ret == 0 && !m->mmu_flush_pending && m->ce_reconcile_pending == 0u) {
 		for (i = 0; i < ARRAY_SIZE(m->chans); i++) {
 			struct vgpu_guest_chan *ch = &m->chans[i];
 			if (!ch->active)
@@ -2319,8 +2367,9 @@ static int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 }
 
 /* Walk a channel's own GMMU v2 VAS (from NV_RAMIN_PAGE_DIR_BASE at inst+0x200).
- * Snapshots guest_pdb under pdb_lock and validates a SINGLE common va_tlb_gen
- * across the entire root-to-leaf walk, retrying from the root on change (Astra R7 #3). */
+ * Snapshots guest_pdb + pdb_epoch under pdb_lock, publishes pd3_cache ONLY under
+ * pdb_lock when (pdb_epoch, va_tlb_gen) still match, and validates ONE common
+ * va_tlb_gen across the entire root-to-leaf walk (Astra R7/R8 #3). */
 static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			       u64 va, u64 *out_pa, bool *out_sys)
 {
@@ -2333,20 +2382,28 @@ static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *c
 		u32 pdb[2] = { 0, 0 };
 		u64 inst_base, pdb_pa, pd3e = 0;
 		bool inst_is_sys, guest_pdb_valid, pdb_sys;
-		u32 target, idx, gen;
+		bool pd3_cached = false;
+		u32 target, idx, gen, snap_pdb_epoch;
 		unsigned long pflags;
 		bool gen_changed = false;
 		int wrc;
 
-		/* Sample one common generation BEFORE reading PDB/PD3/lower levels (Astra R7 #3). */
+		/* Sample one common generation BEFORE reading PDB/PD3/lower levels (Astra R7/R8 #3). */
 		gen = (u32)atomic_read(&m->va_tlb_gen);
+		idx = (u32)((va >> 47) & 3ULL);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		inst_base = ch->inst_base;
 		inst_is_sys = ch->inst_is_sys;
 		guest_pdb_valid = ch->guest_pdb_valid;
+		snap_pdb_epoch = ch->pdb_epoch;
 		if (guest_pdb_valid) {
 			pdb[0] = get_unaligned_le32(ch->guest_pdb + 0);
 			pdb[1] = get_unaligned_le32(ch->guest_pdb + 4);
+		}
+		if (ch->pd3_cache_gen == gen && ch->pd3_cache_pdb_epoch == snap_pdb_epoch &&
+		    ch->pd3_cache[idx]) {
+			pd3e = ch->pd3_cache[idx];
+			pd3_cached = true;
 		}
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 
@@ -2379,10 +2436,7 @@ static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *c
 			}
 		}
 
-		idx = (u32)((va >> 47) & 3ULL);
-		if (!pdb_sys && ch->pd3_cache_gen == gen && ch->pd3_cache[idx]) {
-			pd3e = ch->pd3_cache[idx];
-		} else {
+		if (pdb_sys || !pd3_cached) {
 			u64 g_pd3[4] = { 0, 0, 0, 0 };
 			int rrc;
 			if (!pdb_sys) {
@@ -2393,10 +2447,18 @@ static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *c
 			if (rrc)
 				return (rrc < 0 && rrc != -ENOENT) ? rrc : -EIO;
 			if (!pdb_sys) {
-				if ((u32)atomic_read(&m->va_tlb_gen) != gen)
+				bool root_same;
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				root_same = (ch->pdb_epoch == snap_pdb_epoch &&
+					     (u32)atomic_read(&m->va_tlb_gen) == gen);
+				if (root_same) {
+					memcpy(ch->pd3_cache, g_pd3, sizeof(g_pd3));
+					ch->pd3_cache_gen = gen;
+					ch->pd3_cache_pdb_epoch = snap_pdb_epoch;
+				}
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				if (!root_same)
 					continue;
-				memcpy(ch->pd3_cache, g_pd3, sizeof(g_pd3));
-				ch->pd3_cache_gen = gen;
 			}
 			pd3e = g_pd3[idx];
 		}
@@ -2413,6 +2475,15 @@ static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *c
 					     false, gen, out_pa, out_sys, &gen_changed);
 		if (gen_changed)
 			continue;
+		/* Verify authoritative PDB epoch did not change during the lower walk (Astra R8 #3). */
+		{
+			bool epoch_same;
+			spin_lock_irqsave(&m->pdb_lock, pflags);
+			epoch_same = (ch->pdb_epoch == snap_pdb_epoch);
+			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			if (!epoch_same)
+				continue;
+		}
 		return wrc;
 	}
 	return -EAGAIN;
@@ -2465,7 +2536,6 @@ static int mdev_ce_rw_va(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 {
 	u8 *p = buf;
 	size_t done = 0;
-	u64 bar2_pd3e = READ_ONCE(m->bar2_pd3e);
 
 	while (done < len) {
 		u64 cur = va + done;
@@ -2475,14 +2545,14 @@ static int mdev_ce_rw_va(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		int rc;
 
 		/* Permit fallback ONLY on confirmed absent mapping (-ENOENT); propagate
-		 * -EAGAIN, -EIO, or any table-read failure immediately (Astra R4 #3). */
+		 * -EAGAIN, -EIO, or any table-read failure immediately (Astra R4/R8 #3). */
 		int wrc = ch ? mdev_chan_gmmu_walk(m, ch, cur, &pa, &is_sys) : -ENOENT;
 		if (wrc != 0 && wrc != -ENOENT)
 			return wrc;
 		if (wrc == 0) {
 			rc = mdev_guest_mem_rw(m, pa, is_sys, p + done, chunk, write);
 		} else {
-			int brc = bar2_pd3e ? mdev_gmmu_v2_walk(m, bar2_pd3e, cur, true, &pa, &is_sys) : -ENOENT;
+			int brc = mdev_bar_gmmu_walk(m, true, cur, &pa, &is_sys);
 			if (brc != 0 && brc != -ENOENT)
 				return brc;
 			if (brc == 0) {
@@ -3885,10 +3955,35 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&g_golden_lock);
 	}
+	if (fn_num == RPC_FN_GSP_RM_ALLOC) {
+		mutex_lock(&m->pin_lock);
+		/* Cancel overlapping unsubmitted ALLOC BEFORE firmware ever sees its pins (Astra R8 #10). */
+		if (m->rpc_alloc_canceled ||
+		    (m->unmap_inval_active &&
+		     mdev_rpc_alloc_overlaps_locked(m, m->unmap_inval_lo, m->unmap_inval_hi))) {
+			mutex_unlock(&m->pin_lock);
+			return -EBUSY;
+		}
+		if (tx_len >= 12u) {
+			m->rpc_alloc_host_hc = get_unaligned_le32(tx + 0u);
+			m->rpc_alloc_hp = get_unaligned_le32(tx + 4u);
+			m->rpc_alloc_ho = get_unaligned_le32(tx + 8u);
+		}
+		m->rpc_alloc_submitted = true;
+		m->rpc_alloc_committed = false;
+		m->rpc_alloc_definitely_rejected = false;
+		mutex_unlock(&m->pin_lock);
+	}
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
 	if (rc != VGPU_OK) {
 		pr_warn("vgpu_rs[vm%u]: RPC fn=%u host_rpc rc=%d\n", m->vm_id, fn_num, rc);
 		return rc;
+	}
+	if (fn_num == RPC_FN_GSP_RM_ALLOC &&
+	    (res != 0u || (rlen >= 20u && get_unaligned_le32(rsp + 16u) != 0u))) {
+		mutex_lock(&m->pin_lock);
+		m->rpc_alloc_definitely_rejected = true;
+		mutex_unlock(&m->pin_lock);
 	}
 	*out_rpc_res = res;
 	*out_rsp_len = rlen;
@@ -3971,17 +4066,17 @@ static void mdev_rpc_update_bar_pde_cb(void *vctx, uint32_t bar_type, uint64_t e
 	}
 }
 
-static void mdev_rpc_unload_guest_cb(void *vctx)
+static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 {
 	struct vgpu_rs_mdev *m = vctx;
 
 	pr_info("vgpu_rs[vm%u]: RPC #%llu fn=47 (UNLOADING_GUEST_DRIVER) -> checked quiesce & teardown\n",
 		m->vm_id, m->rpc_count);
 	/* Route RPC 47 through the full checked admission-close/drain/free/unpin
-	 * barrier and reopen admission ONLY after BAR1/TSG/fence cleanup finishes
-	 * (Astra R7 #4). */
+	 * barrier, propagate failure status to Rust/guest, and reopen admission
+	 * ONLY after BAR1/TSG/fence cleanup finishes (Astra R7/R8 #4). */
 	if (!mdev_quiesce_and_unpin(m, false))
-		return;
+		return 0u;
 	WRITE_ONCE(m->bar1_revoked, true);
 	WRITE_ONCE(m->bar1_pd3e, 0);
 	WRITE_ONCE(m->bar2_pd3e, 0);
@@ -3993,6 +4088,7 @@ static void mdev_rpc_unload_guest_cb(void *vctx)
 	memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 	mutex_unlock(&m->chan_lock);
 	mdev_restart_admission_after_reset(m);
+	return 1u;
 }
 
 static uint32_t mdev_rpc_alloc_root_has_slot_cb(void *vctx)
@@ -4124,8 +4220,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->active = true;
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
-			 * under chan_lock, so clear rpc_alloc_inflight under pin_lock. */
+			 * under chan_lock, so mark committed and clear rpc_alloc_inflight under pin_lock. */
 			mutex_lock(&m->pin_lock);
+			m->rpc_alloc_committed = true;
 			m->rpc_alloc_inflight = false;
 			mutex_unlock(&m->pin_lock);
 			bound_ch = ch;
@@ -4975,8 +5072,14 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	}
 	if (fn == RPC_FN_GSP_RM_ALLOC) {
 		mutex_lock(&m->pin_lock);
-		m->rpc_alloc_pin_cnt = 0u;
-		m->rpc_alloc_pin_ovf = false;
+		if (!m->rpc_alloc_untracked) {
+			m->rpc_alloc_pin_cnt = 0u;
+			m->rpc_alloc_pin_ovf = false;
+		}
+		m->rpc_alloc_canceled = false;
+		m->rpc_alloc_submitted = false;
+		m->rpc_alloc_committed = false;
+		m->rpc_alloc_definitely_rejected = false;
 		m->rpc_alloc_inflight = true;
 		mutex_unlock(&m->pin_lock);
 	}
@@ -4986,8 +5089,18 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
 	if (fn == RPC_FN_GSP_RM_ALLOC) {
 		mutex_lock(&m->pin_lock);
+		/* If firmware received pinned descriptors and outcome is neither
+		 * committed nor definitely rejected (transport err or malformed short
+		 * success reply), retain a recoverable ownership record until confirmed
+		 * FREE or hardware-backed VM escalation (Astra R8 #10). */
+		if (m->rpc_alloc_submitted && !m->rpc_alloc_committed &&
+		    !m->rpc_alloc_definitely_rejected &&
+		    (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf))
+			m->rpc_alloc_untracked = true;
 		m->rpc_alloc_inflight = false;
+		m->rpc_alloc_submitted = false;
 		mutex_unlock(&m->pin_lock);
+		wake_up_all(&m->alloc_wq);
 	}
 }
 
@@ -5012,6 +5125,11 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		u32 elem_count, fn = 0, res = 0, rpc_seq = 0, i;
 		size_t payload_len = 0, total_bytes;
 		int rc;
+
+		/* Stop consuming queued commands immediately if an earlier command
+		 * quarantined or closed the VM (Astra R8 #4). */
+		if (!READ_ONCE(m->queue_linked) || !mdev_rpc_dispatch_allowed(m))
+			return;
 
 		if (guest_q_rw(m, off0, m->rpc_req_buf, GSPRM_ELEM_SIZE, false))
 			return;
@@ -5495,7 +5613,9 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					any_protected = true;
 					if (memcmp(old_pdb, ch->guest_pdb, sizeof(old_pdb)) != 0) {
 						ch->mirror_installed = false;
+						ch->pdb_epoch++;
 						ch->pd3_cache_gen = 0;
+						atomic_inc(&m->va_tlb_gen);
 					}
 					ch->guest_pdb_valid = true;
 					atomic_set(&m->pt_vram_dirty, 1);
@@ -5634,15 +5754,17 @@ static int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
 	struct vgpu_gmmu_walk_cb_ctx wctx = { .m = m, .bloom = bloom, .read_err = 0 };
 
 	*out_gen_changed = false;
-	if (!pd3e || (pd3e & 1ULL) || (va >> 47))
-		return -ENOENT;
-
-	/* Unified software VA->PA TLB fast path bound strictly to caller's `gen` (Astra R7 #3). */
+	/* Validate caller's common generation BEFORE returning any mapping-dependent
+	 * hit or miss, including invalid/stale PD3E (Astra R8 #3). */
 	spin_lock_irqsave(&m->va_tlb_lock, tflags);
 	if ((u32)atomic_read(gen_ptr) != gen) {
 		spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
 		*out_gen_changed = true;
 		return -EAGAIN;
+	}
+	if (!pd3e || (pd3e & 1ULL) || (va >> 47)) {
+		spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+		return -ENOENT;
 	}
 	if (m->va_tlb[tlb_idx].is_bar == is_bar &&
 	    m->va_tlb[tlb_idx].gen == gen &&
@@ -5679,44 +5801,45 @@ static int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
 		return -ENOENT;
 	}
 
+	/* Unconditionally validate caller's common generation on EVERY successful walk
+	 * (including mixed VID/SYS walks); keep `all_pt_vid` solely for TLB cache insertion
+	 * (Astra R8 #3). */
+	spin_lock_irqsave(&m->va_tlb_lock, tflags);
+	if ((u32)atomic_read(gen_ptr) != gen) {
+		spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+		*out_gen_changed = true;
+		return -EAGAIN;
+	}
 	if (wres.all_pt_vid) {
-		spin_lock_irqsave(&m->va_tlb_lock, tflags);
-		if ((u32)atomic_read(gen_ptr) != gen) {
-			spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
-			*out_gen_changed = true;
-			return -EAGAIN;
-		}
 		m->va_tlb[tlb_idx].pd3e = pd3e;
 		m->va_tlb[tlb_idx].va_pg = va_pg;
 		m->va_tlb[tlb_idx].pa_pg = wres.pa_pg;
 		m->va_tlb[tlb_idx].is_sys = (wres.is_sys != 0u);
 		m->va_tlb[tlb_idx].is_bar = is_bar;
 		m->va_tlb[tlb_idx].gen = gen;
-		spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
 	}
+	spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
 	*out_sys = (wres.is_sys != 0u);
 	*out_pa = wres.pa_pg + (va & 0xfffULL);
 	return 0;
 }
 
-static int mdev_gmmu_v2_walk(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
-			     bool is_bar, u64 *out_pa, bool *out_sys)
+/* BAR1/BAR2 GMMU walk: resnapshots BOTH bar_tlb_gen and the live BAR root PD3E
+ * on every retry attempt (Astra R8 #3). */
+static int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
+			      u64 *out_pa, bool *out_sys)
 {
-	atomic_t *gen_ptr = is_bar ? &m->bar_tlb_gen : &m->va_tlb_gen;
 	u32 attempt;
 
-	if (!pd3e || (pd3e & 1ULL) || (va >> 47))
-		return -ENOENT;
-
 	for (attempt = 0; attempt < 4u; attempt++) {
-		u32 gen = (u32)atomic_read(gen_ptr);
+		u32 gen = (u32)atomic_read(&m->bar_tlb_gen);
+		u64 pd3e = is_bar2 ? READ_ONCE(m->bar2_pd3e) : READ_ONCE(m->bar1_pd3e);
 		bool gen_changed = false;
-		int rc = mdev_gmmu_v2_walk_once(m, pd3e, va, is_bar, gen,
+		int rc = mdev_gmmu_v2_walk_once(m, pd3e, va, true, gen,
 						out_pa, out_sys, &gen_changed);
 		if (!gen_changed)
 			return rc;
 	}
-	/* Never return a stale PA after retry exhaustion (Astra Round-2 #3). */
 	return -EAGAIN;
 }
 
@@ -5969,6 +6092,12 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						   m->vm_id, act.arg_u32);
 				goto doorbell_out;
 			}
+			/* Wait for any in-flight post-CE overlay-detach reconciliation before
+			 * preliminary VAS sync so siblings sharing a VAS never see stale overlays (Astra R8 #8). */
+			if (READ_ONCE(m->ce_reconcile_pending) != 0u)
+				wait_event_timeout(m->reconcile_wq,
+						   READ_ONCE(m->ce_reconcile_pending) == 0u,
+						   msecs_to_jiffies(2000));
 			mdev_mark_bar1_mapped_pts_dirty(m);
 			if (mdev_sync_all_vas(m) != 0) {
 				pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (MMU invalidate timeout)\n",
@@ -6210,8 +6339,9 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 									tk.pre_sync_ok = 1u;
 									tk.vm_quarantined = vm_blocked ? 1u : 0u;
 									/* Commit pushbuffer writebacks (with atomic orig_pb rollback)
-									 * BEFORE advancing Rust commit_doorbell (Astra R3 #10). */
+									 * BEFORE advancing Rust commit_doorbell (Astra R3 #10 & R8 #8). */
 									if (!vm_blocked &&
+									    m->ce_reconcile_pending == 0u &&
 									    ch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
 									    ch->submit.incarnation == tk.incarnation &&
 									    tk.seq > ch->submit.last_committed_seq &&
@@ -6346,6 +6476,10 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						}
 						mutex_unlock(&m->pt_lock);
 					}
+					if (READ_ONCE(m->ce_reconcile_pending) != 0u)
+						wait_event_timeout(m->reconcile_wq,
+								   READ_ONCE(m->ce_reconcile_pending) == 0u,
+								   msecs_to_jiffies(2000));
 					pre_rc = mdev_sync_all_vas(m);
 
 					mutex_lock(&m->chan_lock);
@@ -6364,6 +6498,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						pre_ticket.pre_sync_ok = (pre_rc == 0) ? 1u : 0u;
 						pre_ticket.vm_quarantined = vm_blocked ? 1u : 0u;
 						if (owns_pending && !canceled && !vm_blocked && pre_rc == 0 &&
+						    m->ce_reconcile_pending == 0u &&
 						    pch->work_token == host_tok &&
 						    pch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
 						    pch->submit.incarnation == pre_ticket.incarnation &&
@@ -6512,7 +6647,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 					{
 						u32 j;
 						bool fully_done = (gp_done && sem_done);
-						u64 detach_ov = 0ULL;
+						bool need_reconcile = false;
 						/* Wait for async CE DMA writes to flush to VRAM when no WFI semaphore
 						 * verified completion (prevents premature PRAMIN readback of stale zero PTEs). */
 						if (fully_done && (!wait_sem_valid || tries <= 2u))
@@ -6520,7 +6655,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						mutex_lock(&m->chan_lock);
 						/* Single-owner handoff shared with mdev_drain_inflight_ce_pt:
 						 * only act if ce_dirty_state is still armed for this exact
-						 * (incarnation, seq, put) (Astra R2 #9 & R7 #8). */
+						 * (incarnation, seq, put) (Astra R2 #9 & R7/R8 #8). */
 						if (m->chans[wait_ci].active &&
 						    m->chans[wait_ci].ce_dirty_state != 0u &&
 						    m->chans[wait_ci].submit.incarnation == wait_incarnation &&
@@ -6562,8 +6697,18 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 								mdev_bar1_mark_dirty(m);
 							}
 							if (!keep_dirty) {
-								if (fully_done)
-									detach_ov = owned_ov;
+								/* Detach overlay under chan_lock -> pt_lock AND advance
+								 * ce_reconcile_pending + mirror_epoch BEFORE clearing dirty
+								 * state / unlocking chan_lock so no concurrent doorbell on
+								 * any channel sharing this VAS can commit against a stale
+								 * overlay-backed mirror (Astra R8 #8). */
+								if (fully_done && (owned_ov || wait_ce_unapplied_pt)) {
+									if (owned_ov)
+										mdev_detach_ce_pre_overlays(m, owned_ov);
+									m->ce_reconcile_pending++;
+									m->mirror_epoch++;
+									need_reconcile = true;
+								}
 								ch->ce_dirty_overlay_seq = 0ULL;
 								ch->ce_dirty_state = 0u;
 								ch->ce_sem_valid = false;
@@ -6573,19 +6718,33 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 							}
 						}
 						mutex_unlock(&m->chan_lock);
-						if (detach_ov)
-							mdev_detach_ce_pre_overlays(m, detach_ov);
-						if (fully_done && wait_ce_unapplied_pt) {
+						if (need_reconcile) {
 							int rec_rc = mdev_sync_all_vas(m);
+							mutex_lock(&m->chan_lock);
 							if (rec_rc != 0) {
-								mutex_lock(&m->chan_lock);
 								if (m->rel_fsm)
 									(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 								m->teardown_quarantined = true;
-								mutex_unlock(&m->chan_lock);
 								pr_err("vgpu_rs[vm%u]: post-CE VAS reconciliation failed rc=%d — quarantining\n",
 								       m->vm_id, rec_rc);
 							}
+							if (m->ce_reconcile_pending > 0u)
+								m->ce_reconcile_pending--;
+							if (m->ce_reconcile_pending == 0u) {
+								if (rec_rc == 0 && !m->mmu_flush_pending &&
+								    !m->teardown_quarantined) {
+									u32 ri;
+									for (ri = 0; ri < ARRAY_SIZE(m->chans); ri++) {
+										struct vgpu_guest_chan *rch = &m->chans[ri];
+										if (rch->active &&
+										    rch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE)
+											(void)vgpu_chan_submit_note_flushed(&rch->submit,
+															    m->mirror_epoch);
+									}
+								}
+								wake_up_all(&m->reconcile_wq);
+							}
+							mutex_unlock(&m->chan_lock);
 						}
 					}
 				}
@@ -7451,24 +7610,27 @@ static int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
 }
 
 /* Translate a BAR1 or BAR3 (BAR2) guest MMIO read/write through its GMMU v2
- * page table, splitting at 4 KiB boundaries (Astra #21). */
-static void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, u64 pd3e, u64 off,
+ * page table, resnapshotting the live BAR root on retry (Astra #21 & R8 #3). */
+static void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
-				 bool flat_fb_fallback,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt)
 {
 	size_t done = 0;
 	u64 t0 = ktime_get_ns();
 
+	if (is_bar1)
+		(void)mdev_ensure_bar1_pd3e(m);
+
 	while (done < count) {
 		u64 cur = off + done;
 		size_t chunk = min_t(size_t, count - done, 0x1000u - (size_t)(cur & 0xfffu));
-		if (pd3e) {
+		u64 root_pd3e = is_bar1 ? READ_ONCE(m->bar1_pd3e) : READ_ONCE(m->bar2_pd3e);
+		if (root_pd3e) {
 			u64 pa = 0;
 			bool is_sys = false;
-			if (!mdev_gmmu_v2_walk(m, pd3e, cur, true, &pa, &is_sys))
+			if (!mdev_bar_gmmu_walk(m, !is_bar1, cur, &pa, &is_sys))
 				mdev_guest_mem_rw(m, pa, is_sys, (u8 *)buf + done, chunk, write);
-		} else if (flat_fb_fallback) {
+		} else if (is_bar1) {
 			mdev_guest_mem_rw(m, cur, false, (u8 *)buf + done, chunk, write);
 		}
 		done += chunk;
@@ -7508,12 +7670,10 @@ static ssize_t vgpu_vfio_read(struct vfio_device *vdev, char __user *buf,
 	if (region == VFIO_PCI_BAR1_REGION_INDEX || region == VFIO_PCI_BAR3_REGION_INDEX) {
 		bool is_bar1 = (region == VFIO_PCI_BAR1_REGION_INDEX);
 		u64 max_sz = is_bar1 ? VGPU_MDEV_BAR1_SIZE : VGPU_MDEV_BAR3_SIZE;
-		u64 pd3e;
 		if (off + count > max_sz || count > sizeof(tmp))
 			return -EINVAL;
 		memset(tmp, 0, count);
-		pd3e = is_bar1 ? mdev_ensure_bar1_pd3e(m) : READ_ONCE(m->bar2_pd3e);
-		mdev_bar_aperture_rw(m, pd3e, off, tmp, count, false, is_bar1,
+		mdev_bar_aperture_rw(m, is_bar1, off, tmp, count, false,
 				     is_bar1 ? &m->prof_bar1_ops : &m->prof_bar3_ops,
 				     is_bar1 ? &m->prof_bar1_ns : &m->prof_bar3_ns);
 		if (copy_to_user(buf, tmp, count))
@@ -7557,13 +7717,11 @@ static ssize_t vgpu_vfio_write(struct vfio_device *vdev, const char __user *buf,
 	if (region == VFIO_PCI_BAR1_REGION_INDEX || region == VFIO_PCI_BAR3_REGION_INDEX) {
 		bool is_bar1 = (region == VFIO_PCI_BAR1_REGION_INDEX);
 		u64 max_sz = is_bar1 ? VGPU_MDEV_BAR1_SIZE : VGPU_MDEV_BAR3_SIZE;
-		u64 pd3e;
 		if (off + count > max_sz || count > sizeof(tmp))
 			return -EINVAL;
 		if (copy_from_user(tmp, buf, count))
 			return -EFAULT;
-		pd3e = is_bar1 ? mdev_ensure_bar1_pd3e(m) : READ_ONCE(m->bar2_pd3e);
-		mdev_bar_aperture_rw(m, pd3e, off, tmp, count, true, is_bar1,
+		mdev_bar_aperture_rw(m, is_bar1, off, tmp, count, true,
 				     is_bar1 ? &m->prof_bar1_ops : &m->prof_bar3_ops,
 				     is_bar1 ? &m->prof_bar1_ns : &m->prof_bar3_ns);
 		*ppos += count;
@@ -7823,6 +7981,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	struct vgpu_pt_node *pt;
 	u64 end, rel_lo, rel_hi;
 	bool has_overlap = false;
+	bool alloc_submitted = false;
+	bool need_vm_escalate = false;
 
 	if (!length || iova + length < iova)
 		return;
@@ -7835,11 +7995,17 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	 * mdev_sync_all_vas nor an in-flight physical CE DMA can access unpinned
 	 * pages (Astra T3 #9, #10).
 	 *
-	 * Compute the FULL contiguous release envelope [rel_lo .. rel_hi) covering
-	 * every single page AND every coalesced 2 MiB run_list entry that overlaps
-	 * [iova .. end) BEFORE selecting channels to preempt/free so a channel
-	 * referencing another page of a released 2 MiB run can never survive with
-	 * stale physical DMA addresses (Astra R6 #10). */
+	 * VFIO type1 contract (Linux 7.0 vfio_iommu_type1.c:1432-1441):
+	 *   1. Mark the invalidating range [rel_lo .. rel_hi) under pin_lock BEFORE
+	 *      admitting more pins and cancel any overlapping unsubmitted ALLOC.
+	 *   2. If an ALLOC is already submitted to GSP-RM, drop locks cleanly and wait
+	 *      for host_raw_rpc + ownership publication/resolution (zero VFIO deadlock).
+	 *   3. Stop overlapping channels via PREEMPT+FREE; if per-channel stop or
+	 *      untracked ALLOC cleanup fails, escalate to hardware-backed VM isolation
+	 *      (quarantine + guest_free_all_root_clients + BAR1/PT wipe + MMU flush).
+	 *   4. ALWAYS revoke IOMMU DMA mappings (dma_unmap_*) and release external
+	 *      VFIO pins (vfio_unpin_pages) before returning so type1 never hits
+	 *      BUG_ON(++retries > 10) (Astra R8 #10). */
 	mutex_lock(&m->chan_lock);
 	mutex_lock(&m->pin_lock);
 	list_for_each_entry(pe, &m->pin_list, lnode) {
@@ -7862,12 +8028,67 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				rel_hi = r_end;
 		}
 	}
-	if (has_overlap && mdev_rpc_alloc_overlaps_locked(m, rel_lo, rel_hi))
-		m->teardown_quarantined = true;
-	mutex_unlock(&m->pin_lock);
 	if (!has_overlap) {
+		mutex_unlock(&m->pin_lock);
 		mutex_unlock(&m->chan_lock);
 		return;
+	}
+	m->unmap_inval_lo = rel_lo;
+	m->unmap_inval_hi = rel_hi;
+	m->unmap_inval_active = true;
+	/* Cancel any overlapping ALLOC not yet submitted to firmware; wait for one
+	 * that is already submitted to GSP-RM (Astra R8 #10). */
+	if (m->rpc_alloc_inflight && !m->rpc_alloc_submitted &&
+	    mdev_rpc_alloc_overlaps_locked(m, rel_lo, rel_hi))
+		m->rpc_alloc_canceled = true;
+	alloc_submitted = m->rpc_alloc_submitted;
+	mutex_unlock(&m->pin_lock);
+
+	if (alloc_submitted) {
+		mutex_unlock(&m->chan_lock);
+		if (wait_event_timeout(m->alloc_wq,
+				       !READ_ONCE(m->rpc_alloc_submitted),
+				       msecs_to_jiffies(5000)) == 0)
+			need_vm_escalate = true;
+		mutex_lock(&m->chan_lock);
+	}
+
+	/* Resolve any ambiguously completed ALLOC (transport err / malformed short reply)
+	 * whose pins overlap [rel_lo .. rel_hi) via explicit host FREE or VM escalation. */
+	{
+		bool untracked_ov = false;
+		u32 u_hc = 0, u_hp = 0, u_ho = 0;
+
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_alloc_untracked) {
+			if (m->rpc_alloc_pin_ovf) {
+				untracked_ov = true;
+			} else {
+				u32 uk;
+				for (uk = 0; uk < m->rpc_alloc_pin_cnt; uk++) {
+					if (mdev_interval_overlaps(m->rpc_alloc_pin_lo[uk],
+								   m->rpc_alloc_pin_hi[uk],
+								   rel_lo, rel_hi)) {
+						untracked_ov = true;
+						break;
+					}
+				}
+			}
+			u_hc = m->rpc_alloc_host_hc;
+			u_hp = m->rpc_alloc_hp;
+			u_ho = m->rpc_alloc_ho;
+		}
+		mutex_unlock(&m->pin_lock);
+		if (untracked_ov) {
+			if (u_hc && u_ho &&
+			    vgpu_rs_host_free_object(d, u_hc, u_hp, u_ho) == 0) {
+				mutex_lock(&m->pin_lock);
+				m->rpc_alloc_untracked = false;
+				mutex_unlock(&m->pin_lock);
+			} else {
+				need_vm_escalate = true;
+			}
+		}
 	}
 	{
 		u32 ci;
@@ -7887,9 +8108,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		if (m->fence_q)
 			(void)mdev_retire_completed_fences_locked(m);
 
-		/* Scope unretired-CE quarantine strictly to channels whose tracked
-		 * physical-SYS DMA pins or sysmem control buffers overlap the actual
-		 * released envelope [rel_lo .. rel_hi) (Astra R6 #10). */
+		/* Scope unretired-CE escalation strictly to channels whose tracked
+		 * physical-SYS DMA pins or sysmem control buffers overlap [rel_lo..rel_hi). */
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].active && m->chans[ci].ce_dirty_state != 0u &&
 			    mdev_chan_overlaps_unmap(&m->chans[ci], rel_lo, rel_hi)) {
@@ -7910,15 +8130,15 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			}
 		}
 		if (pending_overlap_ce) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) has unretired overlapping CE fences — quarantining pins\n",
+			pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) has unretired overlapping CE fences — escalating to VM root teardown\n",
 					    m->vm_id, rel_lo, rel_hi);
-			m->teardown_quarantined = true;
+			need_vm_escalate = true;
 		}
 		/* Never accept guest-memory GP_GET as proof physical DMA finished:
 		 * require host-owned GSP-RM synchronous TSG preemption + permanent free
 		 * for EVERY active channel (CE or non-CE) referencing [rel_lo..rel_hi),
-		 * else quarantine pins (Astra R2/R4/R6 #10). */
-		for (ci = 0; ci < ARRAY_SIZE(m->chans) && !m->teardown_quarantined; ci++) {
+		 * else escalate to VM-wide root teardown + quarantine (Astra R2/R4/R6/R8 #10). */
+		for (ci = 0; ci < ARRAY_SIZE(m->chans) && !need_vm_escalate && !m->teardown_quarantined; ci++) {
 			struct vgpu_guest_chan *ch = &m->chans[ci];
 			u32 host_hc = 0, host_cls = 0, ti;
 			bool is_tsg = false;
@@ -7942,12 +8162,6 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				}
 			}
 			if (host_hc && is_tsg) {
-				/* Exact NVIDIA 570.144 NVA06C_CTRL_PREEMPT_PARAMS layout (8 bytes,
-				 * ctrla06c.h:157-189, Astra Round-3 #10):
-				 *   offset 0: NvBool bWait (u8 = 1)
-				 *   offset 1: NvBool bManualTimeout (u8 = 1)
-				 *   offset 2..3: padding (0)
-				 *   offset 4: NvU32 timeoutUs (500000) */
 				u8 req[32];
 				u8 rsp[64];
 				u32 rpc_res = 0;
@@ -7969,10 +8183,6 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 							   &rpc_res, rsp, sizeof(rsp), &rsp_len);
 				if (prc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u &&
 				    get_unaligned_le32(rsp + 12) == 0u) {
-					/* Preemption alone only suspends the TSG; permanently free
-					 * the channel in GSP-RM and deactivate it locally so a
-					 * preempted context can NEVER resume against released host
-					 * pins (zero trust in guest USERD, Astra R4 #10). */
 					int frc = vgpu_rs_host_free_object(d, host_hc, ch->hp, ch->ho);
 					if (frc == 0) {
 						unsigned long pflags;
@@ -7996,12 +8206,6 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						ch->active = false;
 						ch->inst_base = 0;
 						spin_unlock_irqrestore(&m->pdb_lock, pflags);
-						/* Surface explicit recoverable channel-loss notification via
-						 * exact NVIDIA 570.144 NvNotification layout (nvgputypes.h:41-58):
-						 *   [0..7]:  timeStamp (0)
-						 *   [8..11]: info32 = 31 (RC_FIFO_ERROR_MMU_ERR_FLT)
-						 *   [12..13]: info16 = 0
-						 *   [14..15]: status = 0xffff (published LAST after wmb(), Astra R6 #10) */
 						if (errn_base &&
 						    (!errn_sys || !mdev_page_range_overlaps(errn_base, 0x1000ULL, rel_lo, rel_hi))) {
 							u8 rc_hdr[14];
@@ -8033,16 +8237,50 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 							m->vm_id, rel_lo, rel_hi, lost_ho, rc_notified ? 1 : 0);
 						preempt_ok = true;
 					} else {
-						pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap chan ho=0x%x host free FAILED rc=%d — quarantining pins\n",
+						pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap chan ho=0x%x host free FAILED rc=%d — escalating\n",
 								    m->vm_id, ch->ho, frc);
 					}
 				}
 			}
 			if (!preempt_ok) {
-				pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap active chan ho=0x%x unpreempted (tsg=%d) — quarantining pins\n",
+				pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap active chan ho=0x%x unpreempted (tsg=%d) — escalating\n",
 						    m->vm_id, ch->ho, is_tsg);
-				m->teardown_quarantined = true;
+				need_vm_escalate = true;
 			}
+		}
+
+		/* Hardware-backed VM-level escalation: permanently quarantine the VM
+		 * and synchronously FREE all VM root clients in GSP-RM (destroying
+		 * every channel/TSG/VAS/ambiguous ALLOC object in hardware) BEFORE
+		 * revoking IOMMU DMA mappings and returning VFIO pins (Astra R8 #10). */
+		if (need_vm_escalate || m->teardown_quarantined) {
+			bool roots_freed;
+
+			if (m->rel_fsm)
+				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+			m->teardown_quarantined = true;
+			mutex_unlock(&m->chan_lock);
+			roots_freed = guest_free_all_root_clients(m);
+			mutex_lock(&m->chan_lock);
+			if (roots_freed) {
+				mutex_lock(&m->pin_lock);
+				m->rpc_alloc_untracked = false;
+				mutex_unlock(&m->pin_lock);
+			}
+			for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+				struct vgpu_guest_chan *ch = &m->chans[ci];
+				unsigned long pflags;
+				if (!ch->active)
+					continue;
+				mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
+				(void)vgpu_chan_submit_deactivate(&ch->submit);
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				ch->active = false;
+				ch->inst_base = 0;
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			}
+			pr_warn("vgpu_rs[vm%u]: dma_unmap escalated to quarantined VM root teardown (roots_freed=%d) before IOMMU revocation & unpin\n",
+				m->vm_id, roots_freed ? 1 : 0);
 		}
 	}
 	mutex_lock(&m->pt_lock);
@@ -8074,57 +8312,22 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	wmb();
 	{
 		unsigned long bflags;
-		bool flush_ok = (!m->teardown_quarantined && mdev_flush_phys_mmu(d) == 0);
+		bool flush_ok = (mdev_flush_phys_mmu(d) == 0);
 		spin_lock_irqsave(&m->bar1_sync_lock, bflags);
 		(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
-		if (!flush_ok)
+		if (!flush_ok) {
+			if (m->rel_fsm)
+				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 			m->teardown_quarantined = true;
+		}
 	}
 	mdev_mark_pt_full_resync(m);
 
-	/* Re-verify under pin_lock that (a) no newly added run/page overlapping
-	 * [iova..end) extends outside [rel_lo..rel_hi), and (b) no in-flight
-	 * RPC_FN_GSP_RM_ALLOC holds pinned descriptors overlapping [rel_lo..rel_hi)
-	 * so VFIO can NEVER release DMA backing while firmware is using it (Astra R6/R7 #10). */
-	if (mdev_rpc_alloc_overlaps_locked(m, rel_lo, rel_hi)) {
-		pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) overlaps in-flight GSP_RM_ALLOC pins — quarantining pins\n",
-				    m->vm_id, rel_lo, rel_hi);
-		m->teardown_quarantined = true;
-	}
-	if (!m->teardown_quarantined) {
-		list_for_each_entry(pe, &m->pin_list, lnode) {
-			if (pe->iova >= iova && pe->iova < end) {
-				u64 p_end = pe->iova + PAGE_SIZE;
-				if (pe->iova < rel_lo || p_end > rel_hi) {
-					m->teardown_quarantined = true;
-					break;
-				}
-			}
-		}
-	}
-	if (!m->teardown_quarantined) {
-		list_for_each_entry(re, &m->run_list, lnode) {
-			u64 r_end = re->iova + ((u64)re->npages << 12);
-			if (re->iova < end && r_end > iova &&
-			    (re->iova < rel_lo || r_end > rel_hi)) {
-				m->teardown_quarantined = true;
-				break;
-			}
-		}
-	}
-
-	if (m->teardown_quarantined) {
-		if (m->rel_fsm)
-			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		pr_err("vgpu_rs[vm%u]: dma_unmap quarantined (TLB flush, in-flight ALLOC, or envelope check failed) — retaining pins\n",
-		       m->vm_id);
-		mutex_unlock(&m->pin_lock);
-		mutex_unlock(&m->pt_lock);
-		mutex_unlock(&m->chan_lock);
-		return;
-	}
-
+	/* ALWAYS revoke hardware IOMMU mappings (dma_unmap_*) and release VFIO
+	 * external pins (vfio_unpin_pages) for [iova..end) so Linux 7.0
+	 * vfio_iommu_type1 never loops into BUG_ON(++retries > 10) while the
+	 * IOMMU blocks any stray hardware DMA (Astra R8 #10). */
 	list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
 		if (pe->iova >= iova && pe->iova < end) {
 			hlist_del(&pe->hnode);
@@ -8155,6 +8358,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				m->run_count--;
 		}
 	}
+	m->unmap_inval_active = false;
 	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->pt_lock);
 	mutex_unlock(&m->chan_lock);
@@ -8296,6 +8500,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	}
 	init_waitqueue_head(&m->gsp_wq);
 	init_waitqueue_head(&m->doorbell_wq);
+	init_waitqueue_head(&m->alloc_wq);
+	init_waitqueue_head(&m->reconcile_wq);
 	atomic_set(&m->open_count, 0);
 	atomic_set(&m->gsp_kick, 0);
 	atomic_set(&m->reset_pending, 0);

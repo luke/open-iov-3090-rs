@@ -193,7 +193,7 @@ pub struct VgpuRpcMedOpsC {
     pub pin_contig_or_dma: Option<VgpuRpcPinContigFn>,
     pub snapshot_insts: Option<VgpuRpcSnapInstsFn>,
     pub on_update_bar_pde: Option<VgpuRpcUpdateBarPdeFn>,
-    pub on_unload_guest: Option<VgpuRpcSimpleVoidFn>,
+    pub on_unload_guest: Option<VgpuRpcSimpleBoolFn>,
     pub alloc_root_has_slot: Option<VgpuRpcSimpleBoolFn>,
     pub alloc_root_commit: Option<VgpuRpcAllocRootCommitFn>,
     pub alloc_chan_has_slot: Option<VgpuRpcSimpleBoolFn>,
@@ -228,7 +228,7 @@ struct CRpcOps {
     pin_contig_or_dma: VgpuRpcPinContigFn,
     snapshot_insts: VgpuRpcSnapInstsFn,
     on_update_bar_pde: VgpuRpcUpdateBarPdeFn,
-    on_unload_guest: VgpuRpcSimpleVoidFn,
+    on_unload_guest: VgpuRpcSimpleBoolFn,
     alloc_root_has_slot: VgpuRpcSimpleBoolFn,
     alloc_root_commit: VgpuRpcAllocRootCommitFn,
     alloc_chan_has_slot: VgpuRpcSimpleBoolFn,
@@ -327,9 +327,9 @@ impl RpcMedOps for CRpcOps {
         // SAFETY: Valid C callback.
         unsafe { (self.on_update_bar_pde)(self.ctx, bar_type, entry, shift) };
     }
-    fn on_unload_guest(&mut self) {
+    fn on_unload_guest(&mut self) -> bool {
         // SAFETY: Valid C callback.
-        unsafe { (self.on_unload_guest)(self.ctx) };
+        unsafe { (self.on_unload_guest)(self.ctx) != 0 }
     }
     fn alloc_root_has_slot(&mut self) -> bool {
         // SAFETY: Valid C callback.

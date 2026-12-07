@@ -154,8 +154,8 @@ pub trait RpcMedOps {
     /// Apply `UPDATE_BAR_PDE` (`fn = 70`) host state & hardware BAR1 sync/revoke.
     fn on_update_bar_pde(&mut self, bar_type: u32, entry: u64, shift: u64);
 
-    /// Apply `UNLOADING_GUEST_DRIVER` (`fn = 47`) teardown.
-    fn on_unload_guest(&mut self);
+    /// Apply `UNLOADING_GUEST_DRIVER` (`fn = 47`) checked teardown; returns `true` on clean completion.
+    fn on_unload_guest(&mut self) -> bool;
 
     /// Check whether per-VM root client table has a free slot.
     fn alloc_root_has_slot(&mut self) -> bool;
@@ -765,41 +765,49 @@ fn handle_rm_alloc<O: RpcMedOps>(
         if kind == AllocClassKind::Tsg && alloc_ok {
             ops.alloc_tsg_commit(hc, hp, ho);
         }
-        if kind == AllocClassKind::Channel && rsp_slice.len() >= 32 + 296 {
-            if patched_cflags {
-                let _ = wr_u32(rsp_slice, 32 + 20, saved_cflags);
+        if kind == AllocClassKind::Channel {
+            if alloc_ok && rsp_slice.len() < 32 + 296 {
+                // Reject malformed short success reply rather than forwarding success
+                // without committing channel ownership (Astra R8 #10).
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                return;
             }
-            let mut k = 0usize;
-            while k < 6 {
-                if let (Some(&rel), Some(save)) = (CHAN_DESC_OFFS.get(k), saved_descs.get(k)) {
-                    let off = 32usize.saturating_add(rel);
-                    if let Some(dp) = rsp_slice.get_mut(off..off.saturating_add(24)) {
-                        copy_bytes(dp, save);
-                    }
+            if rsp_slice.len() >= 32 + 296 {
+                if patched_cflags {
+                    let _ = wr_u32(rsp_slice, 32 + 20, saved_cflags);
                 }
-                k = k.saturating_add(1);
-            }
-            if alloc_ok {
-                let rsp_eng = rd_u32(rsp_slice, 32 + 128).unwrap_or(0);
-                let info = ChanAllocCommit {
-                    hc,
-                    hp,
-                    ho,
-                    host_hc,
-                    flags: rd_u32(rsp_slice, 32 + 20).unwrap_or(0),
-                    h_vaspace: rd_u32(rsp_slice, 32 + 28).unwrap_or(0),
-                    cid: rd_u32(rsp_slice, 32 + 132).unwrap_or(0),
-                    gp_offset: rd_u64(rsp_slice, 32 + 8).unwrap_or(0),
-                    gp_entries: rd_u32(rsp_slice, 32 + 16).unwrap_or(0),
-                    eng_type: if rsp_eng != 0 { rsp_eng } else { saved_eng_type },
-                    inst_base: saved_descs.first().and_then(|d| rd_u64(d, 0)).unwrap_or(0),
-                    inst_is_sys: saved_descs.first().and_then(|d| rd_u32(d, 16)) == Some(1),
-                    errn_base: saved_descs.get(4).and_then(|d| rd_u64(d, 0)).unwrap_or(0),
-                    errn_is_sys: saved_descs.get(4).and_then(|d| rd_u32(d, 16)) == Some(1),
-                    userd_base: saved_descs.get(1).and_then(|d| rd_u64(d, 0)).unwrap_or(0),
-                    userd_is_sys: saved_descs.get(1).and_then(|d| rd_u32(d, 16)) == Some(1),
-                };
-                ops.alloc_chan_commit(&info);
+                let mut k = 0usize;
+                while k < 6 {
+                    if let (Some(&rel), Some(save)) = (CHAN_DESC_OFFS.get(k), saved_descs.get(k)) {
+                        let off = 32usize.saturating_add(rel);
+                        if let Some(dp) = rsp_slice.get_mut(off..off.saturating_add(24)) {
+                            copy_bytes(dp, save);
+                        }
+                    }
+                    k = k.saturating_add(1);
+                }
+                if alloc_ok {
+                    let rsp_eng = rd_u32(rsp_slice, 32 + 128).unwrap_or(0);
+                    let info = ChanAllocCommit {
+                        hc,
+                        hp,
+                        ho,
+                        host_hc,
+                        flags: rd_u32(rsp_slice, 32 + 20).unwrap_or(0),
+                        h_vaspace: rd_u32(rsp_slice, 32 + 28).unwrap_or(0),
+                        cid: rd_u32(rsp_slice, 32 + 132).unwrap_or(0),
+                        gp_offset: rd_u64(rsp_slice, 32 + 8).unwrap_or(0),
+                        gp_entries: rd_u32(rsp_slice, 32 + 16).unwrap_or(0),
+                        eng_type: if rsp_eng != 0 { rsp_eng } else { saved_eng_type },
+                        inst_base: saved_descs.first().and_then(|d| rd_u64(d, 0)).unwrap_or(0),
+                        inst_is_sys: saved_descs.first().and_then(|d| rd_u32(d, 16)) == Some(1),
+                        errn_base: saved_descs.get(4).and_then(|d| rd_u64(d, 0)).unwrap_or(0),
+                        errn_is_sys: saved_descs.get(4).and_then(|d| rd_u32(d, 16)) == Some(1),
+                        userd_base: saved_descs.get(1).and_then(|d| rd_u64(d, 0)).unwrap_or(0),
+                        userd_is_sys: saved_descs.get(1).and_then(|d| rd_u32(d, 16)) == Some(1),
+                    };
+                    ops.alloc_chan_commit(&info);
+                }
             }
         }
     }
@@ -1858,8 +1866,9 @@ pub fn mdev_handle_rpc_v1<O: RpcMedOps>(
             ops.post_reply(fn_num, 0, rpc_seq, req);
         }
         RPC_FN_UNLOAD_GUEST => {
-            ops.on_unload_guest();
-            ops.post_reply(fn_num, 0, rpc_seq, req);
+            // Propagate checked teardown/drain status to the guest (Astra R8 #4).
+            let res = if ops.on_unload_guest() { 0 } else { NV_ERR_GENERIC };
+            ops.post_reply(fn_num, res, rpc_seq, req);
         }
         RPC_FN_GET_GSP_STATIC_INFO => {
             handle_static_info(cfg, ops, rpc_seq, req, rsp);
@@ -1988,7 +1997,7 @@ mod tests {
             }
         }
         fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
-        fn on_unload_guest(&mut self) {}
+        fn on_unload_guest(&mut self) -> bool { true }
         fn alloc_root_has_slot(&mut self) -> bool {
             true
         }
@@ -2186,7 +2195,7 @@ mod tests {
             0
         }
         fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
-        fn on_unload_guest(&mut self) {}
+        fn on_unload_guest(&mut self) -> bool { true }
         fn alloc_root_has_slot(&mut self) -> bool {
             true
         }
@@ -2388,7 +2397,7 @@ mod tests {
                     1
                 }
                 fn on_update_bar_pde(&mut self, _t: u32, _e: u64, _s: u64) {}
-                fn on_unload_guest(&mut self) {}
+                fn on_unload_guest(&mut self) -> bool { true }
                 fn alloc_root_has_slot(&mut self) -> bool {
                     false
                 }
@@ -2575,6 +2584,72 @@ mod tests {
             assert_eq!(cops.golden_recs, 2);
             assert_eq!(cops.golden_aborts, 1);
             assert!(cops.last_abort_fw_vis, "ambiguous transport failure must mark golden buffers firmware-visible/quarantined");
+        }
+
+        // 7. Astra R8 #4 & #10: failed RPC 47 unload must post NV_ERR_GENERIC, and
+        //    malformed short success channel ALLOC (< 328B) must post NV_ERR_GENERIC
+        //    instead of forwarding success without committing channel ownership!
+        {
+            struct R8Ops {
+                unload_ok: bool,
+                replied_res: u32,
+                chan_commits: u32,
+            }
+            impl RpcMedOps for R8Ops {
+                fn post_reply(&mut self, _: u32, res: u32, _: u32, _: &[u8]) {
+                    self.replied_res = res;
+                }
+                fn host_raw_rpc(&mut self, _: u32, _: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                    if let Some(s) = rsp.get_mut(..64) {
+                        s.fill(0);
+                    }
+                    Some((0, 64))
+                }
+                fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
+                fn remap_handle_in(&mut self, g: u32) -> Option<u32> { Some(g) }
+                fn is_internal_handle(&mut self, _: u32) -> bool { false }
+                fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(0x8000_0000 + g) }
+                fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(0x8000_0000 + g) }
+                fn snapshot_insts(&mut self, _: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize { 0 }
+                fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
+                fn on_unload_guest(&mut self) -> bool { self.unload_ok }
+                fn alloc_root_has_slot(&mut self) -> bool { true }
+                fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
+                fn alloc_chan_has_slot(&mut self) -> bool { true }
+                fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) { self.chan_commits += 1; }
+                fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32) {}
+                fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
+                fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::FailBusy }
+                fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
+                fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+                fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
+                fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
+                fn ctrl_golden_promote_abort(&mut self, _: bool) {}
+                fn ctrl_sync_vas(&mut self, _: bool) {}
+                fn ctrl_query_unbound_tokens(&mut self) {}
+                fn ctrl_bind_work_token(&mut self, _: u32, _: u32, t: u32) -> Option<u32> { Some(t) }
+                fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
+                fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn unset_pd_commit(&mut self, _: u32, _: u32) {}
+            }
+            let mut uops = R8Ops { unload_ok: false, replied_res: 0, chan_commits: 0 };
+            let req47 = [0u8; 32];
+            mdev_handle_rpc_v1(&cfg, &mut uops, &mut insts, RPC_FN_UNLOAD_GUEST, 20, &req47, &mut tx, &mut rsp);
+            assert_eq!(uops.replied_res, NV_ERR_GENERIC, "failed RPC 47 unload must return NV_ERR_GENERIC");
+
+            let mut ch_req = [0u8; 32 + 296];
+            let _ = wr_u32(&mut ch_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut ch_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut ch_req, 8, 0x0003_0001);
+            let _ = wr_u32(&mut ch_req, 12, 0xc56f);
+            let _ = wr_u32(&mut ch_req, 20, 296);
+            let mut chops = R8Ops { unload_ok: true, replied_res: 0, chan_commits: 0 };
+            mdev_handle_rpc_v1(&cfg, &mut chops, &mut insts, RPC_FN_GSP_RM_ALLOC, 21, &ch_req, &mut tx, &mut rsp);
+            assert_eq!(chops.chan_commits, 0);
+            assert_eq!(chops.replied_res, NV_ERR_GENERIC, "malformed short success channel ALLOC must return NV_ERR_GENERIC");
         }
     }
 }

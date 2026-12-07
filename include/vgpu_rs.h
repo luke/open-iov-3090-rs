@@ -1164,7 +1164,7 @@ struct vgpu_rpc_med_ops {
     int32_t  (*pin_contig_or_dma)(void *ctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma);
     uint32_t (*snapshot_insts)(void *ctx, uint64_t *out_insts, uint32_t cap);
     void     (*on_update_bar_pde)(void *ctx, uint32_t bar_type, uint64_t entry, uint64_t shift);
-    void     (*on_unload_guest)(void *ctx);
+    uint32_t (*on_unload_guest)(void *ctx);
     uint32_t (*alloc_root_has_slot)(void *ctx);
     uint32_t (*alloc_root_commit)(void *ctx, uint32_t guest_hc, uint32_t host_hc, uint32_t hcls);
     uint32_t (*alloc_chan_has_slot)(void *ctx);

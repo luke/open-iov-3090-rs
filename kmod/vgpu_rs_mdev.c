@@ -222,7 +222,9 @@ struct vgpu_rs_mdev {
 	struct vgpu_fence_queue *fence_q;
 	struct vgpu_bar1_scratch *bar1_scratch;
 	struct vgpu_vas_scratch *vas_scratch;
+	struct vgpu_ce_batch_state *ce_batch_state;
 	u64 inst_snap[128];
+	u64 ce_inst_snap[128];
 	u64 chan_inc_gen;
 	u64 mirror_epoch;
 	u64 submit_seq;
@@ -2242,35 +2244,155 @@ struct vgpu_ce_staged_pre {
 	u8 *data;
 };
 
-/* Only pre-copy a PT write when it installs at least one valid PTE/PDE (bit 0..2 != 0;
- * never pre-copy 0x0 invalid or 0x8 sparse unmaps before an earlier DST_VIRT finishes!)
- * and does not overwrite an earlier staged pre-copy in the same GPFIFO batch. */
-static bool mdev_ce_precopy_safe(struct list_head *staged_pres, u64 h_pa,
-				 const u8 *data, size_t len)
-{
-	struct vgpu_ce_staged_pre *p;
-	size_t off;
-	bool has_valid = false;
+struct vgpu_ce_scan_cb_ctx {
+	struct vgpu_rs_mdev *m;
+	struct vgpu_guest_chan *ch;
+	struct list_head *staged_pres;
+};
 
-	if (!data || len < 8u || (len & 7u) != 0u)
-		return false;
-	list_for_each_entry(p, staged_pres, lnode) {
-		if (h_pa < p->h_pa + p->len && h_pa + len > p->h_pa)
-			return false;
-	}
-	for (off = 0; off < len; off += 8u) {
-		u64 e = get_unaligned_le64(data + off);
-		if ((e & 7ULL) != 0ULL) {
-			has_valid = true;
-			break;
-		}
-	}
-	return has_valid;
+static int32_t mdev_ce_pin_gpa_cb(void *vctx, uint64_t gpa, uint64_t *out_hdma)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	u64 hdma = 0;
+
+	if (mdev_pin_gpa(c->m, gpa, &hdma))
+		return -EIO;
+	*out_hdma = hdma;
+	return 0;
 }
 
-static bool mdev_is_ce_class(u32 cls16)
+static uint32_t mdev_ce_wait_acq_cb(void *vctx, uint64_t sva, uint32_t want)
 {
-	return ((cls16 & 0xffu) == 0xb5u) && (cls16 >= 0xc0b5u && cls16 <= 0xc9b5u);
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	u32 cur_sv = 0;
+	int aw;
+
+	if (!sva)
+		return 0u;
+	if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
+	    (s32)(cur_sv - want) >= 0)
+		return 1u;
+	for (aw = 0; aw < 20; aw++) {
+		usleep_range(40, 80);
+		if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
+		    (s32)(cur_sv - want) >= 0)
+			return 1u;
+	}
+	return 0u;
+}
+
+static int32_t mdev_ce_walk_va_cb(void *vctx, uint64_t va, uint64_t *out_pa, uint32_t *out_is_sys)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	u64 pa = 0;
+	bool is_sys = false;
+
+	if (mdev_chan_gmmu_walk(c->m, c->ch, va, &pa, &is_sys))
+		return -ENOENT;
+	*out_pa = pa;
+	*out_is_sys = is_sys ? 1u : 0u;
+	return 0;
+}
+
+static uint32_t mdev_ce_test_bloom_cb(void *vctx, uint64_t gpa)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	unsigned long bit = (unsigned long)((gpa >> 12) & 0xffffULL);
+	u32 flags = 0u;
+
+	if (test_bit(bit, c->m->pt_page_bloom))
+		flags |= VGPU_CE_BLOOM_PT;
+	if (test_bit(bit, c->m->bar_pt_bloom) || test_bit(bit, c->m->bar1_pt_bloom))
+		flags |= VGPU_CE_BLOOM_BAR;
+	return flags;
+}
+
+static uint32_t mdev_ce_vram_zero_cb(void *vctx, uint64_t h_pa, size_t len)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	u8 *cur_v;
+	bool zero;
+
+	if (!len || len > 4096u)
+		return 0u;
+	cur_v = kmalloc(len, GFP_KERNEL);
+	if (!cur_v)
+		return 0u;
+	vgpu_rs_phys_vram_rw(c->m->parent, h_pa, cur_v, len, false);
+	zero = !memchr_inv(cur_v, 0, len);
+	kfree(cur_v);
+	return zero ? 1u : 0u;
+}
+
+static uint32_t mdev_ce_stage_sys_cb(void *vctx, uint64_t g_src_pa, uint64_t h_pa, size_t len)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	struct vgpu_ce_staged_pre *spre = kmalloc(sizeof(*spre), GFP_KERNEL);
+
+	if (!spre)
+		return 0u;
+	spre->data = kmalloc(len, GFP_KERNEL);
+	if (spre->data &&
+	    !vfio_dma_rw(&c->m->vdev, g_src_pa, spre->data, len, false) &&
+	    vgpu_ce_precopy_entries_valid_v1(spre->data, len)) {
+		spre->h_pa = h_pa;
+		spre->len = len;
+		list_add_tail(&spre->lnode, c->staged_pres);
+		return 1u;
+	}
+	kfree(spre->data);
+	kfree(spre);
+	return 0u;
+}
+
+static uint32_t mdev_ce_stage_va_cb(void *vctx, uint64_t src_va, uint64_t h_pa, size_t len)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	struct vgpu_ce_staged_pre *spre = kmalloc(sizeof(*spre), GFP_KERNEL);
+
+	if (!spre)
+		return 0u;
+	spre->data = kmalloc(len, GFP_KERNEL);
+	if (spre->data &&
+	    !mdev_ce_rw_va(c->m, c->ch, src_va, spre->data, len, false) &&
+	    vgpu_ce_precopy_entries_valid_v1(spre->data, len)) {
+		spre->h_pa = h_pa;
+		spre->len = len;
+		list_add_tail(&spre->lnode, c->staged_pres);
+		return 1u;
+	}
+	kfree(spre->data);
+	kfree(spre);
+	return 0u;
+}
+
+static uint32_t mdev_ce_stage_fill_cb(void *vctx, uint8_t kind, uint32_t ca, uint32_t cb,
+				      uint64_t h_pa, size_t len)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+	struct vgpu_ce_staged_pre *spre = kmalloc(sizeof(*spre), GFP_KERNEL);
+	size_t off;
+
+	if (!spre)
+		return 0u;
+	spre->data = kmalloc(len, GFP_KERNEL);
+	if (!spre->data) {
+		kfree(spre);
+		return 0u;
+	}
+	if (kind == 1u) {
+		for (off = 0; off + 4u <= len; off += 4u)
+			put_unaligned_le32(ca, spre->data + off);
+	} else {
+		for (off = 0; off + 8u <= len; off += 8u) {
+			put_unaligned_le32(ca, spre->data + off);
+			put_unaligned_le32(cb, spre->data + off + 4u);
+		}
+	}
+	spre->h_pa = h_pa;
+	spre->len = len;
+	list_add_tail(&spre->lnode, c->staged_pres);
+	return 1u;
 }
 
 struct vgpu_ce_retry_sem {
@@ -2285,40 +2407,20 @@ struct vgpu_ce_retry_sem {
 
 /* Translate and validate physical-addressing Copy Engine methods (and NVC56F
  * TLB_INVALIDATE) inside a channel's new GPFIFO pushbuffers before ringing the
- * real GPU doorbell. Fail-closed & atomic: stages all PB writebacks and pre-apply
- * VRAM copies until the ENTIRE GPFIFO batch passes so failed entries never leak
- * host physical addresses or leave partial state (Astra #3, T3 #1-#4, #8). */
+ * real GPU doorbell via Verus-verified Rust (`vgpu_ce_scan_pb_v1`). Fail-closed
+ * & atomic: stages all PB writebacks and pre-apply VRAM copies until the ENTIRE
+ * GPFIFO batch passes. */
 static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,
 				     struct vgpu_ce_retry_sem *retry_sem)
 {
 	struct vgpu_rs_dev *d = m->parent;
-	u32 gp_put = 0, entries, cur, steps = 0;
-	u32 carry_non_ce_skip = ch ? ch->carry_non_ce_skip : 0;
-	bool batch_sem_valid = false;
-	u64 batch_sem_va = 0;
-	u32 batch_sem_val = 0;
-	bool batch_unsat_acq = false;
-	u64 unsat_sva = 0;
-	u32 unsat_want = 0;
-	bool batch_pre_copied = false;
-	bool batch_unapplied_pt = false;
-	bool batch_touched_pt = false;
-	bool batch_did_phys = false;
-	bool batch_dirty_bar = false;
-	bool batch_dirty_full = false;
-	u32 batch_dirty_cnt = 0;
-	u64 *batch_dirty_pages = m->ce_batch_dirty_pages;
-	u32 batch_miss_va_cnt = 0;
-	u64 *batch_miss_vas = m->ce_batch_miss_vas;
-	u8 subch_mask;
-	u32 src_pm, dst_pm, in_hi, in_lo, out_hi, out_lo;
-	u32 pitch_in, pitch_out, line_len, line_cnt;
-	u32 remap_ca, remap_cb, remap_comp;
-	u32 ce_sem_hi, ce_sem_lo, ce_sem_pay;
-	u32 host_sem_hi, host_sem_lo, host_sem_pay;
-	u32 host_sem_hi2, host_sem_lo2, host_sem_pay2;
+	u32 gp_put = 0, entries, cur, steps = 0, inst_cnt;
+	struct vgpu_ce_chan_regs init_regs;
+	struct vgpu_ce_batch_summary sum;
+	struct vgpu_ce_scan_cb_ctx cb_ctx;
+	struct vgpu_ce_scan_ops scan_ops;
 	LIST_HEAD(staged_pbs);
 	LIST_HEAD(staged_pres);
 	struct vgpu_ce_staged_pb *spb, *spb_tmp;
@@ -2335,31 +2437,8 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 		*out_unapplied_pt = false;
 	if (!ch || !ch->active || !ch->gp_offset)
 		return true;
-
-	/* Working copies of persistent CE register state; committed ONLY on full batch pass. */
-	subch_mask = ch->ce_subch_mask;
-	src_pm = ch->ce_src_pm;
-	dst_pm = ch->ce_dst_pm;
-	in_hi = ch->ce_in_hi;
-	in_lo = ch->ce_in_lo;
-	out_hi = ch->ce_out_hi;
-	out_lo = ch->ce_out_lo;
-	pitch_in = ch->ce_pitch_in;
-	pitch_out = ch->ce_pitch_out;
-	line_len = ch->ce_line_len;
-	line_cnt = ch->ce_line_cnt ? ch->ce_line_cnt : 1u;
-	remap_ca = ch->ce_remap_ca;
-	remap_cb = ch->ce_remap_cb;
-	remap_comp = ch->ce_remap_comp;
-	ce_sem_hi = ch->ce_sem_hi;
-	ce_sem_lo = ch->ce_sem_lo;
-	ce_sem_pay = ch->ce_sem_pay;
-	host_sem_hi = ch->host_sem_hi;
-	host_sem_lo = ch->host_sem_lo;
-	host_sem_pay = ch->host_sem_pay;
-	host_sem_hi2 = ch->host_sem_hi2;
-	host_sem_lo2 = ch->host_sem_lo2;
-	host_sem_pay2 = ch->host_sem_pay2;
+	if (!m->ce_batch_state)
+		return false;
 
 	{
 		u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
@@ -2383,6 +2462,53 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 		return false;
 	}
 
+	memset(&init_regs, 0, sizeof(init_regs));
+	init_regs.carry_non_ce_skip = ch->carry_non_ce_skip;
+	init_regs.subch_mask = ch->ce_subch_mask;
+	init_regs.src_pm = ch->ce_src_pm;
+	init_regs.dst_pm = ch->ce_dst_pm;
+	init_regs.in_hi = ch->ce_in_hi;
+	init_regs.in_lo = ch->ce_in_lo;
+	init_regs.out_hi = ch->ce_out_hi;
+	init_regs.out_lo = ch->ce_out_lo;
+	init_regs.pitch_in = ch->ce_pitch_in;
+	init_regs.pitch_out = ch->ce_pitch_out;
+	init_regs.line_len = ch->ce_line_len;
+	init_regs.line_cnt = ch->ce_line_cnt ? ch->ce_line_cnt : 1u;
+	init_regs.remap_ca = ch->ce_remap_ca;
+	init_regs.remap_cb = ch->ce_remap_cb;
+	init_regs.remap_comp = ch->ce_remap_comp;
+	init_regs.ce_sem_hi = ch->ce_sem_hi;
+	init_regs.ce_sem_lo = ch->ce_sem_lo;
+	init_regs.ce_sem_pay = ch->ce_sem_pay;
+	init_regs.host_sem_hi = ch->host_sem_hi;
+	init_regs.host_sem_lo = ch->host_sem_lo;
+	init_regs.host_sem_pay = ch->host_sem_pay;
+	init_regs.host_sem_hi2 = ch->host_sem_hi2;
+	init_regs.host_sem_lo2 = ch->host_sem_lo2;
+	init_regs.host_sem_pay2 = ch->host_sem_pay2;
+
+	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
+	if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs,
+				  ch->is_ce_chan ? 1u : 0u,
+				  (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) ? 1u : 0u,
+				  m->slice.base, m->slice.size,
+				  m->ce_inst_snap, inst_cnt) != VGPU_OK)
+		return false;
+
+	cb_ctx.m = m;
+	cb_ctx.ch = ch;
+	cb_ctx.staged_pres = &staged_pres;
+	scan_ops.ctx = &cb_ctx;
+	scan_ops.pin_gpa = mdev_ce_pin_gpa_cb;
+	scan_ops.wait_acquire_sem = mdev_ce_wait_acq_cb;
+	scan_ops.walk_chan_va = mdev_ce_walk_va_cb;
+	scan_ops.test_bloom = mdev_ce_test_bloom_cb;
+	scan_ops.is_host_vram_zero = mdev_ce_vram_zero_cb;
+	scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
+	scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
+	scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+
 	cur = ch->last_gp_put;
 	while (cur != gp_put && steps < entries && ok_all) {
 		u32 gpe[2] = { 0, 0 };
@@ -2395,7 +2521,7 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 			ok_all = false;
 			break;
 		}
-		if (carry_non_ce_skip > 0 && (gpe[0] & 3u) != 0u) {
+		if (vgpu_ce_batch_carry_skip_v1(m->ce_batch_state) > 0u && (gpe[0] & 3u) != 0u) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: conditional GPE with carry_skip\n", m->vm_id);
 			ok_all = false;
 			break;
@@ -2408,23 +2534,13 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 			ok_all = false;
 			break;
 		}
-		if (dw > 0) {
+		if (dw > 0u && !vgpu_ce_batch_try_skip_dw_v1(m->ce_batch_state, dw)) {
 			u32 stack_pb[64];
 			u32 *pb;
 			bool pb_heap = false;
-			u32 i = 0;
-			s32 in_hi_p = -1, in_lo_p = -1, out_hi_p = -1, out_lo_p = -1;
-			u32 mem_op_c = 0;
-			s32 mem_op_c_p = -1;
-			bool dirty = false;
-			bool batch_ok = true;
+			uint32_t dirty_u32 = 0u;
+			int32_t s_rc;
 
-			if (carry_non_ce_skip >= dw) {
-				carry_non_ce_skip -= dw;
-				cur = (cur + 1u) % entries;
-				steps++;
-				continue;
-			}
 			if (dw <= ARRAY_SIZE(stack_pb)) {
 				pb = stack_pb;
 			} else {
@@ -2443,631 +2559,14 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 				ok_all = false;
 				break;
 			}
-			i = carry_non_ce_skip;
-			carry_non_ce_skip = 0;
-
-			while (i < dw && batch_ok) {
-				u32 hdr = pb[i++];
-				u32 op = (hdr >> 29) & 7u;
-				u32 subch = (hdr >> 13) & 7u;
-				/* GA102 PBDMA METHOD_ADDRESS is 12 bits [11:0] (Astra T3 #1). */
-				u32 meth = (hdr & 0x0fffu) << 2;
-				u32 cnt, k;
-
-				if (op == 7u) /* END_PB_SEGMENT */
-					break;
-				if (op == 6u) {
-					pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: unsupported op=6 hdr=0x%08x\n",
-							    m->vm_id, hdr);
-					batch_ok = false;
-					break;
-				}
-				if (op == 4u) { /* IMMD */
-					u32 val = (hdr >> 16) & 0x1fffu;
-					if (subch_mask & BIT(subch)) {
-						if (meth == 0x0260u) {
-							src_pm = val & 3u;
-						} else if (meth == 0x0264u) {
-							dst_pm = val & 3u;
-						} else if (meth == 0x0400u || meth == 0x0404u ||
-							   meth == 0x0408u || meth == 0x040cu) {
-							pr_warn_ratelimited("vgpu_rs[vm%u]: CE IMMD addr write blocked meth=0x%x\n",
-									    m->vm_id, meth);
-							batch_ok = false;
-						} else if (meth == 0x0410u) {
-							pitch_in = val;
-						} else if (meth == 0x0414u) {
-							pitch_out = val;
-						} else if (meth == 0x0418u) {
-							line_len = val;
-						} else if (meth == 0x041cu) {
-							line_cnt = val ? val : 1u;
-						} else if (meth == 0x0700u) {
-							remap_ca = val;
-						} else if (meth == 0x0704u) {
-							remap_cb = val;
-						} else if (meth == 0x0708u) {
-							remap_comp = val;
-						} else if (meth == 0x0300u) {
-							if (val & (BIT(12) | BIT(13))) {
-								pr_warn_ratelimited("vgpu_rs[vm%u]: CE IMMD phys LAUNCH_DMA blocked val=0x%x\n",
-										    m->vm_id, val);
-								batch_ok = false;
-							} else if ((val & 3u) != 0u) {
-								u64 dst_va = ((u64)(out_hi & 0x1ffffu) << 32) | (u64)out_lo;
-								u64 lc_i = (val & BIT(9)) ? max_t(u64, line_cnt, 1ULL) : 1ULL;
-								u64 cm_i = (val & BIT(10))
-									? ((u64)(((remap_comp >> 16) & 3u) + 1u) *
-									   (u64)(((remap_comp >> 24) & 3u) + 1u))
-									: 1ULL;
-								u64 ll_i = max_t(u64, (u64)line_len * cm_i, 1ULL);
-								u64 ds_i = max_t(u64, pitch_out, ll_i);
-								u64 dspan_i = (lc_i > 1ULL && ds_i > (U64_MAX - ll_i) / (lc_i - 1ULL))
-									? U64_MAX : ((lc_i - 1ULL) * ds_i + ll_i);
-								if (dst_va && dspan_i <= 0x10000ULL) {
-									u64 vp = dst_va & ~0xfffULL;
-									u64 ve = (dst_va + dspan_i - 1ULL) & ~0xfffULL;
-									while (vp <= ve) {
-										u64 dst_pa = 0;
-										bool dst_sys = false;
-										if (!mdev_chan_gmmu_walk(m, ch, vp, &dst_pa, &dst_sys)) {
-											if (!dst_sys) {
-												unsigned long bit = (unsigned long)((dst_pa >> 12) & 0xffffULL);
-												if (test_bit(bit, m->pt_page_bloom)) {
-													u64 dpg = dst_pa & ~0xfffULL;
-													if (batch_dirty_cnt < ARRAY_SIZE(m->ce_batch_dirty_pages))
-														batch_dirty_pages[batch_dirty_cnt++] = dpg;
-													else
-														batch_dirty_full = true;
-													batch_sem_valid = false;
-													batch_touched_pt = true;
-													batch_unapplied_pt = true;
-												}
-												if (test_bit(bit, m->bar_pt_bloom) ||
-												    test_bit(bit, m->bar1_pt_bloom)) {
-													batch_dirty_bar = true;
-													batch_sem_valid = false;
-													batch_touched_pt = true;
-													batch_unapplied_pt = true;
-												}
-											}
-										} else {
-											batch_dirty_full = true;
-											batch_sem_valid = false;
-											batch_touched_pt = true;
-											batch_unapplied_pt = true;
-											break;
-										}
-										if (vp > ve - 0x1000ULL)
-											break;
-										vp += 0x1000ULL;
-									}
-								} else if (dst_va) {
-									batch_dirty_full = true;
-									batch_sem_valid = false;
-									batch_touched_pt = true;
-									batch_unapplied_pt = true;
-								}
-							}
-							if (batch_ok && ((val >> 3) & 3u) != 0u) {
-								u64 sva = ((u64)(ce_sem_hi & 0x1ffffu) << 32) | (u64)ce_sem_lo;
-								if (sva) {
-									batch_sem_va = sva;
-									batch_sem_val = ce_sem_pay;
-									batch_sem_valid = true;
-								}
-							}
-						}
-					}
-					continue;
-				}
-				if (op == 0u) { /* GRP0_USE_TERT: tert==0 -> GRP0_INC_METHOD */
-					u32 tert = (hdr >> 16) & 3u;
-					if (tert != 0u)
-						continue;
-					cnt = (hdr >> 18) & 0x7ffu;
-					if (cnt == 0u)
-						continue;
-				} else if (op == 2u) { /* GRP2_USE_TERT -> GRP2_NON_INC_METHOD */
-					u32 tert = (hdr >> 16) & 3u;
-					if (tert != 0u) {
-						pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: op=2 tert=%u\n", m->vm_id, tert);
-						batch_ok = false;
-						break;
-					}
-					cnt = (hdr >> 18) & 0x7ffu;
-					if (cnt == 0u)
-						continue;
-				} else {
-					/* op == 1 (INC), 3 (NON_INC), 5 (ONE_INC) */
-					cnt = (hdr >> 16) & 0x1fffu;
-				}
-				if (i + cnt > dw) {
-					if (!(subch_mask & BIT(subch)) && meth >= 0x0080u) {
-						carry_non_ce_skip = (i + cnt) - dw;
-						i = dw;
-						break;
-					}
-					pr_warn_ratelimited("vgpu_rs[vm%u]: CE pb truncated hdr=0x%08x op=%u subch=%u i=%u cnt=%u dw=%u\n",
-							    m->vm_id, hdr, op, subch, i, cnt, dw);
-					batch_ok = false;
-					break;
-				}
-				for (k = 0; k < cnt && batch_ok; k++) {
-					u32 mcur = ((op == 1u || op == 0u) ? (meth + k * 4u) :
-						    (op == 5u) ? (k == 0 ? meth : meth + 4u) :
-						    meth) & 0x3ffcu;
-					s32 pos = (s32)(i + k);
-					u32 val = pb[pos];
-
-					if (mcur == 0x0000u) { /* SET_OBJECT */
-						u32 cls16 = val & 0xffffu;
-						if (mdev_is_ce_class(cls16)) {
-							if (!ch->is_ce_chan) {
-								pr_warn_ratelimited("vgpu_rs[vm%u]: CE SET_OBJECT 0x%x on non-CE chan blocked\n",
-										    m->vm_id, cls16);
-								batch_ok = false;
-								break;
-							}
-							subch_mask |= BIT(subch);
-						} else if (cls16 == 0xc797u || cls16 == 0xc7c0u ||
-							   cls16 == 0xc597u || cls16 == 0xc5c0u) {
-							subch_mask &= ~BIT(subch);
-						}
-						continue;
-					}
-					if (mcur == 0x0010u) { host_sem_hi2 = val; continue; }
-					if (mcur == 0x0014u) { host_sem_lo2 = val; continue; }
-					if (mcur == 0x0018u) { host_sem_pay2 = val; continue; }
-					if (mcur == 0x001cu) {
-						u32 sop = val & 0xfu;
-						u64 sva = ((u64)(host_sem_hi2 & 0x1ffffu) << 32) | (u64)host_sem_lo2;
-						if (sop == 2u) { /* NVC56F legacy SEMAPHORE_D RELEASE */
-							/* Only trust as post-CE fence when RELEASE_WFI is enabled (bit 20 == 0). */
-							if (((val >> 20) & 1u) == 0u) {
-								batch_sem_va = sva;
-								batch_sem_val = host_sem_pay2;
-								batch_sem_valid = (batch_sem_va != 0ULL);
-							}
-						} else if (sop == 1u || sop == 4u) { /* ACQUIRE / ACQ_GEQ */
-							u32 cur_sv = 0;
-							if (!sva || mdev_ce_rw_va(m, ch, sva, &cur_sv, 4, false) ||
-							    (s32)(cur_sv - host_sem_pay2) < 0) {
-								int aw;
-								bool sat = false;
-								for (aw = 0; sva && aw < 20; aw++) {
-									usleep_range(40, 80);
-									if (!mdev_ce_rw_va(m, ch, sva, &cur_sv, 4, false) &&
-									    (s32)(cur_sv - host_sem_pay2) >= 0) {
-										sat = true;
-										break;
-									}
-								}
-								if (!sat) {
-									batch_unsat_acq = true;
-									if (!unsat_sva && sva) {
-										unsat_sva = sva;
-										unsat_want = host_sem_pay2;
-									}
-								}
-							}
-						}
-						continue;
-					}
-					if (mcur == 0x005cu) { host_sem_lo = val; continue; }
-					if (mcur == 0x0060u) { host_sem_hi = val; continue; }
-					if (mcur == 0x0064u) { host_sem_pay = val; continue; }
-					if (mcur == 0x006cu) {
-						u32 sop = val & 0x7u;
-						u64 sva = ((u64)(host_sem_hi & 0x1ffffu) << 32) | (u64)host_sem_lo;
-						if (sop == 1u) { /* NVC56F SEM_EXECUTE: 1=RELEASE */
-							/* Only trust as post-CE fence when RELEASE_WFI is enabled (bit 16 == 0). */
-							if (((val >> 16) & 1u) == 0u) {
-								batch_sem_va = sva;
-								batch_sem_val = host_sem_pay;
-								batch_sem_valid = (batch_sem_va != 0ULL);
-							}
-						} else if (sop == 0u || sop == 2u || sop == 3u) { /* ACQUIRE variants */
-							u32 cur_sv = 0;
-							if (!sva || mdev_ce_rw_va(m, ch, sva, &cur_sv, 4, false) ||
-							    (s32)(cur_sv - host_sem_pay) < 0) {
-								int aw;
-								bool sat = false;
-								for (aw = 0; sva && aw < 20; aw++) {
-									usleep_range(40, 80);
-									if (!mdev_ce_rw_va(m, ch, sva, &cur_sv, 4, false) &&
-									    (s32)(cur_sv - host_sem_pay) >= 0) {
-										sat = true;
-										break;
-									}
-								}
-								if (!sat) {
-									batch_unsat_acq = true;
-									if (!unsat_sva && sva) {
-										unsat_sva = sva;
-										unsat_want = host_sem_pay;
-									}
-								}
-							}
-						}
-						continue;
-					}
-					if (mcur == 0x0030u) {
-						mem_op_c = val;
-						mem_op_c_p = pos;
-						continue;
-					}
-					if (mcur == 0x0034u) {
-						if (((val >> 27) & 0x1fu) == 1u &&
-						    mem_op_c_p >= 0 && (mem_op_c & 1u) == 0u) {
-							pb[mem_op_c_p] = mem_op_c | 1u; /* PDB_ALL */
-							dirty = true;
-						}
-						continue;
-					}
-					if (!(subch_mask & BIT(subch)))
-						continue;
-
-					switch (mcur) {
-					case 0x0240u: ce_sem_hi = val; break;
-					case 0x0244u: ce_sem_lo = val; break;
-					case 0x0248u: ce_sem_pay = val; break;
-					case 0x0260u: src_pm = val & 3u; break;
-					case 0x0264u: dst_pm = val & 3u; break;
-					case 0x0400u: in_hi = val; in_hi_p = pos; break;
-					case 0x0404u: in_lo = val; in_lo_p = pos; break;
-					case 0x0408u: out_hi = val; out_hi_p = pos; break;
-					case 0x040cu: out_lo = val; out_lo_p = pos; break;
-					case 0x0410u: pitch_in = val; break;
-					case 0x0414u: pitch_out = val; break;
-					case 0x0418u: line_len = val; break;
-					case 0x041cu: line_cnt = val ? val : 1u; break;
-					case 0x0700u: remap_ca = val; break;
-					case 0x0704u: remap_cb = val; break;
-					case 0x0708u: remap_comp = val; break;
-					case 0x0300u: {
-						u64 lc = (val & BIT(9)) ? max_t(u64, line_cnt, 1ULL) : 1ULL;
-						u64 csz = (u64)(((remap_comp >> 16) & 3u) + 1u);
-						u64 src_cm = (val & BIT(10)) ? (csz * (u64)(((remap_comp >> 20) & 3u) + 1u)) : 1ULL;
-						u64 dst_cm = (val & BIT(10)) ? (csz * (u64)(((remap_comp >> 24) & 3u) + 1u)) : 1ULL;
-						u64 src_ll = max_t(u64, (u64)line_len * src_cm, 1ULL);
-						u64 dst_ll = max_t(u64, (u64)line_len * dst_cm, 1ULL);
-						u64 src_stride = max_t(u64, pitch_in, src_ll);
-						u64 dst_stride = max_t(u64, pitch_out, dst_ll);
-						u64 src_span, dst_span;
-
-						if (lc > 1ULL &&
-						    (src_stride > (U64_MAX - src_ll) / (lc - 1ULL) ||
-						     dst_stride > (U64_MAX - dst_ll) / (lc - 1ULL))) {
-							pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: stride ovf lc=%llu\n",
-									    m->vm_id, lc);
-							batch_ok = false;
-							break;
-						}
-						src_span = (lc - 1ULL) * src_stride + src_ll;
-						dst_span = (lc - 1ULL) * dst_stride + dst_ll;
-
-						if (val & BIT(12)) {
-							u64 g_pa = ((u64)(in_hi & 0x1ffffu) << 32) | (u64)in_lo;
-							u64 h_pa = 0;
-							bool ok = false;
-							/* Require explicit UPPER+LOWER, PITCH layout (BIT(7)=1), and non-negative 2D pitch (Astra T3 #4). */
-							if (in_hi_p < 0 || in_lo_p < 0 ||
-							    !(val & BIT(7)) ||
-							    (lc > 1ULL && (pitch_in & 0x80000000u))) {
-								ok = false;
-							} else if (src_pm == 0u) {
-								h_pa = m->slice.base + g_pa;
-								ok = (h_pa >= m->slice.base) &&
-								     mdev_fbheap_in_slice(d, &m->slice, h_pa, src_span);
-							} else if (src_pm == 1u || src_pm == 2u) {
-								if (g_pa + src_span >= g_pa && !mdev_pin_gpa(m, g_pa, &h_pa)) {
-									u64 first_pg = g_pa & ~0xfffULL;
-									u64 last_pg = (g_pa + src_span - 1ULL) & ~0xfffULL;
-									u64 off;
-									ok = true;
-									for (off = 0x1000ULL; first_pg + off <= last_pg; off += 0x1000ULL) {
-										u64 h2 = 0;
-										if (mdev_pin_gpa(m, first_pg + off, &h2) ||
-										    h2 != (h_pa & ~0xfffULL) + off) {
-											ok = false;
-											break;
-										}
-									}
-								}
-							}
-							if (ok) {
-								pb[in_hi_p] = (u32)(h_pa >> 32);
-								pb[in_lo_p] = (u32)h_pa;
-								dirty = true;
-								batch_did_phys = true;
-							} else {
-								pr_warn_ratelimited("vgpu_rs[vm%u]: CE phys SRC BLOCKED pm=%u gpa=0x%llx span=0x%llx val=0x%x\n",
-										    m->vm_id, src_pm, g_pa, src_span, val);
-								batch_ok = false;
-							}
-						}
-						if (batch_ok && (val & BIT(13))) {
-							u64 g_pa = ((u64)(out_hi & 0x1ffffu) << 32) | (u64)out_lo;
-							u64 h_pa = 0;
-							bool ok = false;
-							/* Require explicit UPPER+LOWER, PITCH layout (BIT(8)=1), and non-negative 2D pitch (Astra T3 #4). */
-							if (out_hi_p < 0 || out_lo_p < 0 ||
-							    !(val & BIT(8)) ||
-							    (lc > 1ULL && (pitch_out & 0x80000000u))) {
-								ok = false;
-							} else if (dst_pm == 0u) {
-								h_pa = m->slice.base + g_pa;
-								ok = (h_pa >= m->slice.base) &&
-								     mdev_fbheap_in_slice(d, &m->slice, h_pa, dst_span) &&
-								     !mdev_overlaps_chan_inst(m, g_pa, dst_span);
-							} else if (dst_pm == 1u || dst_pm == 2u) {
-								if (g_pa + dst_span >= g_pa && !mdev_pin_gpa(m, g_pa, &h_pa)) {
-									u64 first_pg = g_pa & ~0xfffULL;
-									u64 last_pg = (g_pa + dst_span - 1ULL) & ~0xfffULL;
-									u64 off;
-									ok = true;
-									for (off = 0x1000ULL; first_pg + off <= last_pg; off += 0x1000ULL) {
-										u64 h2 = 0;
-										if (mdev_pin_gpa(m, first_pg + off, &h2) ||
-										    h2 != (h_pa & ~0xfffULL) + off) {
-											ok = false;
-											break;
-										}
-									}
-								}
-							}
-							if (ok) {
-								pb[out_hi_p] = (u32)(h_pa >> 32);
-								pb[out_lo_p] = (u32)h_pa;
-								dirty = true;
-								batch_did_phys = true;
-								if (dst_pm == 0u) {
-									u64 pg = g_pa & ~0xfffULL;
-									u64 last_pg = (g_pa + dst_span - 1ULL) & ~0xfffULL;
-									bool small_phys_dst = (dst_span <= 0x40000ULL);
-									bool this_pre_copied = false;
-									bool can_pre_copy = !batch_unsat_acq;
-									if (!can_pre_copy && small_phys_dst && lc == 1ULL &&
-									    (val & 3u) != 0u && dst_span <= 4096ULL) {
-										/* Even behind an unsatisfied ACQUIRE, mapping a currently-zero
-										 * (invalid) PTE slot cannot interfere with in-flight GR0 work. */
-										u8 *cur_v = kmalloc((size_t)dst_span, GFP_KERNEL);
-										if (cur_v) {
-											vgpu_rs_phys_vram_rw(d, h_pa, cur_v, (size_t)dst_span, false);
-											if (!memchr_inv(cur_v, 0, (size_t)dst_span))
-												can_pre_copy = true;
-											kfree(cur_v);
-										}
-									}
-									/* Stage CPU-written sysmem->VRAM PT updates for commit AFTER full batch passes. */
-									if (small_phys_dst && can_pre_copy && lc == 1ULL &&
-									    (val & 3u) != 0u) {
-										if (!(val & BIT(10)) && (val & BIT(12)) &&
-										    (src_pm == 1u || src_pm == 2u)) {
-											u64 g_src_pa = ((u64)(in_hi & 0x1ffffu) << 32) | (u64)in_lo;
-											if (g_src_pa + dst_span >= g_src_pa) {
-												spre = kmalloc(sizeof(*spre), GFP_KERNEL);
-												if (spre) {
-													spre->data = kmalloc((size_t)dst_span, GFP_KERNEL);
-													if (spre->data &&
-													    !vfio_dma_rw(&m->vdev, g_src_pa, spre->data,
-															 (size_t)dst_span, false) &&
-													    mdev_ce_precopy_safe(&staged_pres, h_pa, spre->data, (size_t)dst_span)) {
-														spre->h_pa = h_pa;
-														spre->len = (size_t)dst_span;
-														list_add_tail(&spre->lnode, &staged_pres);
-														this_pre_copied = true;
-														batch_pre_copied = true;
-													} else {
-														kfree(spre->data);
-														kfree(spre);
-													}
-												}
-											}
-										} else if (!(val & BIT(10)) && !(val & BIT(12))) {
-											u64 src_va = ((u64)(in_hi & 0x1ffffu) << 32) | (u64)in_lo;
-											u64 s_pa = 0;
-											bool s_sys = false;
-											if (src_va &&
-											    !mdev_chan_gmmu_walk(m, ch, src_va, &s_pa, &s_sys) &&
-											    s_sys) {
-												spre = kmalloc(sizeof(*spre), GFP_KERNEL);
-												if (spre) {
-													spre->data = kmalloc((size_t)dst_span, GFP_KERNEL);
-													if (spre->data &&
-													    !mdev_ce_rw_va(m, ch, src_va, spre->data, (size_t)dst_span, false) &&
-													    mdev_ce_precopy_safe(&staged_pres, h_pa, spre->data, (size_t)dst_span)) {
-														spre->h_pa = h_pa;
-														spre->len = (size_t)dst_span;
-														list_add_tail(&spre->lnode, &staged_pres);
-														this_pre_copied = true;
-														batch_pre_copied = true;
-													} else {
-														kfree(spre->data);
-														kfree(spre);
-													}
-												}
-											}
-										} else if ((val & BIT(10)) && !(val & BIT(12))) {
-											u32 dst_x = remap_comp & 7u;
-											u32 dst_y = (remap_comp >> 4) & 7u;
-											u32 csz_r = ((remap_comp >> 16) & 3u) + 1u;
-											u32 ndst_r = ((remap_comp >> 24) & 3u) + 1u;
-											if (dst_x == 4u && csz_r == 4u &&
-											    ((ndst_r == 1u && (remap_ca & 7u) != 0u && (dst_span & 3ULL) == 0ULL) ||
-											     (ndst_r == 2u && dst_y == 5u && (remap_ca & 7u) != 0u && (dst_span & 7ULL) == 0ULL))) {
-												spre = kmalloc(sizeof(*spre), GFP_KERNEL);
-												if (spre) {
-													spre->data = kmalloc((size_t)dst_span, GFP_KERNEL);
-													if (spre->data) {
-														size_t off2;
-														if (ndst_r == 1u) {
-															for (off2 = 0; off2 < (size_t)dst_span; off2 += 4)
-																put_unaligned_le32(remap_ca, spre->data + off2);
-														} else {
-															for (off2 = 0; off2 < (size_t)dst_span; off2 += 8) {
-																put_unaligned_le32(remap_ca, spre->data + off2);
-																put_unaligned_le32(remap_cb, spre->data + off2 + 4);
-															}
-														}
-														spre->h_pa = h_pa;
-														spre->len = (size_t)dst_span;
-														list_add_tail(&spre->lnode, &staged_pres);
-														this_pre_copied = true;
-														batch_pre_copied = true;
-													} else {
-														kfree(spre);
-													}
-												}
-											}
-										}
-									}
-									while (pg <= last_pg) {
-										unsigned long bit = (unsigned long)((pg >> 12) & 0xffffULL);
-										if (small_phys_dst || test_bit(bit, m->pt_page_bloom)) {
-											if (batch_dirty_cnt < ARRAY_SIZE(m->ce_batch_dirty_pages))
-												batch_dirty_pages[batch_dirty_cnt++] = pg;
-											else
-												batch_dirty_full = true;
-											batch_sem_valid = false;
-											batch_touched_pt = true;
-											if (!this_pre_copied)
-												batch_unapplied_pt = true;
-										}
-										if (test_bit(bit, m->bar_pt_bloom) ||
-										    test_bit(bit, m->bar1_pt_bloom)) {
-											batch_dirty_bar = true;
-											batch_sem_valid = false;
-											batch_touched_pt = true;
-											if (!this_pre_copied)
-												batch_unapplied_pt = true;
-										}
-										if (pg > last_pg - 0x1000ULL)
-											break;
-										pg += 0x1000ULL;
-									}
-								}
-							} else {
-								pr_warn_ratelimited("vgpu_rs[vm%u]: CE phys DST BLOCKED pm=%u gpa=0x%llx span=0x%llx val=0x%x\n",
-										    m->vm_id, dst_pm, g_pa, dst_span, val);
-								batch_ok = false;
-							}
-						} else if (batch_ok && !(val & BIT(13)) && (val & 3u) != 0u) {
-							u64 dst_va = ((u64)(out_hi & 0x1ffffu) << 32) | (u64)out_lo;
-							if (dst_va && dst_span <= 0x10000ULL) {
-								u64 va_pg = dst_va & ~0xfffULL;
-								u64 va_end = (dst_va + dst_span - 1ULL) & ~0xfffULL;
-								while (va_pg <= va_end) {
-									u64 dst_pa = 0;
-									bool dst_sys = false;
-									if (!mdev_chan_gmmu_walk(m, ch, va_pg, &dst_pa, &dst_sys)) {
-										if (!dst_sys) {
-											unsigned long bit = (unsigned long)((dst_pa >> 12) & 0xffffULL);
-											if (test_bit(bit, m->pt_page_bloom)) {
-												u64 dpg = dst_pa & ~0xfffULL;
-												if (batch_dirty_cnt < ARRAY_SIZE(m->ce_batch_dirty_pages))
-													batch_dirty_pages[batch_dirty_cnt++] = dpg;
-												else
-													batch_dirty_full = true;
-												batch_sem_valid = false;
-												batch_touched_pt = true;
-												batch_unapplied_pt = true;
-											}
-											if (test_bit(bit, m->bar_pt_bloom) ||
-											    test_bit(bit, m->bar1_pt_bloom)) {
-												batch_dirty_bar = true;
-												batch_sem_valid = false;
-												batch_touched_pt = true;
-												batch_unapplied_pt = true;
-											}
-										}
-										if (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) {
-											u64 sv = va_pg & ~0x1fffffULL;
-											if (batch_miss_va_cnt < ARRAY_SIZE(m->ce_batch_miss_vas))
-												batch_miss_vas[batch_miss_va_cnt++] = sv;
-											batch_pre_copied = true;
-										}
-									} else {
-										u64 slot_lo = dst_va & ~0x1fffffULL;
-										u64 slot_hi = (dst_va + dst_span - 1ULL) & ~0x1fffffULL;
-										u64 sv;
-										for (sv = slot_lo; sv <= slot_hi; sv += 0x200000ULL) {
-											if (batch_miss_va_cnt < ARRAY_SIZE(m->ce_batch_miss_vas))
-												batch_miss_vas[batch_miss_va_cnt++] = sv;
-											else
-												batch_dirty_full = true;
-											if (sv > slot_hi - 0x200000ULL)
-												break;
-										}
-										batch_pre_copied = true;
-										break;
-									}
-									if (va_pg > va_end - 0x1000ULL)
-										break;
-									va_pg += 0x1000ULL;
-								}
-							} else if (dst_va) {
-								u64 dst_pa = 0;
-								bool dst_sys = false;
-								if (mdev_chan_gmmu_walk(m, ch, dst_va, &dst_pa, &dst_sys)) {
-									u64 slot_lo = dst_va & ~0x1fffffULL;
-									u64 slot_hi = (dst_va + dst_span - 1ULL) & ~0x1fffffULL;
-									u64 sv;
-									for (sv = slot_lo; sv <= slot_hi; sv += 0x200000ULL) {
-										if (batch_miss_va_cnt < ARRAY_SIZE(m->ce_batch_miss_vas))
-											batch_miss_vas[batch_miss_va_cnt++] = sv;
-										if (sv > slot_hi - 0x200000ULL)
-											break;
-									}
-									batch_dirty_full = true;
-									batch_pre_copied = true;
-								} else if (!dst_sys && test_bit((unsigned long)((dst_pa >> 12) & 0xffffULL), m->pt_page_bloom)) {
-									batch_dirty_full = true;
-									batch_sem_valid = false;
-									batch_touched_pt = true;
-									batch_unapplied_pt = true;
-								} else if (m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) {
-									u64 slot_lo = dst_va & ~0x1fffffULL;
-									u64 slot_hi = (dst_va + dst_span - 1ULL) & ~0x1fffffULL;
-									u64 sv;
-									for (sv = slot_lo; sv <= slot_hi; sv += 0x200000ULL) {
-										if (batch_miss_va_cnt < ARRAY_SIZE(m->ce_batch_miss_vas))
-											batch_miss_vas[batch_miss_va_cnt++] = sv;
-										if (sv > slot_hi - 0x200000ULL)
-											break;
-									}
-									batch_pre_copied = true;
-								}
-							}
-						}
-						if (batch_ok && ((val >> 3) & 3u) != 0u) {
-							u64 sva = ((u64)(ce_sem_hi & 0x1ffffu) << 32) | (u64)ce_sem_lo;
-							if (sva) {
-								batch_sem_va = sva;
-								batch_sem_val = ce_sem_pay;
-								batch_sem_valid = true;
-							}
-						}
-						in_hi_p = -1;
-						in_lo_p = -1;
-						out_hi_p = -1;
-						out_lo_p = -1;
-						break;
-					}
-					default:
-						break;
-					}
-				}
-				i += cnt;
-			}
-			if (!batch_ok) {
+			s_rc = vgpu_ce_scan_pb_v1(m->ce_batch_state, &scan_ops, pb, dw, &dirty_u32);
+			if (s_rc != VGPU_OK) {
 				if (pb_heap)
 					kvfree(pb);
 				ok_all = false;
 				break;
 			}
-			if (dirty) {
+			if (dirty_u32) {
 				spb = kmalloc(sizeof(*spb), GFP_KERNEL);
 				if (!spb) {
 					if (pb_heap)
@@ -3098,24 +2597,33 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 		steps++;
 	}
 
+	memset(&sum, 0, sizeof(sum));
+	(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, &sum,
+				      m->ce_batch_dirty_pages, ARRAY_SIZE(m->ce_batch_dirty_pages),
+				      m->ce_batch_miss_vas, ARRAY_SIZE(m->ce_batch_miss_vas));
+	if (!ok_all && sum.fail_reason != 0u) {
+		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
+				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+	}
+
 	/* If an unsatisfied leading ACQUIRE blocked PT pre-copy OR guards a currently-unmapped
 	 * DST_VIRT (cross-channel paging fence), abort cleanly without committing so the caller
 	 * can wait for the semaphore with chan_lock unlocked (deadlock-free), mirror the newly
 	 * landed PTE path, and re-translate once satisfied. */
-	if (ok_all && retry_sem && batch_unsat_acq &&
-	    (batch_unapplied_pt || batch_miss_va_cnt > 0u) && unsat_sva) {
+	if (ok_all && retry_sem && sum.batch_unsat_acq &&
+	    (sum.batch_unapplied_pt || sum.miss_va_cnt > 0u) && sum.unsat_sva) {
 		u64 rpa = 0;
 		bool rsys = false;
-		if (!mdev_chan_gmmu_walk(m, ch, unsat_sva, &rpa, &rsys)) {
+		if (!mdev_chan_gmmu_walk(m, ch, sum.unsat_sva, &rpa, &rsys)) {
 			u32 mi;
 			retry_sem->needed = true;
-			retry_sem->is_va_miss = (batch_miss_va_cnt > 0u);
+			retry_sem->is_va_miss = (sum.miss_va_cnt > 0u);
 			retry_sem->pa = rpa;
 			retry_sem->is_sys = rsys;
-			retry_sem->val = unsat_want;
-			retry_sem->miss_va_cnt = min_t(u32, batch_miss_va_cnt, ARRAY_SIZE(retry_sem->miss_vas));
+			retry_sem->val = sum.unsat_want;
+			retry_sem->miss_va_cnt = min_t(u32, sum.miss_va_cnt, ARRAY_SIZE(retry_sem->miss_vas));
 			for (mi = 0; mi < retry_sem->miss_va_cnt; mi++)
-				retry_sem->miss_vas[mi] = batch_miss_vas[mi];
+				retry_sem->miss_vas[mi] = m->ce_batch_miss_vas[mi];
 			list_for_each_entry_safe(spb, spb_tmp, &staged_pbs, lnode) {
 				list_del(&spb->lnode);
 				kvfree(spb->pb);
@@ -3166,61 +2674,61 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 		return false;
 
 	/* Commit persistent channel CE register state + dirty page tracking. */
-	ch->ce_subch_mask = subch_mask;
-	ch->ce_src_pm = src_pm;
-	ch->ce_dst_pm = dst_pm;
-	ch->ce_in_hi = in_hi;
-	ch->ce_in_lo = in_lo;
-	ch->ce_out_hi = out_hi;
-	ch->ce_out_lo = out_lo;
-	ch->ce_pitch_in = pitch_in;
-	ch->ce_pitch_out = pitch_out;
-	ch->ce_line_len = line_len;
-	ch->ce_line_cnt = line_cnt;
-	ch->ce_remap_ca = remap_ca;
-	ch->ce_remap_cb = remap_cb;
-	ch->ce_remap_comp = remap_comp;
-	ch->ce_sem_hi = ce_sem_hi;
-	ch->ce_sem_lo = ce_sem_lo;
-	ch->ce_sem_pay = ce_sem_pay;
-	ch->host_sem_hi = host_sem_hi;
-	ch->host_sem_lo = host_sem_lo;
-	ch->host_sem_pay = host_sem_pay;
-	ch->host_sem_hi2 = host_sem_hi2;
-	ch->host_sem_lo2 = host_sem_lo2;
-	ch->host_sem_pay2 = host_sem_pay2;
+	ch->ce_subch_mask = sum.regs.subch_mask;
+	ch->ce_src_pm = sum.regs.src_pm;
+	ch->ce_dst_pm = sum.regs.dst_pm;
+	ch->ce_in_hi = sum.regs.in_hi;
+	ch->ce_in_lo = sum.regs.in_lo;
+	ch->ce_out_hi = sum.regs.out_hi;
+	ch->ce_out_lo = sum.regs.out_lo;
+	ch->ce_pitch_in = sum.regs.pitch_in;
+	ch->ce_pitch_out = sum.regs.pitch_out;
+	ch->ce_line_len = sum.regs.line_len;
+	ch->ce_line_cnt = sum.regs.line_cnt;
+	ch->ce_remap_ca = sum.regs.remap_ca;
+	ch->ce_remap_cb = sum.regs.remap_cb;
+	ch->ce_remap_comp = sum.regs.remap_comp;
+	ch->ce_sem_hi = sum.regs.ce_sem_hi;
+	ch->ce_sem_lo = sum.regs.ce_sem_lo;
+	ch->ce_sem_pay = sum.regs.ce_sem_pay;
+	ch->host_sem_hi = sum.regs.host_sem_hi;
+	ch->host_sem_lo = sum.regs.host_sem_lo;
+	ch->host_sem_pay = sum.regs.host_sem_pay;
+	ch->host_sem_hi2 = sum.regs.host_sem_hi2;
+	ch->host_sem_lo2 = sum.regs.host_sem_lo2;
+	ch->host_sem_pay2 = sum.regs.host_sem_pay2;
 	ch->last_gp_put = cur;
-	ch->carry_non_ce_skip = carry_non_ce_skip;
+	ch->carry_non_ce_skip = sum.regs.carry_non_ce_skip;
 
-	if (batch_dirty_full) {
+	if (sum.batch_dirty_full) {
 		mdev_mark_pt_full_resync(m);
 		ch->ce_dirty_full = true;
 	} else {
 		u32 di;
-		for (di = 0; di < batch_dirty_cnt; di++) {
-			mdev_mark_pt_page_dirty(m, batch_dirty_pages[di]);
-			mdev_chan_note_ce_dirty_page(ch, batch_dirty_pages[di]);
+		for (di = 0; di < sum.dirty_cnt; di++) {
+			mdev_mark_pt_page_dirty(m, m->ce_batch_dirty_pages[di]);
+			mdev_chan_note_ce_dirty_page(ch, m->ce_batch_dirty_pages[di]);
 		}
-		for (di = 0; di < batch_miss_va_cnt; di++)
-			mdev_mark_va_path_dirty(m, ch, batch_miss_vas[di]);
+		for (di = 0; di < sum.miss_va_cnt; di++)
+			mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
 	}
-	if (batch_dirty_bar) {
+	if (sum.batch_dirty_bar) {
 		ch->ce_dirty_bar = true;
 		atomic_inc(&m->bar_tlb_gen);
 	}
-	if (batch_touched_pt || batch_did_phys) {
-		ch->ce_sem_valid = batch_sem_valid;
-		ch->ce_sem_va = batch_sem_va;
-		ch->ce_sem_val = batch_sem_val;
+	if (sum.batch_touched_pt || sum.batch_did_phys) {
+		ch->ce_sem_valid = sum.batch_sem_valid != 0u;
+		ch->ce_sem_va = sum.batch_sem_va;
+		ch->ce_sem_val = sum.batch_sem_val;
 	}
 	if (out_touched_pt)
-		*out_touched_pt = batch_touched_pt;
+		*out_touched_pt = sum.batch_touched_pt != 0u;
 	if (out_did_phys)
-		*out_did_phys = batch_did_phys;
+		*out_did_phys = sum.batch_did_phys != 0u;
 	if (out_pre_copied)
-		*out_pre_copied = batch_pre_copied;
+		*out_pre_copied = sum.batch_pre_copied != 0u;
 	if (out_unapplied_pt)
-		*out_unapplied_pt = batch_unapplied_pt;
+		*out_unapplied_pt = sum.batch_unapplied_pt != 0u;
 	return true;
 }
 
@@ -3952,7 +3460,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			    hcls == 0xc597u || hcls == 0xc5c0u ||
 			    hcls == 0xc7b0u || hcls == 0xc6b0u || hcls == 0xc4b0u || hcls == 0xb8b0u ||
 			    hcls == 0xc7b7u || hcls == 0xc6b7u || hcls == 0xc4b7u ||
-			    mdev_is_ce_class(hcls)) {
+			    vgpu_ce_is_class_v1(hcls)) {
 				bool is_gemul = false;
 				u32 ck;
 				mutex_lock(&m->chan_lock);
@@ -3974,7 +3482,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				}
 				mdev_sync_all_vas(m);
 				mutex_lock(&m->chan_lock);
-				if (mdev_is_ce_class(hcls)) {
+				if (vgpu_ce_is_class_v1(hcls)) {
 					for (ck = 0; ck < ARRAY_SIZE(m->chans); ck++) {
 						if (m->chans[ck].active &&
 						    m->chans[ck].hc == hc && m->chans[ck].ho == hp) {
@@ -6680,6 +6188,8 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->bar1_scratch = NULL;
 	kvfree(m->vas_scratch);
 	m->vas_scratch = NULL;
+	kvfree(m->ce_batch_state);
+	m->ce_batch_state = NULL;
 	kvfree(m->rpc_req_buf);
 	kvfree(m->rpc_tx_host_buf);
 	kvfree(m->rpc_rsp_buf);
@@ -8043,13 +7553,14 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->fence_q = kvzalloc(vgpu_fence_queue_storage_size(), GFP_KERNEL);
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
+	m->ce_batch_state = kvzalloc(vgpu_ce_batch_size_v1(), GFP_KERNEL);
 	m->rpc_req_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_tx_host_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_rsp_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_frame_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS_CAP;
 	if (!m->bar0_model || !m->hmap || !m->tmap || !m->rel_fsm || !m->fence_q ||
-	    !m->bar1_scratch || !m->vas_scratch ||
+	    !m->bar1_scratch || !m->vas_scratch || !m->ce_batch_state ||
 	    !m->rpc_req_buf || !m->rpc_tx_host_buf || !m->rpc_rsp_buf || !m->rpc_frame_buf) {
 		rc = -ENOMEM;
 		goto err_put;

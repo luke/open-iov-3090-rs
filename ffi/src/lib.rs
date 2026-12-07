@@ -30,6 +30,8 @@ use vgpu_hw::traits::{Clock, GspQueue, HwError, Mmio};
 
 mod boot_ffi;
 pub use boot_ffi::*;
+mod ce_ffi;
+pub use ce_ffi::*;
 mod heap_ffi;
 pub use heap_ffi::*;
 mod mdev_ffi;

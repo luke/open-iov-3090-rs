@@ -989,6 +989,98 @@ int32_t  vgpu_vas_mirror_pd3_v1(
 uint64_t vgpu_translate_bar1_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
 uint64_t vgpu_translate_vas_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
 
+/* -------------------------------------------------------------------------
+ * Phase 4 C-TCB shrink exports: Unified CE Pushbuffer Scanner, Physical
+ * VID/SYS Relocator, and Whole-Batch Pre-Copy Safety (Astra Finding #2)
+ * ------------------------------------------------------------------------- */
+
+#define VGPU_CE_BLOOM_PT  (1u << 0)
+#define VGPU_CE_BLOOM_BAR (1u << 1)
+
+struct vgpu_ce_chan_regs {
+    uint32_t carry_non_ce_skip;
+    uint8_t  subch_mask;
+    uint8_t  _pad[3];
+    uint32_t src_pm;
+    uint32_t dst_pm;
+    uint32_t in_hi;
+    uint32_t in_lo;
+    uint32_t out_hi;
+    uint32_t out_lo;
+    uint32_t pitch_in;
+    uint32_t pitch_out;
+    uint32_t line_len;
+    uint32_t line_cnt;
+    uint32_t remap_ca;
+    uint32_t remap_cb;
+    uint32_t remap_comp;
+    uint32_t ce_sem_hi;
+    uint32_t ce_sem_lo;
+    uint32_t ce_sem_pay;
+    uint32_t host_sem_hi;
+    uint32_t host_sem_lo;
+    uint32_t host_sem_pay;
+    uint32_t host_sem_hi2;
+    uint32_t host_sem_lo2;
+    uint32_t host_sem_pay2;
+};
+
+typedef int32_t  (*vgpu_ce_pin_gpa_fn)(void *ctx, uint64_t gpa, uint64_t *out_hdma);
+typedef uint32_t (*vgpu_ce_wait_acq_fn)(void *ctx, uint64_t sva, uint32_t want);
+typedef int32_t  (*vgpu_ce_walk_va_fn)(void *ctx, uint64_t va, uint64_t *out_pa, uint32_t *out_is_sys);
+typedef uint32_t (*vgpu_ce_test_bloom_fn)(void *ctx, uint64_t gpa);
+typedef uint32_t (*vgpu_ce_vram_zero_fn)(void *ctx, uint64_t h_pa, size_t len);
+typedef uint32_t (*vgpu_ce_stage_sys_fn)(void *ctx, uint64_t g_src_pa, uint64_t h_pa, size_t len);
+typedef uint32_t (*vgpu_ce_stage_va_fn)(void *ctx, uint64_t src_va, uint64_t h_pa, size_t len);
+typedef uint32_t (*vgpu_ce_stage_fill_fn)(void *ctx, uint8_t kind, uint32_t ca, uint32_t cb, uint64_t h_pa, size_t len);
+
+struct vgpu_ce_scan_ops {
+    void                 *ctx;
+    vgpu_ce_pin_gpa_fn    pin_gpa;
+    vgpu_ce_wait_acq_fn   wait_acquire_sem;
+    vgpu_ce_walk_va_fn    walk_chan_va;
+    vgpu_ce_test_bloom_fn test_bloom;
+    vgpu_ce_vram_zero_fn  is_host_vram_zero;
+    vgpu_ce_stage_sys_fn  stage_precopy_sys;
+    vgpu_ce_stage_va_fn   stage_precopy_va;
+    vgpu_ce_stage_fill_fn stage_precopy_fill;
+};
+
+struct vgpu_ce_batch_summary {
+    struct vgpu_ce_chan_regs regs;
+    uint32_t batch_sem_valid;
+    uint32_t batch_sem_val;
+    uint64_t batch_sem_va;
+    uint32_t batch_unsat_acq;
+    uint32_t unsat_want;
+    uint64_t unsat_sva;
+    uint32_t batch_pre_copied;
+    uint32_t batch_unapplied_pt;
+    uint32_t batch_touched_pt;
+    uint32_t batch_did_phys;
+    uint32_t batch_dirty_bar;
+    uint32_t batch_dirty_full;
+    uint32_t dirty_cnt;
+    uint32_t miss_va_cnt;
+    uint32_t fail_reason;
+    uint32_t _pad;
+    uint64_t fail_word0;
+    uint64_t fail_word1;
+};
+
+struct vgpu_ce_batch_state;
+uint32_t vgpu_ce_is_class_v1(uint32_t cls16);
+uint32_t vgpu_ce_precopy_entries_valid_v1(const uint8_t *data, size_t len);
+uint32_t vgpu_ce_precopy_remap_kind_v1(uint32_t remap_comp, uint32_t remap_ca, uint64_t dst_span);
+int32_t  vgpu_ce_plan_phys_vid_v1(uint64_t slice_base, uint64_t slice_size, uint64_t g_pa, uint64_t span, uint32_t is_dst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_h_pa);
+size_t   vgpu_ce_batch_size_v1(void);
+size_t   vgpu_ce_batch_align_v1(void);
+int32_t  vgpu_ce_batch_init_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_chan_regs *regs, uint32_t is_ce_chan, uint32_t fence_pending, uint64_t slice_base, uint64_t slice_size, const uint64_t *insts, uint32_t inst_cnt);
+uint32_t vgpu_ce_batch_carry_skip_v1(const struct vgpu_ce_batch_state *storage);
+uint32_t vgpu_ce_batch_try_skip_dw_v1(struct vgpu_ce_batch_state *storage, uint32_t dw);
+int32_t  vgpu_ce_scan_pb_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_scan_ops *ops, uint32_t *pb, uint32_t dw, uint32_t *out_dirty);
+int32_t  vgpu_ce_batch_finish_v1(const struct vgpu_ce_batch_state *storage, struct vgpu_ce_batch_summary *out_summary, uint64_t *out_dirty_pages, uint32_t dirty_cap, uint64_t *out_miss_vas, uint32_t miss_cap);
+
 #ifdef __cplusplus
 }
 #endif

@@ -61,7 +61,12 @@ SYMS := \
 	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 vgpu_ga102_va_indices_v1 \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
-	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1
+	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
+	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
+	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
+	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
+	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
+	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -89,7 +94,12 @@ TCB_SYMS := \
 	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 vgpu_ga102_va_indices_v1 \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
-	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1
+	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
+	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
+	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
+	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
+	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
+	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

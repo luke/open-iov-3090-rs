@@ -400,11 +400,13 @@ pub fn overlaps_any_inst(gpa: u64, len: u64, insts: &[u64], cnt: usize) -> (r: b
         Some(e) => e,
         None => return true,
     };
+    let n = if cnt <= insts.len() { cnt } else { insts.len() };
     let mut i: usize = 0;
-    while i < cnt
+    while i < n
         invariant
-            i <= cnt,
-            cnt <= insts@.len(),
+            n == cnt,
+            i <= n,
+            n <= insts@.len(),
             (end as int) == (gpa as int) + (len as int),
             forall|k: int|
                 0 <= k < (i as int) ==> !(
@@ -413,7 +415,7 @@ pub fn overlaps_any_inst(gpa: u64, len: u64, insts: &[u64], cnt: usize) -> (r: b
                         && (gpa as int) < (insts@[k] as int) + (INST_BLOCK_BYTES as int)
                         && (gpa as int) + (len as int) > (insts@[k] as int)
                 ),
-        decreases cnt - i,
+        decreases n - i,
     {
         let inst = insts[i];
         if inst != 0 {
@@ -423,7 +425,7 @@ pub fn overlaps_any_inst(gpa: u64, len: u64, insts: &[u64], cnt: usize) -> (r: b
                 }
             }
         }
-        i += 1;
+        i = i + 1;
     }
     false
 }

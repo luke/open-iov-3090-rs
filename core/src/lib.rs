@@ -42,6 +42,7 @@ mod globals {
 pub mod allowlist;
 pub mod bar1_rebar;
 pub mod ce_guard;
+pub mod ce_precopy;
 pub mod fbheap;
 pub mod gmmu;
 pub mod gmmu_ga102;

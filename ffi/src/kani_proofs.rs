@@ -13,6 +13,9 @@
 
 use core::ptr;
 
+use super::ce_ffi::{
+    vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1, vgpu_ce_precopy_remap_kind_v1,
+};
 use super::mmu_ffi::{
     vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
     vgpu_translate_vas_leaf_v1,
@@ -1203,6 +1206,92 @@ fn prove_astra_c1_bar1_exclusion_and_vas_ro() {
             if gpa <= inst && gpa + 0x1_0000 > inst {
                 assert_ne!(vas_h & (1u64 << 6), 0);
             }
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_precopy_rejects_mixed_unmap_sparse() {
+    let w0: u64 = kani::any();
+    let w1: u64 = kani::any();
+    let mut buf = [0u8; 16];
+    let b0 = w0.to_le_bytes();
+    let b1 = w1.to_le_bytes();
+    buf[0..8].copy_from_slice(&b0);
+    buf[8..16].copy_from_slice(&b1);
+
+    unsafe {
+        assert_eq!(vgpu_ce_precopy_entries_valid_v1(ptr::null(), 16), 0);
+        let ok = vgpu_ce_precopy_entries_valid_v1(buf.as_ptr(), 16);
+        let both_valid = (w0 & 7) != 0 && (w1 & 7) != 0;
+        assert_eq!(ok != 0, both_valid);
+        // Specifically: valid word0 + invalid(0x0) or sparse(0x8) word1 MUST be rejected!
+        if (w0 & 7) != 0 && (w1 == 0 || w1 == 8) {
+            assert_eq!(ok, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_precopy_log_blocks_mixed_copy_fill_overlap() {
+    use vgpu_core::ce_precopy::PreCopyRangeLog;
+
+    let mut log = PreCopyRangeLog::new();
+    let a: u64 = kani::any();
+    let alen: u64 = kani::any();
+    let b: u64 = kani::any();
+    let blen: u64 = kani::any();
+    kani::assume(alen > 0 && alen <= 0x4_0000);
+    kani::assume(blen > 0 && blen <= 0x4_0000);
+    kani::assume(a <= u64::MAX - alen);
+    kani::assume(b <= u64::MAX - blen);
+
+    assert!(log.check_and_record(a, alen));
+    let second_ok = log.check_and_record(b, blen);
+    let overlaps = a < b + blen && b < a + alen;
+    assert_eq!(second_ok, !overlaps);
+
+    // REMAP fill kind MUST reject remap_ca with low 3 bits == 0 (0x0 invalid or 0x8 sparse).
+    let rc_comp: u32 = kani::any();
+    let rc_ca: u32 = kani::any();
+    let dspan: u64 = kani::any();
+    let kind = vgpu_ce_precopy_remap_kind_v1(rc_comp, rc_ca, dspan);
+    if (rc_ca & 7) == 0 {
+        assert_eq!(kind, 0);
+    }
+    if kind != 0 {
+        assert!(kind == 1 || kind == 2);
+        assert!(dspan >= 8 && (dspan & 7) == 0);
+    }
+}
+
+#[kani::proof]
+fn prove_ce_phys_vid_dst_blocks_inst_base_and_oob() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let inst: u64 = 0x0010_0000;
+    let insts = [inst];
+    let g_pa: u64 = kani::any();
+    let span: u64 = kani::any();
+    let is_dst: u32 = kani::any();
+    let mut h_pa: u64 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_ce_plan_phys_vid_v1(sl_base, sl_size, g_pa, span, 1, insts.as_ptr(), 1, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_ce_plan_phys_vid_v1(sl_base, sl_size, g_pa, span, is_dst, insts.as_ptr(), 1, &mut h_pa);
+        if rc == VGPU_OK {
+            assert!(span > 0);
+            assert!(g_pa <= sl_size && span <= sl_size - g_pa);
+            assert_eq!(h_pa, sl_base + g_pa);
+            if is_dst != 0 {
+                // Astra C1: destination write cannot touch [inst, inst + 0x1000).
+                assert!(g_pa + span <= inst || g_pa >= inst + 0x1000);
+            }
+        } else {
+            assert_eq!(h_pa, 0);
         }
     }
 }

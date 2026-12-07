@@ -14,7 +14,9 @@
 use core::ptr;
 
 use super::ce_ffi::{
-    vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1, vgpu_ce_precopy_remap_kind_v1,
+    VgpuCeBatchSummaryC, VgpuCeChanRegsC, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1,
+    vgpu_ce_batch_size_v1, vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1,
+    vgpu_ce_precopy_monotonic_valid_v1, vgpu_ce_precopy_remap_kind_v1,
 };
 use super::mmu_ffi::{
     vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
@@ -1245,10 +1247,10 @@ fn prove_precopy_log_blocks_mixed_copy_fill_overlap() {
     let alen: u64 = kani::any();
     let b: u64 = kani::any();
     let blen: u64 = kani::any();
-    kani::assume(alen > 0 && alen <= 0x4_0000);
-    kani::assume(blen > 0 && blen <= 0x4_0000);
-    kani::assume(a <= u64::MAX - alen);
-    kani::assume(b <= u64::MAX - blen);
+    kani::assume(alen >= 8 && alen <= 0x4_0000 && (alen & 7) == 0);
+    kani::assume(blen >= 8 && blen <= 0x4_0000 && (blen & 7) == 0);
+    kani::assume((a & 7) == 0 && a <= u64::MAX - alen);
+    kani::assume((b & 7) == 0 && b <= u64::MAX - blen);
 
     assert!(log.check_and_record(a, alen));
     let second_ok = log.check_and_record(b, blen);
@@ -1411,5 +1413,135 @@ fn prove_rpc_pci_bar1_clamp_and_static_info_bounds() {
             vgpu_rpc_patch_static_info_v1(short_buf.as_mut_ptr(), 32, 0x8000_0000),
             VGPU_ERR_INVAL
         );
+    }
+}
+
+/// Kani harness #32 (Astra Review Critical #1): symbolic `PD0.big` discrimination
+/// proves a non-leaf with valid PDE aperture and `VOL=1` NEVER decodes as `Sparse`.
+#[kani::proof]
+fn prove_pd0_big_vol_dir_never_sparse() {
+    use vgpu_core::gmmu_ga102::{CANONICAL_SPARSE, Pd0BigEntry, decode_ga102_pd0_big};
+
+    let raw: u64 = kani::any();
+    let d = decode_ga102_pd0_big(raw);
+    let is_leaf = (raw & 1) != 0;
+    let ap = (raw >> 1) & 3;
+    if !is_leaf && ap != 0 {
+        assert!(!matches!(d, Pd0BigEntry::Sparse));
+        if ap == 1 {
+            assert!(matches!(d, Pd0BigEntry::DirVid(_)));
+        } else {
+            assert!(matches!(d, Pd0BigEntry::DirSys(_)));
+        }
+    }
+    if matches!(d, Pd0BigEntry::Sparse) {
+        assert!(!is_leaf && ap == 0 && (raw & 8) != 0);
+        assert_eq!(CANONICAL_SPARSE, 0x8);
+    }
+}
+
+/// Kani harness #33 (Astra Review High #8 + monotonic PD0): proves
+/// `vgpu_ce_precopy_monotonic_valid_v1` rejects any `0x8` sparse entry or
+/// clearing of a non-zero slot, and `PreCopyRangeLog` rejects unaligned
+/// destinations and overlaps with earlier deferred writes.
+#[kani::proof]
+fn prove_ce_monotonic_precopy_and_deferred_log() {
+    use vgpu_core::ce_precopy::PreCopyRangeLog;
+
+    let old_b: [u8; 16] = kani::any();
+    let new_b: [u8; 16] = kani::any();
+    let ok = unsafe { vgpu_ce_precopy_monotonic_valid_v1(old_b.as_ptr(), new_b.as_ptr(), 16) };
+    if ok == 1 {
+        assert!((new_b[0] & 7) != 0 || (new_b[8] & 7) != 0);
+        if (new_b[0] & 7) == 0 {
+            assert_eq!(new_b[0..8], [0u8; 8]);
+            assert_eq!(old_b[0..8], [0u8; 8]);
+        }
+        if (new_b[8] & 7) == 0 {
+            assert_eq!(new_b[8..16], [0u8; 8]);
+            assert_eq!(old_b[8..16], [0u8; 8]);
+        }
+    }
+
+    let mut log = PreCopyRangeLog::new();
+    let h_pa: u64 = kani::any();
+    kani::assume(h_pa < (1u64 << 40));
+    if (h_pa & 7) != 0 {
+        assert!(!log.can_record(h_pa, 16));
+    } else {
+        log.record_deferred(h_pa, 16);
+        assert!(!log.can_record(h_pa, 16));
+        assert!(!log.check_and_record(h_pa, 16));
+    }
+}
+
+/// Kani harness #34 (Astra Review Medium #14): proves `vgpu_ce_batch_finish_v1`
+/// rejects null output arrays when capacity > 0 and never reports more copied
+/// entries than capacity.
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_ce_batch_finish_ffi_contract() {
+    let mut storage = [0u64; 1024];
+    let regs = VgpuCeChanRegsC {
+        carry_non_ce_skip: 0,
+        subch_mask: 0x10,
+        pad: [0; 3],
+        src_pm: 1,
+        dst_pm: 0,
+        in_hi: 0,
+        in_lo: 0,
+        out_hi: 0,
+        out_lo: 0,
+        pitch_in: 0,
+        pitch_out: 0,
+        line_len: 16,
+        line_cnt: 1,
+        remap_ca: 0,
+        remap_cb: 0,
+        remap_comp: 0,
+        ce_sem_hi: 0,
+        ce_sem_lo: 0,
+        ce_sem_pay: 0,
+        host_sem_hi: 0,
+        host_sem_lo: 0,
+        host_sem_pay: 0,
+        host_sem_hi2: 0,
+        host_sem_lo2: 0,
+        host_sem_pay2: 0,
+    };
+    let mut sum = core::mem::MaybeUninit::<VgpuCeBatchSummaryC>::uninit();
+    let mut dirty_out = [0u64; 2];
+    let mut miss_out = [0u64; 2];
+
+    unsafe {
+        assert!(vgpu_ce_batch_size_v1() <= core::mem::size_of_val(&storage));
+        let st_ptr = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        assert_eq!(
+            vgpu_ce_batch_init_v1(st_ptr, &regs, 1, 0, 0x1_0000_0000, 0x1000_0000, ptr::null(), 0),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(st_ptr, sum.as_mut_ptr(), ptr::null_mut(), 2, miss_out.as_mut_ptr(), 2),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(st_ptr, sum.as_mut_ptr(), dirty_out.as_mut_ptr(), 2, ptr::null_mut(), 2),
+            VGPU_ERR_INVAL
+        );
+        let dcap: u32 = kani::any();
+        let mcap: u32 = kani::any();
+        kani::assume(dcap <= 2 && mcap <= 2);
+        let rc = vgpu_ce_batch_finish_v1(
+            st_ptr,
+            sum.as_mut_ptr(),
+            dirty_out.as_mut_ptr(),
+            dcap,
+            miss_out.as_mut_ptr(),
+            mcap,
+        );
+        assert_eq!(rc, VGPU_OK);
+        let s = sum.assume_init();
+        assert!(s.dirty_cnt <= dcap);
+        assert!(s.miss_va_cnt <= mcap);
     }
 }

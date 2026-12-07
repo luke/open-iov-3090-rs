@@ -63,6 +63,7 @@ SYMS := \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
 	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
+	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
@@ -100,6 +101,7 @@ TCB_SYMS := \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
 	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
+	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
@@ -119,18 +121,44 @@ rust-obj:
 	@echo "=== undefined symbols required by Rust staticlib ==="
 	nm -u vgpu_rs_rust.o_shipped
 
+# Explicitly allowed kernel/compiler extern symbols for panic-never link gate
+# (Astra Review Finding #13: reject any unexpected undefined symbol, including
+# panic markers, formatting/alloc stubs, or missing TCB_SYMS roots).
+ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk)$$
+
 rust-obj-check:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
 		-p vgpu-staticlib --no-default-features --features panic-never \
 		--target x86_64-unknown-none -Zbuild-std=core
 	ld --gc-sections -e vgpu_range_ok $(addprefix -u ,$(TCB_SYMS)) \
 		--unresolved-symbols=ignore-all $(A) -o vgpu_rs_rust.check.elf
-	@if nm -u vgpu_rs_rust.check.elf | grep -q vgpu_core_panic_is_reachable; then \
+	@set -eu; \
+	missing=0; \
+	defined=$$(nm --defined-only -g vgpu_rs_rust.check.elf | awk '{print $$3}'); \
+	for sym in $(TCB_SYMS); do \
+		if ! printf '%s\n' "$$defined" | grep -qx "$$sym"; then \
+			echo "ERROR: TCB_SYMS root '$$sym' is NOT defined in vgpu_rs_rust.check.elf!" >&2; \
+			missing=1; \
+		fi; \
+	done; \
+	if [ "$$missing" -ne 0 ]; then \
+		rm -f vgpu_rs_rust.check.elf; \
+		exit 1; \
+	fi; \
+	if nm -u vgpu_rs_rust.check.elf | grep -q vgpu_core_panic_is_reachable; then \
 		echo "ERROR: panic path survived optimization in TCB_SYMS!" >&2; \
 		rm -f vgpu_rs_rust.check.elf; \
 		exit 1; \
-	fi
-	@echo "=== panic-never check PASS for all TCB_SYMS (undefined symbols) ==="
+	fi; \
+	bad_undef=$$(nm -u vgpu_rs_rust.check.elf | awk '{print $$NF}' | grep -Ev '$(ALLOWED_EXTERNS)' || true); \
+	if [ -n "$$bad_undef" ]; then \
+		echo "ERROR: unexpected undefined symbols in TCB_SYMS:" >&2; \
+		printf '%s\n' "$$bad_undef" >&2; \
+		rm -f vgpu_rs_rust.check.elf; \
+		exit 1; \
+	fi; \
+	cnt=$$(printf '%s\n' $(TCB_SYMS) | wc -w | tr -d ' '); \
+	echo "=== panic-never check PASS: $$cnt/$$cnt TCB_SYMS defined, 0 unexpected undefs ==="
 	@nm -u vgpu_rs_rust.check.elf
 	@rm -f vgpu_rs_rust.check.elf
 

@@ -18,7 +18,7 @@ use vgpu_hw::mdev_mmu::{
     VasMirrorScratch, VasPtNodeInfo, WalkRoot, bar1_mirror_pd0_v1, gmmu_walk_v1, vas_mirror_pd3_v1,
 };
 
-use crate::{VGPU_ERR_INVAL, VGPU_OK};
+use crate::{VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_OK};
 
 // ---------------------------------------------------------------------------
 // 1. GA102 GMMU V2 Walker FFI
@@ -357,7 +357,7 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v1(
     unsafe {
         ptr::write(out_stats, out);
     }
-    VGPU_OK
+    if st.ok { VGPU_OK } else { VGPU_ERR_PRI }
 }
 
 // ---------------------------------------------------------------------------

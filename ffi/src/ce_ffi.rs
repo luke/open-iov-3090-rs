@@ -10,7 +10,8 @@ use core::ptr;
 use core::slice;
 
 use vgpu_core::ce_precopy::{
-    ce_plan_phys_vid, is_ce_class, precopy_entries_all_valid, precopy_remap_fill_kind,
+    ce_plan_phys_vid, is_ce_class, precopy_entries_all_valid, precopy_monotonic_valid,
+    precopy_remap_fill_kind,
 };
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
@@ -265,6 +266,29 @@ pub unsafe extern "C" fn vgpu_ce_precopy_entries_valid_v1(data: *const u8, len: 
     // SAFETY: Caller guarantees `data` points to `len` readable bytes.
     let bytes = unsafe { slice::from_raw_parts(data, len) };
     u32::from(precopy_entries_all_valid(bytes))
+}
+
+/// Verus-proved monotonic pre-copy safety check (Astra Finding #2 + GA102 16-byte
+/// PD0 pairs): returns `1` iff `new_data` installs at least one valid PTE/PDE and
+/// every `0x0` word only overwrites an already-`0x0` word in `old_data` (never
+/// pre-copies `0x8` sparse and never clears a non-zero slot).
+///
+/// # Safety
+/// If `len > 0`, `old_data` and `new_data` must each point to `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_precopy_monotonic_valid_v1(
+    old_data: *const u8,
+    new_data: *const u8,
+    len: usize,
+) -> u32 {
+    if old_data.is_null() || new_data.is_null() || len == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `old_data` points to `len` readable bytes.
+    let old_bytes = unsafe { slice::from_raw_parts(old_data, len) };
+    // SAFETY: Caller guarantees `new_data` points to `len` readable bytes.
+    let new_bytes = unsafe { slice::from_raw_parts(new_data, len) };
+    u32::from(precopy_monotonic_valid(old_bytes, new_bytes))
 }
 
 /// Verus-proved REMAP constant-fill pre-copy validation (`0 = unsafe`, `1 = 4B`, `2 = 8B`).
@@ -541,12 +565,23 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
     {
         return VGPU_ERR_INVAL;
     }
+    // Validate output buffers up front (Astra Review Finding #14):
+    // if a non-zero capacity is supplied, the corresponding output pointer must
+    // be non-null and aligned; never report copied counts for uncopied entries.
+    if dirty_cap > 0 && (out_dirty_pages.is_null() || !out_dirty_pages.is_aligned()) {
+        return VGPU_ERR_INVAL;
+    }
+    if miss_cap > 0 && (out_miss_vas.is_null() || !out_miss_vas.is_aligned()) {
+        return VGPU_ERR_INVAL;
+    }
     // SAFETY: Caller guarantees `storage` points to an initialized `CeBatchState`.
     let st = unsafe { &*st_ptr };
+    let d_avail = st.dirty_cnt.min(CE_BATCH_MAX_DIRTY_PAGES);
     let d_cap = usize::try_from(dirty_cap).unwrap_or(CE_BATCH_MAX_DIRTY_PAGES);
-    let d_copy = st.dirty_cnt.min(CE_BATCH_MAX_DIRTY_PAGES).min(d_cap);
-    if d_copy > 0 && !out_dirty_pages.is_null() && out_dirty_pages.is_aligned() {
-        // SAFETY: Caller guarantees `out_dirty_pages` holds at least `dirty_cap` writable `u64`s.
+    let d_copy = d_avail.min(d_cap);
+    let d_trunc = d_avail > d_copy;
+    if d_copy > 0 {
+        // SAFETY: Validated non-null, aligned, and caller-sized for `dirty_cap` `u64`s.
         let dst = unsafe { slice::from_raw_parts_mut(out_dirty_pages, d_copy) };
         let mut idx = 0usize;
         while idx < d_copy {
@@ -556,10 +591,12 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
             idx = idx.saturating_add(1);
         }
     }
+    let m_avail = st.miss_va_cnt.min(CE_BATCH_MAX_MISS_VAS);
     let m_cap = usize::try_from(miss_cap).unwrap_or(CE_BATCH_MAX_MISS_VAS);
-    let m_copy = st.miss_va_cnt.min(CE_BATCH_MAX_MISS_VAS).min(m_cap);
-    if m_copy > 0 && !out_miss_vas.is_null() && out_miss_vas.is_aligned() {
-        // SAFETY: Caller guarantees `out_miss_vas` holds at least `miss_cap` writable `u64`s.
+    let m_copy = m_avail.min(m_cap);
+    let m_trunc = m_avail > m_copy;
+    if m_copy > 0 {
+        // SAFETY: Validated non-null, aligned, and caller-sized for `miss_cap` `u64`s.
         let dst = unsafe { slice::from_raw_parts_mut(out_miss_vas, m_copy) };
         let mut idx = 0usize;
         while idx < m_copy {
@@ -582,7 +619,7 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
         batch_touched_pt: u32::from(st.batch_touched_pt),
         batch_did_phys: u32::from(st.batch_did_phys),
         batch_dirty_bar: u32::from(st.batch_dirty_bar),
-        batch_dirty_full: u32::from(st.batch_dirty_full),
+        batch_dirty_full: u32::from(st.batch_dirty_full || d_trunc || m_trunc),
         dirty_cnt: u32::try_from(d_copy).unwrap_or(0),
         miss_va_cnt: u32::try_from(m_copy).unwrap_or(0),
         fail_reason: fail_reason_to_u32(st.fail_reason),

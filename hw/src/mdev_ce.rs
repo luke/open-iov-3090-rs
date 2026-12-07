@@ -310,6 +310,7 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
     };
     if dst_va != 0 && dspan <= 0x1_0000u64 {
         let Some(end) = dst_va.checked_add(dspan) else {
+            st.precopy_log.mark_barrier();
             st.batch_dirty_full = true;
             st.batch_sem_valid = false;
             st.batch_touched_pt = true;
@@ -324,12 +325,14 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
                 if !dst_sys {
                     let b = ops.test_bloom(dst_pa);
                     if (b & CE_BLOOM_PT) != 0 {
+                        st.precopy_log.mark_barrier();
                         st.record_dirty_page(dst_pa & !0xfffu64);
                         st.batch_sem_valid = false;
                         st.batch_touched_pt = true;
                         st.batch_unapplied_pt = true;
                     }
                     if (b & CE_BLOOM_BAR) != 0 {
+                        st.precopy_log.mark_barrier();
                         st.batch_dirty_bar = true;
                         st.batch_sem_valid = false;
                         st.batch_touched_pt = true;
@@ -337,6 +340,7 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
                     }
                 }
             } else {
+                st.precopy_log.mark_barrier();
                 st.batch_dirty_full = true;
                 st.batch_sem_valid = false;
                 st.batch_touched_pt = true;
@@ -349,6 +353,7 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
             vp = vp.saturating_add(0x1000u64);
         }
     } else if dst_va != 0 {
+        st.precopy_log.mark_barrier();
         st.batch_dirty_full = true;
         st.batch_sem_valid = false;
         st.batch_touched_pt = true;
@@ -367,6 +372,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
     }
     if dst_span <= 0x1_0000u64 {
         let Some(end) = dst_va.checked_add(dst_span) else {
+            st.precopy_log.mark_barrier();
             record_2m_miss_slots(st, dst_va, dst_span, true);
             st.batch_pre_copied = true;
             return;
@@ -378,12 +384,14 @@ fn handle_run_virt_launch<O: CeScanOps>(
                 if !dst_sys {
                     let b = ops.test_bloom(dst_pa);
                     if (b & CE_BLOOM_PT) != 0 {
+                        st.precopy_log.mark_barrier();
                         st.record_dirty_page(dst_pa & !0xfffu64);
                         st.batch_sem_valid = false;
                         st.batch_touched_pt = true;
                         st.batch_unapplied_pt = true;
                     }
                     if (b & CE_BLOOM_BAR) != 0 {
+                        st.precopy_log.mark_barrier();
                         st.batch_dirty_bar = true;
                         st.batch_sem_valid = false;
                         st.batch_touched_pt = true;
@@ -395,6 +403,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
                     st.batch_pre_copied = true;
                 }
             } else {
+                st.precopy_log.mark_barrier();
                 record_2m_miss_slots(st, dst_va, dst_span, true);
                 st.batch_pre_copied = true;
                 break;
@@ -406,6 +415,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
         }
     } else if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(dst_va) {
         if !dst_sys && (ops.test_bloom(dst_pa) & CE_BLOOM_PT) != 0 {
+            st.precopy_log.mark_barrier();
             st.batch_dirty_full = true;
             st.batch_sem_valid = false;
             st.batch_touched_pt = true;
@@ -415,6 +425,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
             st.batch_pre_copied = true;
         }
     } else {
+        st.precopy_log.mark_barrier();
         record_2m_miss_slots(st, dst_va, dst_span, false);
         st.batch_dirty_full = true;
         st.batch_pre_copied = true;
@@ -445,12 +456,14 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     }
 
     // Stage CPU-written sysmem/VA/REMAP->VRAM PT updates for commit AFTER full batch passes.
-    if small_phys_dst && can_pre_copy && lc == 1 && (val & 3u32) != 0 {
+    if small_phys_dst
+        && can_pre_copy
+        && lc == 1
+        && (val & 3u32) != 0
+        && let Ok(len_usize) = usize::try_from(dst_span)
+    {
         let is_remap = (val & (1u32 << 10)) != 0;
         let is_src_phys = (val & (1u32 << 12)) != 0;
-        let Ok(len_usize) = usize::try_from(dst_span) else {
-            return;
-        };
 
         if !is_remap && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
             let g_src_pa =
@@ -496,6 +509,12 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
                 }
             }
         }
+    }
+
+    // Track EVERY deferred (non-pre-copied) physical DST write so no later
+    // pre-copy in the same batch can leapfrog it (Astra Review Finding #8).
+    if !this_pre_copied {
+        st.precopy_log.record_deferred(h_pa, dst_span);
     }
 
     if let Some(end) = g_pa.checked_add(dst_span) {
@@ -1099,5 +1118,85 @@ mod tests {
         assert!(r2.ok);
         assert_eq!(ops.sys_calls, 1);
         assert_eq!(ops.fill_calls, 0); // Overlap blocked by shared PreCopyRangeLog!
+    }
+
+    #[test]
+    fn precopy_blocks_unaligned_dst_and_deferred_overlap_and_validates_monotonic_pd0() {
+        use vgpu_core::ce_precopy::precopy_monotonic_valid;
+
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut ops = MockOps::default();
+        ops.sys_bytes[0] = 0x01;
+        ops.sys_bytes[8] = 0x01;
+
+        // 1. Unaligned copy destination (0x0001_0004) MUST NOT pre-copy (Astra #8).
+        let mut st_unaligned = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let mut pb_unaligned = [
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0001_0004,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+        ];
+        let ru = ce_scan_pb_v1(&mut st_unaligned, &mut ops, &mut pb_unaligned);
+        assert!(ru.ok);
+        assert_eq!(ops.sys_calls, 0);
+        assert!(st_unaligned.batch_unapplied_pt);
+
+        // 2. Earlier deferred write (rejected unmap) to 0x0001_0000..+16 MUST block a later
+        //    REMAP constant fill pre-copy to overlapping 0x0001_0000..+16 (Astra #8)!
+        ops.sys_bytes[0] = 0x00;
+        ops.sys_bytes[8] = 0x00;
+        let mut st_def = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let remap_comp = 4u32 | (5u32 << 4) | (3u32 << 16) | (1u32 << 24);
+        let mut pb_def = [
+            // Deferred unmap write to 0x0001_0000..+16
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0001_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+            // Later REMAP fill to same 0x0001_0000..+16 — MUST NOT leapfrog deferred write!
+            inc_hdr(4, 0x0700, 3),
+            0x0000_0001,
+            0x0000_0000,
+            remap_comp,
+            inc_hdr(4, 0x0418, 1),
+            2,
+            inc_hdr(4, 0x0408, 2),
+            0,
+            0x0001_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 10) | (1 << 8) | 2,
+        ];
+        let rd = ce_scan_pb_v1(&mut st_def, &mut ops, &mut pb_def);
+        assert!(rd.ok);
+        assert_eq!(ops.sys_calls, 0);
+        assert_eq!(ops.fill_calls, 0);
+
+        // 3. Monotonic GA102 16-byte PD0 safety:
+        //    - [0x0, valid_PDE] over [0x0, 0x0] => ALLOWED (zero-over-zero + valid install)
+        //    - [0x0, valid_PDE] over [old_PDE, 0x0] => REJECTED (would unmap old_PDE!)
+        //    - [0x8_sparse, valid_PDE] over [0x0, 0x0] => REJECTED (never pre-copy sparse!)
+        let old_zero = [0u8; 16];
+        let mut new_pd0 = [0u8; 16];
+        new_pd0[8] = 0x02; // valid VID PDE in small half
+        assert!(precopy_monotonic_valid(&old_zero, &new_pd0));
+
+        let mut old_nz = [0u8; 16];
+        old_nz[0] = 0x02; // previously valid big PDE
+        assert!(!precopy_monotonic_valid(&old_nz, &new_pd0));
+
+        let mut new_sparse = [0u8; 16];
+        new_sparse[0] = 0x08; // sparse
+        new_sparse[8] = 0x02;
+        assert!(!precopy_monotonic_valid(&old_zero, &new_sparse));
     }
 }

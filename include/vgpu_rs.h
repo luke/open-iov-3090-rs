@@ -1071,6 +1071,7 @@ struct vgpu_ce_batch_summary {
 struct vgpu_ce_batch_state;
 uint32_t vgpu_ce_is_class_v1(uint32_t cls16);
 uint32_t vgpu_ce_precopy_entries_valid_v1(const uint8_t *data, size_t len);
+uint32_t vgpu_ce_precopy_monotonic_valid_v1(const uint8_t *old_data, const uint8_t *new_data, size_t len);
 uint32_t vgpu_ce_precopy_remap_kind_v1(uint32_t remap_comp, uint32_t remap_ca, uint64_t dst_span);
 int32_t  vgpu_ce_plan_phys_vid_v1(uint64_t slice_base, uint64_t slice_size, uint64_t g_pa, uint64_t span, uint32_t is_dst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_h_pa);
 size_t   vgpu_ce_batch_size_v1(void);

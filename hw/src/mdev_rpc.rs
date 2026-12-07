@@ -305,8 +305,23 @@ fn copy_slice(dst: &mut [u8], src: &[u8]) -> bool {
     true
 }
 
-/// Remap a non-internal guest handle (`0` passes through as `0`; non-zero must
-/// map in HandleMap AND must NOT be an internal host handle).
+/// Confirmed firmware RPC success requires transport success (caller checked
+/// `Some((rpc_res, rsp_len))`), outer GSP-RM result `rpc_res == 0`, reply
+/// payload containing the inner status word at `st_off`, AND inner status `== 0`
+/// (Astra Review Finding #5).
+fn rpc_confirmed_ok(rpc_res: u32, rsp_slice: &[u8], st_off: usize) -> bool {
+    rpc_res == 0 && rd_u32(rsp_slice, st_off) == Some(0)
+}
+
+/// Remap a non-internal guest handle:
+/// - `0` passes through as `0`.
+/// - Internal host handles (`0xc1d0_0001` etc.) are ALWAYS rejected (`None`).
+/// - Root/client handles are remapped through the per-VM `HandleMap` to their
+///   host-allocated `0xc1a1..` client handle (foreign VM root prefixes are
+///   rejected by `validate_guest_root_alloc_handle` and `is_foreign_root_handle`).
+/// - Client-scoped child handles (whose namespace is already isolated by the
+///   remapped host root client handle) pass through unchanged on a `HandleMap`
+///   miss, while still being rejected if they collide with internal host handles.
 fn remap_guest_non_internal<O: RpcMedOps>(ops: &mut O, h: u32) -> Option<u32> {
     if h == 0 {
         return Some(0);
@@ -699,9 +714,9 @@ fn handle_rm_alloc<O: RpcMedOps>(
         ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    let alloc_st = rd_u32(rsp_slice, 16).unwrap_or(NV_ERR_GENERIC);
+    let alloc_ok = rpc_confirmed_ok(rpc_res, rsp_slice, 16);
 
-    if kind == AllocClassKind::Root && rsp_slice.len() >= 20 && alloc_st == 0 {
+    if kind == AllocClassKind::Root && alloc_ok {
         let mut chosen = rd_u32(rsp_slice, 32).unwrap_or(host_hc);
         if chosen == 0 {
             chosen = host_hc;
@@ -733,7 +748,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                 let _ = wr_u32(rsp_slice, 36, saved_ev_src);
             }
         }
-        if kind == AllocClassKind::Tsg && alloc_st == 0 {
+        if kind == AllocClassKind::Tsg && alloc_ok {
             ops.alloc_tsg_commit(hc, hp, ho);
         }
         if kind == AllocClassKind::Channel && rsp_slice.len() >= 32 + 296 {
@@ -750,7 +765,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                 }
                 k = k.saturating_add(1);
             }
-            if alloc_st == 0 {
+            if alloc_ok {
                 let rsp_eng = rd_u32(rsp_slice, 32 + 128).unwrap_or(0);
                 let info = ChanAllocCommit {
                     hc,
@@ -775,8 +790,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
         }
     }
 
-    if alloc_st == 0
-        && rsp_slice.len() >= 20
+    if alloc_ok
         && matches!(
             kind,
             AllocClassKind::EngineGr
@@ -1390,12 +1404,20 @@ fn handle_rm_control<O: RpcMedOps>(
         return;
     };
     let ctrl_st = rd_u32(rsp_slice, 12).unwrap_or(0xdead);
+    let ctrl_ok = rpc_confirmed_ok(rpc_res, rsp_slice, 12);
 
-    if cmd == 0x2080_012b && ctrl_st != 0 {
+    if cmd == 0x2080_012b && !ctrl_ok {
         ops.ctrl_golden_promote_abort();
     }
     if sgl_claimed {
-        ops.ctrl_singleton_finish(cmd, true, ctrl_st);
+        let sgl_st = if ctrl_ok {
+            0
+        } else if ctrl_st != 0 {
+            ctrl_st
+        } else {
+            rpc_res.max(1)
+        };
+        ops.ctrl_singleton_finish(cmd, rpc_res == 0 && rsp_slice.len() >= 16, sgl_st);
     }
 
     // Restore guest-visible handles and addresses in response.
@@ -1606,9 +1628,14 @@ fn handle_free<O: RpcMedOps>(
         ops.post_reply(RPC_FN_FREE, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    ops.free_commit(hr, hp, ho, host_hr);
     let rsp_len = rsp_len_raw.min(rsp.len());
     if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
+        // Only commit ownership teardown when firmware confirms FREE succeeded
+        // across transport, outer RPC status, reply length, and inner status
+        // (Astra Review Finding #5).
+        if rpc_confirmed_ok(rpc_res, rsp_slice, 12) {
+            ops.free_commit(hr, hp, ho, host_hr);
+        }
         if rsp_slice.len() >= 12 {
             let _ = wr_u32(rsp_slice, 0, hr);
             let _ = wr_u32(rsp_slice, 4, hp);
@@ -2033,5 +2060,202 @@ mod tests {
         mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 4, &preq, &mut tx, &mut rsp);
         assert_eq!(ops.last_res, NV_ERR_GENERIC);
         assert_eq!(ops.host_calls, 0);
+    }
+
+    struct StatusRpcOps {
+        outer_res: u32,
+        inner_st: u32,
+        reply_len: usize,
+        free_commits: usize,
+        engine_posts: usize,
+        sgl_finishes: usize,
+        last_sgl_ok: bool,
+        last_sgl_st: u32,
+    }
+
+    impl RpcMedOps for StatusRpcOps {
+        fn post_reply(&mut self, _fn_id: u32, _res: u32, _seq: u32, _payload: &[u8]) {}
+        fn host_raw_rpc(&mut self, fn_id: u32, req: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+            let n = self.reply_len.min(rsp.len());
+            let copy_n = n.min(req.len());
+            if let (Some(d), Some(s)) = (rsp.get_mut(..copy_n), req.get(..copy_n)) {
+                copy_bytes(d, s);
+            }
+            let st_off: usize = match fn_id {
+                RPC_FN_GSP_RM_ALLOC => 16,
+                _ => 12,
+            };
+            if n >= st_off.saturating_add(4) {
+                let _ = wr_u32(rsp, st_off, self.inner_st);
+            }
+            Some((self.outer_res, n))
+        }
+        fn copy_static_info_snapshot(&mut self, _rsp: &mut [u8]) -> Option<usize> {
+            None
+        }
+        fn is_internal_handle(&mut self, _h: u32) -> bool {
+            false
+        }
+        fn remap_handle_in(&mut self, h: u32) -> Option<u32> {
+            Some(h)
+        }
+        fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+            Some(gpa)
+        }
+        fn pin_contig_or_dma(&mut self, gpa: u64, _size: u64) -> Option<u64> {
+            Some(gpa)
+        }
+        fn snapshot_insts(&mut self, _out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+            0
+        }
+        fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
+        fn on_unload_guest(&mut self) {}
+        fn alloc_root_has_slot(&mut self) -> bool {
+            true
+        }
+        fn alloc_root_commit(&mut self, _g: u32, _h: u32, _cls: u32) -> bool {
+            true
+        }
+        fn alloc_chan_has_slot(&mut self) -> bool {
+            true
+        }
+        fn alloc_chan_commit(&mut self, _info: &ChanAllocCommit) {}
+        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+        fn alloc_engine_pre(&mut self, _hc: u32, _hp: u32, _ho: u32, _hcls: u32) -> EnginePreAction {
+            EnginePreAction::Forward
+        }
+        fn alloc_engine_post(&mut self, _hc: u32, _hp: u32, _host_hc: u32, _hcls: u32) {
+            self.engine_posts = self.engine_posts.saturating_add(1);
+        }
+        fn ctrl_singleton_acquire(&mut self, _cmd: u32) -> SingletonClaim {
+            SingletonClaim::Claimed
+        }
+        fn ctrl_singleton_finish(&mut self, _cmd: u32, ok: bool, ctrl_st: u32) {
+            self.sgl_finishes = self.sgl_finishes.saturating_add(1);
+            self.last_sgl_ok = ok;
+            self.last_sgl_st = ctrl_st;
+        }
+        fn ctrl_vas_copy_reserved_pdes(&mut self, _va_lo: u64, _levels: &mut [VasReserveLevel]) -> bool {
+            true
+        }
+        fn ctrl_golden_promote_try(
+            &mut self,
+            _ch_ho: u32,
+            _entries: &[PromoteEntryMeta],
+        ) -> GoldenPromoteAction {
+            GoldenPromoteAction::ProceedForward
+        }
+        fn ctrl_golden_promote_record(&mut self, _b: u16, _s: bool, _g: u64, _d: u64, _z: u64) {}
+        fn ctrl_golden_promote_abort(&mut self) {}
+        fn ctrl_sync_vas(&mut self, _force_dirty: bool) {}
+        fn ctrl_query_unbound_tokens(&mut self) {}
+        fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, _tok: u32) -> Option<u32> {
+            None
+        }
+        fn free_check_emul_golden(&mut self, _hr: u32, _ho: u32) -> bool {
+            false
+        }
+        fn free_commit(&mut self, _hr: u32, _hp: u32, _ho: u32, _host_hr: u32) {
+            self.free_commits = self.free_commits.saturating_add(1);
+        }
+        fn set_pd_prepare_and_mirror(
+            &mut self,
+            _hc: u32,
+            _hvas: u32,
+            _gpa: u64,
+            _pdb_sys: bool,
+        ) -> Option<(i32, u64)> {
+            None
+        }
+        fn set_pd_commit(
+            &mut self,
+            _slot_idx: i32,
+            _hc: u32,
+            _hd: u32,
+            _hvas: u32,
+            _gpa: u64,
+            _pdb_sys: bool,
+            _mirror_dma: u64,
+        ) {
+        }
+        fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
+    }
+
+    #[test]
+    fn free_singleton_and_engine_alloc_require_confirmed_firmware_success() {
+        let cfg = test_cfg();
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 256];
+        let mut rsp = [0u8; 256];
+
+        // 1. FREE: outer failure, inner failure, and short reply MUST NOT call free_commit (Astra #5).
+        let mut free_req = [0u8; 16];
+        let _ = wr_u32(&mut free_req, 0, 0x0001_0001);
+        let _ = wr_u32(&mut free_req, 4, 0x0001_0001);
+        let _ = wr_u32(&mut free_req, 8, 0x0001_0001);
+        for &(outer, inner, rlen, expect_commit) in &[
+            (0x1fu32, 0u32, 16usize, 0usize), // outer fail
+            (0u32, 0x1fu32, 16usize, 0usize), // inner fail
+            (0u32, 0u32, 12usize, 0usize),    // short reply (< 16)
+            (0u32, 0u32, 16usize, 1usize),    // confirmed success
+        ] {
+            let mut ops = StatusRpcOps {
+                outer_res: outer,
+                inner_st: inner,
+                reply_len: rlen,
+                free_commits: 0,
+                engine_posts: 0,
+                sgl_finishes: 0,
+                last_sgl_ok: false,
+                last_sgl_st: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_FREE, 10, &free_req, &mut tx, &mut rsp);
+            assert_eq!(ops.free_commits, expect_commit);
+        }
+
+        // 2. Engine ALLOC (0xc7b5 CE): outer or inner failure MUST NOT invoke alloc_engine_post (Astra #12).
+        let mut eng_req = [0u8; 36];
+        let _ = wr_u32(&mut eng_req, 0, 0x0001_0001);
+        let _ = wr_u32(&mut eng_req, 4, 0x0002_0001);
+        let _ = wr_u32(&mut eng_req, 8, 0x0003_0001);
+        let _ = wr_u32(&mut eng_req, 12, 0xc7b5);
+        for &(outer, inner, expect_post) in &[
+            (0x1fu32, 0u32, 0usize),
+            (0u32, 0x1fu32, 0usize),
+            (0u32, 0u32, 1usize),
+        ] {
+            let mut ops = StatusRpcOps {
+                outer_res: outer,
+                inner_st: inner,
+                reply_len: 36,
+                free_commits: 0,
+                engine_posts: 0,
+                sgl_finishes: 0,
+                last_sgl_ok: false,
+                last_sgl_st: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &eng_req, &mut tx, &mut rsp);
+            assert_eq!(ops.engine_posts, expect_post);
+        }
+
+        // 3. Singleton CTRL (0x20800afe): outer failure MUST NOT report ok/0 to singleton_finish (Astra #5).
+        let mut sgl_req = [0u8; 32];
+        let _ = wr_u32(&mut sgl_req, 0, 0x0001_0001);
+        let _ = wr_u32(&mut sgl_req, 4, 0x0002_0001);
+        let _ = wr_u32(&mut sgl_req, 8, 0x2080_0afe);
+        let mut ops = StatusRpcOps {
+            outer_res: 0x1f,
+            inner_st: 0,
+            reply_len: 32,
+            free_commits: 0,
+            engine_posts: 0,
+            sgl_finishes: 0,
+            last_sgl_ok: true,
+            last_sgl_st: 0,
+        };
+        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 12, &sgl_req, &mut tx, &mut rsp);
+        assert_eq!(ops.sgl_finishes, 1);
+        assert!(!ops.last_sgl_ok);
+        assert_ne!(ops.last_sgl_st, 0);
     }
 }

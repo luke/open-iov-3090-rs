@@ -33,6 +33,10 @@ pub const MAX_INST_BASES: usize = 128;
 /// GA102 instance block size protected against guest BAR1/VAS writes (4 KiB).
 pub const INST_BLOCK_BYTES: u64 = 0x1000;
 
+/// Canonical GA102 sparse PDE/PTE encoding (`VALID=0, AP=0, VOL=1`, zero address bits).
+/// Never echo arbitrary guest address bits when publishing a sparse entry.
+pub const CANONICAL_SPARSE: u64 = 0x8u64;
+
 /// GA102 5-level VA index tuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ga102VaIndices {
@@ -146,6 +150,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         entry_valid_spec(entry) ==> matches!(r, Ga102PdeTarget::Invalid),
         (!entry_valid_spec(entry) && spec_pde_ap(entry).is_none() && (entry & PTE_SPARSE) != 0)
             ==> matches!(r, Ga102PdeTarget::Sparse),
+        matches!(r, Ga102PdeTarget::Sparse)
+            ==> (!entry_valid_spec(entry) && spec_pde_ap(entry).is_none() && (entry & PTE_SPARSE) != 0),
+        (!entry_valid_spec(entry) && spec_pde_ap(entry) == Some(Ap::Fb))
+            ==> matches!(r, Ga102PdeTarget::Vid(_)),
+        (!entry_valid_spec(entry) && spec_pde_ap(entry) == Some(Ap::Sys))
+            ==> matches!(r, Ga102PdeTarget::Sys(_)),
         r matches Ga102PdeTarget::Vid(pa) ==> (
             !entry_valid_spec(entry)
                 && spec_pde_ap(entry) == Some(Ap::Fb)
@@ -643,6 +653,86 @@ pub fn fnv1a_u64s(entries: &[u64]) -> u64 {
         i += 1;
     }
     h
+}
+
+/// Decoded GA102 `PD0.big` entry — strictly discriminates leaf (`bit 0 == 1`)
+/// vs directory (`bit 0 == 0`) BEFORE checking `VOL` (`bit 3`), preventing a
+/// volatile `PT_BIG` directory pointer from ever being misclassified as `Sparse`
+/// (Astra Review Critical Finding #1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pd0BigEntry {
+    /// Invalid entry (or refused PEER leaf).
+    Invalid,
+    /// Explicit sparse entry (`VALID=0, AP=0, VOL=1`); publish only [`CANONICAL_SPARSE`].
+    Sparse,
+    /// Valid 2 MiB VID_MEM leaf at guest FB 4 KiB-aligned offset `pa`.
+    LeafVid(u64),
+    /// Valid 2 MiB SYS_MEM leaf at guest 4 KiB-aligned GPA `pa`.
+    LeafSys(u64),
+    /// Valid `PT_BIG` directory pointer in VID_MEM (256 B-aligned).
+    DirVid(u64),
+    /// Valid `PT_BIG` directory pointer in SYS_MEM (256 B-aligned).
+    DirSys(u64),
+}
+
+/// Decode a GA102 `PD0.big` dual-use entry (2 MiB leaf if `bit 0 == 1`, else
+/// `PT_BIG` PDE directory entry).
+///
+/// Formally guarantees:
+/// - Any non-leaf entry with a valid PDE aperture (`AP in {1, 2, 3}`, regardless
+///   of `VOL` bit 3) ALWAYS decodes as `DirVid` or `DirSys` — NEVER `Sparse`!
+/// - `Sparse` is returned ONLY when `VALID == 0 && AP == 0 && VOL == 1`.
+pub fn decode_ga102_pd0_big(entry: u64) -> (r: Pd0BigEntry)
+    ensures
+        (!entry_valid_spec(entry) && spec_pde_ap(entry) == Some(Ap::Fb))
+            ==> matches!(r, Pd0BigEntry::DirVid(_)),
+        (!entry_valid_spec(entry) && spec_pde_ap(entry) == Some(Ap::Sys))
+            ==> matches!(r, Pd0BigEntry::DirSys(_)),
+        matches!(r, Pd0BigEntry::Sparse)
+            ==> (!entry_valid_spec(entry) && spec_pde_ap(entry).is_none() && spec_pte_is_sparse(entry)),
+        r matches Pd0BigEntry::LeafVid(pa) ==> (
+            entry_valid_spec(entry) && spec_pte_ap(entry) == Some(Ap::Fb)
+                && pa == spec_addr4k(entry, true) && (pa & 0xfffu64) == 0u64
+        ),
+        r matches Pd0BigEntry::LeafSys(pa) ==> (
+            entry_valid_spec(entry) && spec_pte_ap(entry) == Some(Ap::Sys)
+                && (pa & 0xfffu64) == 0u64
+        ),
+        r matches Pd0BigEntry::DirVid(pa) ==> (
+            !entry_valid_spec(entry) && spec_pde_ap(entry) == Some(Ap::Fb)
+                && (pa & 0xffu64) == 0u64
+        ),
+        r matches Pd0BigEntry::DirSys(pa) ==> (
+            !entry_valid_spec(entry) && spec_pde_ap(entry) == Some(Ap::Sys)
+                && (pa & 0xffu64) == 0u64
+        ),
+{
+    if entry_valid(entry) {
+        match decode_ga102_leaf(entry) {
+            Ga102LeafTarget::Vid(pa) => Pd0BigEntry::LeafVid(pa),
+            Ga102LeafTarget::Sys(pa) => Pd0BigEntry::LeafSys(pa),
+            Ga102LeafTarget::Invalid | Ga102LeafTarget::Sparse => Pd0BigEntry::Invalid,
+        }
+    } else {
+        match decode_ga102_pde(entry, true) {
+            Ga102PdeTarget::Invalid => Pd0BigEntry::Invalid,
+            Ga102PdeTarget::Sparse => Pd0BigEntry::Sparse,
+            Ga102PdeTarget::Vid(pa) => Pd0BigEntry::DirVid(pa),
+            Ga102PdeTarget::Sys(pa) => Pd0BigEntry::DirSys(pa),
+        }
+    }
+}
+
+/// Proof (Astra Finding #1): a non-leaf `PD0.big` with a valid directory
+/// aperture (`VID` or `SYS`) and `VOL=1` is NEVER misclassified as `Sparse`.
+pub proof fn lemma_pd0_big_vol_dir_never_sparse(entry: u64)
+    requires
+        !entry_valid_spec(entry),
+        spec_pde_ap(entry).is_some(),
+        spec_pte_is_sparse(entry),
+    ensures
+        !(spec_pde_ap(entry).is_none() && spec_pte_is_sparse(entry)),
+{
 }
 
 /// Sanity proof: Astra C1 BAR1 exclusion + 8-bit PD0 extraction + `PAGE_4K` split.

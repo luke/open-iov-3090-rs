@@ -16,7 +16,7 @@ use vgpu_core::ce_precopy::{
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
     CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_MAX_CHAN_INSTS, CeBatchState, CeChanRegs,
-    CeFailReason, CeScanOps, ce_scan_pb_v1,
+    CeFailReason, CeScanOps, CeWalkResult, ce_scan_pb_v1,
 };
 
 use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -187,6 +187,7 @@ fn fail_reason_to_u32(r: CeFailReason) -> u32 {
         CeFailReason::StrideOverflow => 6,
         CeFailReason::PhysSrcBlocked => 7,
         CeFailReason::PhysDstBlocked => 8,
+        CeFailReason::WalkFailed => 9,
     }
 }
 
@@ -213,15 +214,19 @@ impl CeScanOps for CCeOps {
         // SAFETY: Caller guarantees `wait_acquire_sem` and `ctx` remain valid during the scan.
         unsafe { (self.wait_acquire_sem)(self.ctx, sva, want) != 0 }
     }
-    fn walk_chan_va(&mut self, va: u64) -> Option<(u64, bool)> {
+    fn walk_chan_va(&mut self, va: u64) -> CeWalkResult {
         let mut pa: u64 = 0;
         let mut is_sys: u32 = 0;
         // SAFETY: Caller guarantees `walk_chan_va` and `ctx` remain valid during the scan.
         let rc = unsafe { (self.walk_chan_va)(self.ctx, va, &raw mut pa, &raw mut is_sys) };
         if rc == 0 {
-            Some((pa, is_sys != 0))
+            CeWalkResult::Found(pa, is_sys != 0)
+        } else if rc == -2 {
+            // -ENOENT: confirmed absent mapping (eligible for VA-miss handling).
+            CeWalkResult::Absent
         } else {
-            None
+            // -EAGAIN / -EIO / other error: fail-closed (Astra R5 #3).
+            CeWalkResult::Error
         }
     }
     fn test_bloom(&mut self, gpa: u64) -> u32 {

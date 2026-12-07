@@ -55,6 +55,17 @@ pub enum CeFailReason {
     StrideOverflow = 6,
     PhysSrcBlocked = 7,
     PhysDstBlocked = 8,
+    WalkFailed = 9,
+}
+
+/// Tri-state channel VA walk outcome so the CE scanner distinguishes confirmed
+/// absent mappings (`-ENOENT`) from transient retry (`-EAGAIN`) or table-read
+/// I/O errors (`-EIO`) instead of collapsing errors into VA-miss handling (Astra R5 #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CeWalkResult {
+    Found(u64, bool),
+    Absent,
+    Error,
 }
 
 /// Persistent CE channel register state mirrored across GPFIFO submissions
@@ -216,8 +227,8 @@ pub trait CeScanOps {
     /// Check/wait for a host semaphore ACQUIRE at guest VA `sva` reaching `want`.
     fn wait_acquire_sem(&mut self, sva: u64, want: u32) -> bool;
 
-    /// Walk current channel GMMU for `va`, returning `Some((pa, is_sys))`.
-    fn walk_chan_va(&mut self, va: u64) -> Option<(u64, bool)>;
+    /// Walk current channel GMMU for `va`, distinguishing absent (`-ENOENT`) from walk error.
+    fn walk_chan_va(&mut self, va: u64) -> CeWalkResult;
 
     /// Test `pt_page_bloom` (`CE_BLOOM_PT`) and `bar_pt_bloom | bar1_pt_bloom`
     /// (`CE_BLOOM_BAR`) for guest VRAM physical address `gpa`.
@@ -295,7 +306,7 @@ fn record_2m_miss_slots(st: &mut CeBatchState, dst_va: u64, dst_span: u64, mark_
     }
 }
 
-fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val: u32) {
+fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val: u32) -> bool {
     let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
     let dspan = match ce_launch_spans(
         val,
@@ -315,37 +326,43 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
             st.batch_sem_valid = false;
             st.batch_touched_pt = true;
             st.batch_unapplied_pt = true;
-            return;
+            return true;
         };
         let vp0 = dst_va & !0xfffu64;
         let ve = end.saturating_sub(1) & !0xfffu64;
         let mut vp = vp0;
         while vp <= ve {
-            if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(vp) {
-                if !dst_sys {
-                    let b = ops.test_bloom(dst_pa);
-                    if (b & CE_BLOOM_PT) != 0 {
-                        st.precopy_log.mark_barrier();
-                        st.record_dirty_page(dst_pa & !0xfffu64);
-                        st.batch_sem_valid = false;
-                        st.batch_touched_pt = true;
-                        st.batch_unapplied_pt = true;
-                    }
-                    if (b & CE_BLOOM_BAR) != 0 {
-                        st.precopy_log.mark_barrier();
-                        st.batch_dirty_bar = true;
-                        st.batch_sem_valid = false;
-                        st.batch_touched_pt = true;
-                        st.batch_unapplied_pt = true;
+            match ops.walk_chan_va(vp) {
+                CeWalkResult::Found(phys_pa, dst_sys) => {
+                    if !dst_sys {
+                        let b = ops.test_bloom(phys_pa);
+                        if (b & CE_BLOOM_PT) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.record_dirty_page(phys_pa & !0xfffu64);
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
+                        if (b & CE_BLOOM_BAR) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.batch_dirty_bar = true;
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
                     }
                 }
-            } else {
-                st.precopy_log.mark_barrier();
-                st.batch_dirty_full = true;
-                st.batch_sem_valid = false;
-                st.batch_touched_pt = true;
-                st.batch_unapplied_pt = true;
-                break;
+                CeWalkResult::Absent => {
+                    st.precopy_log.mark_barrier();
+                    st.batch_dirty_full = true;
+                    st.batch_sem_valid = false;
+                    st.batch_touched_pt = true;
+                    st.batch_unapplied_pt = true;
+                    break;
+                }
+                CeWalkResult::Error => {
+                    return st.fail(CeFailReason::WalkFailed, vp, dspan);
+                }
             }
             if vp > ve.saturating_sub(0x1000u64) {
                 break;
@@ -359,64 +376,71 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
         st.batch_touched_pt = true;
         st.batch_unapplied_pt = true;
     }
+    true
 }
 
 fn handle_run_virt_launch<O: CeScanOps>(
     st: &mut CeBatchState,
     ops: &mut O,
     dst_span: u64,
-) {
+) -> bool {
     let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
     if dst_va == 0 {
-        return;
+        return true;
     }
     if dst_span <= 0x1_0000u64 {
         let Some(end) = dst_va.checked_add(dst_span) else {
             st.precopy_log.mark_barrier();
             record_2m_miss_slots(st, dst_va, dst_span, true);
             st.batch_pre_copied = true;
-            return;
+            return true;
         };
         let va_end = end.saturating_sub(1) & !0xfffu64;
         let mut va_pg = dst_va & !0xfffu64;
         while va_pg <= va_end {
-            if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(va_pg) {
-                if !dst_sys {
-                    // Record EVERY resolved VRAM virtual destination page (even outside the
-                    // current PT bloom!) so no later pre-copy in the same batch can leapfrog
-                    // it (Astra Round-2 #8).
-                    if dst_pa < st.slice.size
-                        && let Some(h_pa) = st.slice.base.checked_add(dst_pa & !0xfffu64)
-                    {
-                        st.precopy_log.record_deferred(h_pa, 0x1000u64);
-                    } else {
-                        st.precopy_log.mark_barrier();
+            match ops.walk_chan_va(va_pg) {
+                CeWalkResult::Found(phys_pa, dst_sys) => {
+                    if !dst_sys {
+                        // Record EVERY resolved VRAM virtual destination page (even outside the
+                        // current PT bloom!) so no later pre-copy in the same batch can leapfrog
+                        // it (Astra Round-2 #8).
+                        if phys_pa < st.slice.size
+                            && let Some(h_pa) = st.slice.base.checked_add(phys_pa & !0xfffu64)
+                        {
+                            st.precopy_log.record_deferred(h_pa, 0x1000u64);
+                        } else {
+                            st.precopy_log.mark_barrier();
+                        }
+                        let b = ops.test_bloom(phys_pa);
+                        if (b & CE_BLOOM_PT) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.record_dirty_page(phys_pa & !0xfffu64);
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
+                        if (b & CE_BLOOM_BAR) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.batch_dirty_bar = true;
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
                     }
-                    let b = ops.test_bloom(dst_pa);
-                    if (b & CE_BLOOM_PT) != 0 {
-                        st.precopy_log.mark_barrier();
-                        st.record_dirty_page(dst_pa & !0xfffu64);
-                        st.batch_sem_valid = false;
-                        st.batch_touched_pt = true;
-                        st.batch_unapplied_pt = true;
-                    }
-                    if (b & CE_BLOOM_BAR) != 0 {
-                        st.precopy_log.mark_barrier();
-                        st.batch_dirty_bar = true;
-                        st.batch_sem_valid = false;
-                        st.batch_touched_pt = true;
-                        st.batch_unapplied_pt = true;
+                    if st.fence_pending {
+                        let _ = st.record_miss_va(va_pg & !0x1f_ffffu64);
+                        st.batch_pre_copied = true;
                     }
                 }
-                if st.fence_pending {
-                    let _ = st.record_miss_va(va_pg & !0x1f_ffffu64);
+                CeWalkResult::Absent => {
+                    st.precopy_log.mark_barrier();
+                    record_2m_miss_slots(st, dst_va, dst_span, true);
                     st.batch_pre_copied = true;
+                    break;
                 }
-            } else {
-                st.precopy_log.mark_barrier();
-                record_2m_miss_slots(st, dst_va, dst_span, true);
-                st.batch_pre_copied = true;
-                break;
+                CeWalkResult::Error => {
+                    return st.fail(CeFailReason::WalkFailed, va_pg, dst_span);
+                }
             }
             if va_pg > va_end.saturating_sub(0x1000u64) {
                 break;
@@ -428,22 +452,29 @@ fn handle_run_virt_launch<O: CeScanOps>(
         // page cheaply, so mark the pre-copy barrier unconditionally to prevent any
         // subsequent pre-copy in this batch from leapfrogging it (Astra Round-2 #8).
         st.precopy_log.mark_barrier();
-        if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(dst_va) {
-            if !dst_sys && (ops.test_bloom(dst_pa) & CE_BLOOM_PT) != 0 {
-                st.batch_dirty_full = true;
-                st.batch_sem_valid = false;
-                st.batch_touched_pt = true;
-                st.batch_unapplied_pt = true;
-            } else if st.fence_pending {
+        match ops.walk_chan_va(dst_va) {
+            CeWalkResult::Found(phys_pa, dst_sys) => {
+                if !dst_sys && (ops.test_bloom(phys_pa) & CE_BLOOM_PT) != 0 {
+                    st.batch_dirty_full = true;
+                    st.batch_sem_valid = false;
+                    st.batch_touched_pt = true;
+                    st.batch_unapplied_pt = true;
+                } else if st.fence_pending {
+                    record_2m_miss_slots(st, dst_va, dst_span, false);
+                    st.batch_pre_copied = true;
+                }
+            }
+            CeWalkResult::Absent => {
                 record_2m_miss_slots(st, dst_va, dst_span, false);
+                st.batch_dirty_full = true;
                 st.batch_pre_copied = true;
             }
-        } else {
-            record_2m_miss_slots(st, dst_va, dst_span, false);
-            st.batch_dirty_full = true;
-            st.batch_pre_copied = true;
+            CeWalkResult::Error => {
+                return st.fail(CeFailReason::WalkFailed, dst_va, dst_span);
+            }
         }
     }
+    true
 }
 
 fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
@@ -494,7 +525,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
             let src_va =
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
             if src_va != 0 {
-                if let Some((_, true)) = ops.walk_chan_va(src_va) {
+                if let CeWalkResult::Found(_, true) = ops.walk_chan_va(src_va) {
                     if st.precopy_log.can_record(h_pa, dst_span)
                         && ops.stage_precopy_va(src_va, h_pa, len_usize)
                         && st.precopy_log.check_and_record(h_pa, dst_span)
@@ -629,8 +660,8 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                                 );
                                 return CePbScanResult { ok: false, dirty };
                             }
-                            if (val & 3u32) != 0 {
-                                handle_immd_virt_launch(st, ops, val);
+                            if (val & 3u32) != 0 && !handle_immd_virt_launch(st, ops, val) {
+                                return CePbScanResult { ok: false, dirty };
                             }
                             if ((val >> 3) & 3u32) != 0 {
                                 let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
@@ -933,8 +964,10 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                                         st, ops, val, lc, g_pa, h_pa, dst_span,
                                     );
                                 }
-                            } else if (val & 3u32) != 0 {
-                                handle_run_virt_launch(st, ops, dst_span);
+                            } else if (val & 3u32) != 0
+                                && !handle_run_virt_launch(st, ops, dst_span)
+                            {
+                                return CePbScanResult { ok: false, dirty };
                             }
 
                             if ((val >> 3) & 3u32) != 0 {
@@ -983,8 +1016,8 @@ mod tests {
         fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
             true
         }
-        fn walk_chan_va(&mut self, _va: u64) -> Option<(u64, bool)> {
-            None
+        fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+            CeWalkResult::Absent
         }
         fn test_bloom(&mut self, _gpa: u64) -> u32 {
             CE_BLOOM_PT
@@ -1237,8 +1270,8 @@ mod tests {
                 fill_calls: usize,
             }
             impl CeScanOps for VirtDstOps {
-                fn walk_chan_va(&mut self, _va: u64) -> Option<(u64, bool)> {
-                    Some((self.walk_pa, false)) // VRAM page, NOT in bloom
+                fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+                    CeWalkResult::Found(self.walk_pa, false) // VRAM page, NOT in bloom
                 }
                 fn test_bloom(&mut self, _gpa: u64) -> u32 {
                     0
@@ -1333,6 +1366,60 @@ mod tests {
             ];
             assert!(ce_scan_pb_v1(&mut st_lg, &mut vops_lg, &mut pb_lg).ok);
             assert_eq!(vops_lg.fill_calls, 0);
+        }
+
+        // 6. Astra R5 #3: walk error (-EAGAIN / -EIO) MUST fail-closed (WalkFailed) rather than
+        //    collapsing into VA-miss handling!
+        {
+            struct WalkErrOps;
+            impl CeScanOps for WalkErrOps {
+                fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+                    CeWalkResult::Error
+                }
+                fn test_bloom(&mut self, _gpa: u64) -> u32 {
+                    0
+                }
+                fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                    Some(gpa)
+                }
+                fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+                    true
+                }
+                fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+                    true
+                }
+                fn stage_precopy_sys(&mut self, _g_src_pa: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_va(&mut self, _src_va: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_fill(
+                    &mut self,
+                    _kind: u8,
+                    _ca: u32,
+                    _cb: u32,
+                    _h_pa: u64,
+                    _len: usize,
+                ) -> bool {
+                    false
+                }
+            }
+            let mut st_err =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_err = [
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0010_0000,
+                inc_hdr(4, 0x0418, 2),
+                0x1000,
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 8) | 2,
+            ];
+            let res = ce_scan_pb_v1(&mut st_err, &mut WalkErrOps, &mut pb_err);
+            assert!(!res.ok, "walk error must fail-closed instead of treating as VA miss");
+            assert_eq!(st_err.fail_reason, CeFailReason::WalkFailed);
         }
     }
 }

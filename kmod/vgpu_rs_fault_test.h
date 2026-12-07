@@ -25,6 +25,7 @@ enum vgpu_fault_op {
 	VGPU_FAULT_RING_PRESSURE = 9,
 	VGPU_FAULT_RECONCILE_FAIL = 10,
 	VGPU_FAULT_AMBIG_CHAN_ALLOC = 11,
+	VGPU_FAULT_PRE_SUBMIT_CANCEL = 12,
 };
 
 #ifdef VGPU_FAULT_TEST
@@ -45,6 +46,8 @@ void vgpu_fault_note_unmap_prep_abort(u32 hw_put_delta, u32 leases_delta, u32 pb
 void vgpu_fault_note_ring_pressure_recovered(void);
 void vgpu_fault_note_reconcile_quarantined(void);
 void vgpu_fault_note_unresolved_shadow(u32 count, size_t bytes);
+void vgpu_fault_note_partial_unmap_survived(u32 surviving_sh, u64 cleared_ptes);
+void vgpu_fault_note_unrelated_free(bool is_root);
 void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx);
 
 #else /* Production build: ZERO fault-injection code or symbols */
@@ -118,6 +121,17 @@ static inline void vgpu_fault_note_unresolved_shadow(u32 count, size_t bytes)
 {
 	(void)count;
 	(void)bytes;
+}
+
+static inline void vgpu_fault_note_partial_unmap_survived(u32 surviving_sh, u64 cleared_ptes)
+{
+	(void)surviving_sh;
+	(void)cleared_ptes;
+}
+
+static inline void vgpu_fault_note_unrelated_free(bool is_root)
+{
+	(void)is_root;
 }
 
 static inline void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx)

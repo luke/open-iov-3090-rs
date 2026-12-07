@@ -42,7 +42,7 @@ struct vgpu_ce_shadow_snap_gpe {
 	u32 gpe1;
 	u64 pb_va;
 	u32 dw;
-	u32 host_pb_off_dw;
+	u32 rel_off_dw;
 };
 
 struct vgpu_ce_shadow_chan {
@@ -114,6 +114,7 @@ struct vgpu_ce_shadow_chan {
 	/* Firmware ownership metadata for unresolved vs confirmed-destroyed tracking. */
 	u64 owner_vm_gen;
 	u32 owner_root;
+	u32 owner_host_root;
 	u32 owner_h_obj;
 	u64 owner_tx_id;
 	bool fw_unresolved;

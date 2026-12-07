@@ -279,16 +279,131 @@ pub fn shadow_ce_sem_va_check(hi: u32, lo: u32) -> (r: Option<u64>)
     Some(va)
 }
 
-/// Compute a sound, overflow-checked upper bound on the byte footprint of a
-/// GA102 `C6B5` block-linear surface `[base, base + total_bytes)` from its
-/// hardware block-size, dimensions, layer, and origin registers (`clc6b5.h`).
+/// Exact hardware block-linear surface byte size for GA102 `C7B5`
+/// (`bw = 64 << bw_log2`, `bh = 8 << bh_log2`, `bd = 1 << bd_log2`).
+pub open spec fn spec_ceil_align(v: int, a: int) -> int {
+    ((v + a - 1) / a) * a
+}
+
+pub open spec fn spec_bl_total_bytes(
+    blk_size: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    comp_mult: u64,
+) -> int {
+    let bw = (64u64 << ((blk_size & 0xfu32) as u64)) as int;
+    let bh = (8u64 << (((blk_size >> 4u32) & 0xfu32) as u64)) as int;
+    let bd = (1u64 << (((blk_size >> 8u32) & 0xfu32) as u64)) as int;
+    let eff_d: int = if depth == 0u32 { 1int } else { depth as int };
+    let aw = spec_ceil_align((width as int) * (comp_mult as int), bw);
+    let ah = spec_ceil_align(height as int, bh);
+    let ad = spec_ceil_align(eff_d, bd);
+    aw * ah * ad
+}
+
+/// Proof: if `!va_overlaps_shadow_hole(base, span)` (and `span > 0`), then
+/// EVERY byte address `base + off` for `0 <= off < span` lies strictly outside
+/// `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)` without wrapping `u64`.
+pub proof fn lemma_footprint_avoids_shadow_hole(base: u64, span: u64, off: int)
+    requires
+        span > 0u64,
+        0 <= off < span as int,
+        !((base as int) + (span as int) > u64::MAX as int
+            || (base < SHADOW_VA_HOLE_END && (base as int) + (span as int) > SHADOW_VA_HOLE_BASE as int)),
+    ensures
+        (base as int) + off <= u64::MAX as int,
+        (base as int) + off < SHADOW_VA_HOLE_BASE as int
+            || (base as int) + off >= SHADOW_VA_HOLE_END as int,
+{
+}
+
+/// Validate `NVC7B5_SET_REMAP_COMPONENTS` (`0x0708`) against the documented
+/// GA102 `clc7b5.h` bitfields:
+/// - `DST_X = [2:0]`, `DST_Y = [6:4]`, `DST_Z = [10:8]`, `DST_W = [14:12]`
+///   each in `0..=6` (`SRC_X..W=0..3`, `CONST_A=4`, `CONST_B=5`, `NO_WRITE=6`;
+///   `7` is invalid)
+/// - `COMPONENT_SIZE = [17:16]`, `NUM_SRC_COMPONENTS = [21:20]`,
+///   `NUM_DST_COMPONENTS = [25:24]`
+/// - All reserved bits (`0xfccc_8888`) must be zero.
+pub fn shadow_remap_comp_valid(remap_comp: u32) -> (ok: bool)
+    ensures
+        ok == (
+            (remap_comp & 0xfccc_8888u32) == 0u32
+            && (remap_comp & 7u32) <= 6u32
+            && ((remap_comp >> 4u32) & 7u32) <= 6u32
+            && ((remap_comp >> 8u32) & 7u32) <= 6u32
+            && ((remap_comp >> 12u32) & 7u32) <= 6u32
+        ),
+{
+    if (remap_comp & 0xfccc_8888u32) != 0u32 {
+        return false;
+    }
+    let s0 = remap_comp & 7u32;
+    let s1 = (remap_comp >> 4u32) & 7u32;
+    let s2 = (remap_comp >> 8u32) & 7u32;
+    let s3 = (remap_comp >> 12u32) & 7u32;
+    s0 <= 6u32 && s1 <= 6u32 && s2 <= 6u32 && s3 <= 6u32
+}
+
+/// Return `true` ONLY when `LAUNCH_DMA` has `REMAP_ENABLE == 1`, `remap_comp`
+/// is strictly valid per `clc7b5.h`, and EVERY active output component
+/// `0..num_dst` selects `CONST_A` (4), `CONST_B` (5), or `NO_WRITE` (6)
+/// (so hardware cannot read ANY byte from `OFFSET_IN`).
+pub fn shadow_remap_is_const_only(val: u32, remap_comp: u32) -> (ok: bool)
+    ensures
+        ok ==> (
+            (val & (1u32 << 10u32)) != 0u32
+            && (remap_comp & 0xfccc_8888u32) == 0u32
+            && (remap_comp & 7u32) >= 4u32 && (remap_comp & 7u32) <= 6u32
+            && (((remap_comp >> 24u32) & 3u32) >= 1u32 ==> (
+                ((remap_comp >> 4u32) & 7u32) >= 4u32 && ((remap_comp >> 4u32) & 7u32) <= 6u32
+            ))
+            && (((remap_comp >> 24u32) & 3u32) >= 2u32 ==> (
+                ((remap_comp >> 8u32) & 7u32) >= 4u32 && ((remap_comp >> 8u32) & 7u32) <= 6u32
+            ))
+            && (((remap_comp >> 24u32) & 3u32) >= 3u32 ==> (
+                ((remap_comp >> 12u32) & 7u32) >= 4u32 && ((remap_comp >> 12u32) & 7u32) <= 6u32
+            ))
+        ),
+{
+    if (val & (1u32 << 10u32)) == 0u32 {
+        return false;
+    }
+    if !shadow_remap_comp_valid(remap_comp) {
+        return false;
+    }
+    let ndst_m1 = (remap_comp >> 24u32) & 3u32;
+    let s0 = remap_comp & 7u32;
+    let s1 = (remap_comp >> 4u32) & 7u32;
+    let s2 = (remap_comp >> 8u32) & 7u32;
+    let s3 = (remap_comp >> 12u32) & 7u32;
+    if s0 < 4u32 {
+        return false;
+    }
+    if ndst_m1 >= 1u32 && s1 < 4u32 {
+        return false;
+    }
+    if ndst_m1 >= 2u32 && s2 < 4u32 {
+        return false;
+    }
+    if ndst_m1 >= 3u32 && s3 < 4u32 {
+        return false;
+    }
+    true
+}
+
+/// Compute the exact, overflow-checked byte footprint of a GA102 `C7B5`
+/// block-linear surface `[base, base + total_bytes)` from its hardware
+/// block-size, dimensions, layer, and origin registers (`clc7b5.h`).
 ///
-/// Rejects:
-/// - Unknown GOB height (`gob_h > 1`) or block log2 shift `> 5`
-/// - Zero width or zero height
-/// - Out-of-bounds `layer >= eff_depth`, `origin_x + line_len > width`, or
-///   `origin_y + eff_line_cnt > height`
-/// - Any `u64` arithmetic overflow
+/// Guarantees on `Some(total)`:
+/// - `blk_size` has zero reserved upper bits `[31:16]`, `bw/bh/bd <= 5`, `gob_h <= 1`
+/// - Every launched coordinate `(x, y, z)` lies inside `[0, width) x [0, height) x [0, eff_depth)`
+/// - `total == spec_bl_total_bytes(blk_size, width, height, depth, comp_mult)`
+/// - `total >= width * comp_mult * height * eff_depth >= 512`, so checking
+///   `[base, base + total)` against the shadow VA hole proves EVERY hardware
+///   block-linear byte access is strictly disjoint from the hole.
 #[allow(clippy::too_many_arguments, clippy::similar_names)]
 pub fn ce_blocklinear_surface_bytes(
     blk_size: u32,
@@ -303,8 +418,20 @@ pub fn ce_blocklinear_surface_bytes(
     comp_mult: u64,
 ) -> (r: Option<u64>)
     ensures
-        r matches Some(n) ==> n >= 512u64,
+        r matches Some(n) ==> (
+            n >= 512u64
+            && (blk_size & !0xffffu32) == 0u32
+            && (origin_x as int + line_len as int) <= (width as int)
+            && (origin_y as int + (if line_cnt == 0u32 { 1int } else { line_cnt as int })) <= (height as int)
+            && (layer as int) < (if depth == 0u32 { 1int } else { depth as int })
+            && (n as int) == spec_bl_total_bytes(blk_size, width, height, depth, comp_mult)
+            && (n as int) >= ((width as int) * (comp_mult as int))
+                * (height as int) * (if depth == 0u32 { 1int } else { depth as int })
+        ),
 {
+    if (blk_size & !0xffffu32) != 0u32 {
+        return None;
+    }
     let bw_log2 = blk_size & 0xfu32;
     let bh_log2 = (blk_size >> 4u32) & 0xfu32;
     let bd_log2 = (blk_size >> 8u32) & 0xfu32;
@@ -345,6 +472,46 @@ pub fn ce_blocklinear_surface_bytes(
     if total < 512u64 {
         return None;
     }
+    proof {
+        assert((aligned_w as int) == spec_ceil_align((width as int) * (comp_mult as int), blk_w as int));
+        assert((aligned_h as int) == spec_ceil_align(height as int, blk_h as int));
+        assert((aligned_d as int) == spec_ceil_align(eff_depth as int, blk_d as int));
+        assert((aligned_w as int) >= (width as int) * (comp_mult as int)) by (nonlinear_arith)
+            requires
+                blk_w >= 64u64,
+                (width_bytes as int) == (width as int) * (comp_mult as int),
+                (aw_rem as int) == (width_bytes as int) + (blk_w as int) - 1,
+                (aligned_w as int) == ((aw_rem as int) / (blk_w as int)) * (blk_w as int);
+        assert((aligned_h as int) >= (height as int)) by (nonlinear_arith)
+            requires
+                blk_h >= 8u64,
+                (ah_rem as int) == (height as int) + (blk_h as int) - 1,
+                (aligned_h as int) == ((ah_rem as int) / (blk_h as int)) * (blk_h as int);
+        assert((aligned_d as int) >= (eff_depth as int)) by (nonlinear_arith)
+            requires
+                blk_d >= 1u64,
+                (ad_rem as int) == (eff_depth as int) + (blk_d as int) - 1,
+                (aligned_d as int) == ((ad_rem as int) / (blk_d as int)) * (blk_d as int);
+        assert((width as int) * (comp_mult as int) >= 1) by (nonlinear_arith)
+            requires width >= 1u32, comp_mult >= 1u64;
+        assert(((width as int) * (comp_mult as int)) * (height as int) >= 1) by (nonlinear_arith)
+            requires (width as int) * (comp_mult as int) >= 1, height >= 1u32;
+        assert((wh as int) >= ((width as int) * (comp_mult as int)) * (height as int)) by (nonlinear_arith)
+            requires
+                (aligned_w as int) >= (width as int) * (comp_mult as int),
+                (aligned_h as int) >= (height as int),
+                (width as int) * (comp_mult as int) >= 1,
+                (height as int) >= 1,
+                (wh as int) == (aligned_w as int) * (aligned_h as int);
+        assert((total as int) >= ((width as int) * (comp_mult as int)) * (height as int) * (eff_depth as int))
+            by (nonlinear_arith)
+            requires
+                (wh as int) >= ((width as int) * (comp_mult as int)) * (height as int),
+                (aligned_d as int) >= (eff_depth as int),
+                ((width as int) * (comp_mult as int)) * (height as int) >= 1,
+                (eff_depth as int) >= 1,
+                (total as int) == (wh as int) * (aligned_d as int);
+    }
     Some(total)
 }
 
@@ -352,8 +519,10 @@ pub fn ce_blocklinear_surface_bytes(
 /// `LAUNCH_DMA` method word (`0x0300`), accounting for 2D `MULTI_LINE_ENABLE`
 /// (bit 9) and `REMAP_ENABLE` (bit 10).
 ///
-/// Guarantees: on `Some((src_span, dst_span))`, both spans are `>= 1` and
-/// computed without `u64` overflow.
+/// Guarantees: on `Some((src_span, dst_span))`, both spans are `>= 1`,
+/// computed without `u64` overflow, and upper-bound EVERY byte offset
+/// `row * pitch + col` for `0 <= row < lc`, `0 <= col < line_len * comp_mult`.
+#[allow(clippy::too_many_lines)]
 pub fn ce_launch_spans(
     val: u32,
     line_len: u32,
@@ -363,7 +532,17 @@ pub fn ce_launch_spans(
     remap_comp: u32,
 ) -> (r: Option<(u64, u64)>)
     ensures
-        r matches Some((s, d)) ==> (s >= 1u64 && d >= 1u64),
+        r matches Some((s, d)) ==> ({
+            let lc: int = if (val & (1u32 << 9u32)) != 0u32 && line_cnt > 1u32 { line_cnt as int } else { 1int };
+            let remap = (val & (1u32 << 10u32)) != 0u32;
+            let csz: int = (((remap_comp >> 16u32) & 3u32) + 1u32) as int;
+            let src_cm: int = if remap { csz * ((((remap_comp >> 20u32) & 3u32) + 1u32) as int) } else { 1int };
+            let dst_cm: int = if remap { csz * ((((remap_comp >> 24u32) & 3u32) + 1u32) as int) } else { 1int };
+            &&& s >= 1u64
+            &&& d >= 1u64
+            &&& (s as int) >= (lc - 1) * (pitch_in as int) + (line_len as int) * src_cm
+            &&& (d as int) >= (lc - 1) * (pitch_out as int) + (line_len as int) * dst_cm
+        }),
 {
     let multi = (val & (1u32 << 9)) != 0;
     let remap = (val & (1u32 << 10)) != 0;
@@ -460,6 +639,18 @@ pub fn ce_launch_spans(
         Some(v) => v,
         None => return None,
     };
+    proof {
+        assert((src_rows as int) >= (lm1 as int) * (pitch_in as int)) by (nonlinear_arith)
+            requires
+                (src_stride as int) >= (pitch_in as int),
+                (lm1 as int) >= 1,
+                (src_rows as int) == (lm1 as int) * (src_stride as int);
+        assert((dst_rows as int) >= (lm1 as int) * (pitch_out as int)) by (nonlinear_arith)
+            requires
+                (dst_stride as int) >= (pitch_out as int),
+                (lm1 as int) >= 1,
+                (dst_rows as int) == (lm1 as int) * (dst_stride as int);
+    }
     Some((src_span, dst_span))
 }
 

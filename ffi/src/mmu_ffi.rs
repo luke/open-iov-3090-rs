@@ -15,7 +15,8 @@ use vgpu_core::gmmu_ga102::{
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_mmu::{
     Bar1MirrorOps, Bar1MirrorScratch, GuestMemReader, MAX_WALK_VID_PTS, VasMirrorOps,
-    VasMirrorScratch, VasPtNodeInfo, WalkRoot, bar1_mirror_pd0_v1, gmmu_walk_v1, vas_mirror_pd3_v1,
+    VasMirrorScratch, VasPtNodeInfo, WalkRoot, bar1_mirror_pd0_v1, gmmu_walk_v1,
+    vas_mirror_node_level_for_va, vas_mirror_pd3_v1,
 };
 
 use crate::{VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_OK};
@@ -735,4 +736,12 @@ pub unsafe extern "C" fn vgpu_translate_vas_leaf_v1(
         insts_sl,
         icnt,
     )
+}
+
+/// Canonical VAS mirror PT-node level tag for `(va, geom_level)` so
+/// `COPY_SERVER_RESERVED_PDES` and `vgpu_vas_mirror_pd3_v1` always acquire the
+/// exact same restricted/ordinary node (Astra PR #4 Round-2 #8).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_vas_mirror_node_level_v1(va: u64, geom_level: u8) -> u8 {
+    vas_mirror_node_level_for_va(va, geom_level)
 }

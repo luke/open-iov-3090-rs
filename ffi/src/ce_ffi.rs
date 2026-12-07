@@ -18,7 +18,7 @@ use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
     CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
     CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult, ce_build_completion_pb,
-    ce_scan_pb_v1, ce_validate_and_rebuild_gpe,
+    ce_scan_pb_v1, ce_validate_and_rebuild_gpe_reserved,
 };
 
 use crate::{VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -690,6 +690,7 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VgpuCeShadowReservationC {
+    pub res_id: u64,
     pub pb_start_dw: u32,
     pub pb_len_dw: u32,
     pub pb_consumed_dw: u32,
@@ -786,6 +787,7 @@ pub unsafe extern "C" fn vgpu_ce_shadow_reserve_v1(
                 ptr::write(
                     out_res,
                     VgpuCeShadowReservationC {
+                        res_id: res.res_id,
                         pb_start_dw: res.pb_start_dw,
                         pb_len_dw: res.pb_len_dw,
                         pb_consumed_dw: res.pb_consumed_dw,
@@ -961,31 +963,39 @@ pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
 }
 
 /// Validate a guest GPFIFO entry and rebuild a host GPE pointing strictly to
-/// the reservation-relative shadow PB span `(pb_off_dw, host_dw)` inside
-/// `[SHADOW_PB_VA, SHADOW_PB_VA + pb_cap_dw * 4)`.
+/// the reservation-relative shadow PB subspan `(rel_off_dw, host_dw)` inside
+/// the currently active `Reserved` reservation `res_id` of `storage`.
 ///
 /// # Safety
-/// `out_gpe0` and `out_gpe1` must be non-null and aligned.
+/// `storage` must point to an initialized `CeShadowRing`; `out_gpe0` and `out_gpe1`
+/// must be non-null and aligned.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
+    storage: *const c_void,
+    res_id: u64,
     guest_gpe0: u32,
     guest_gpe1: u32,
-    pb_off_dw: u32,
-    pb_cap_dw: u32,
+    rel_off_dw: u32,
     host_dw: u32,
     out_gpe0: *mut u32,
     out_gpe1: *mut u32,
 ) -> i32 {
-    if out_gpe0.is_null()
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null()
+        || !ptr.is_aligned()
+        || out_gpe0.is_null()
         || !out_gpe0.is_aligned()
         || out_gpe1.is_null()
         || !out_gpe1.is_aligned()
     {
         return VGPU_ERR_INVAL;
     }
-    let Some((g0, g1)) =
-        ce_validate_and_rebuild_gpe(guest_gpe0, guest_gpe1, pb_off_dw, pb_cap_dw, host_dw)
-    else {
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeShadowRing`.
+    let ring = unsafe { &*ptr };
+    let Some((g0, g1)) = ce_validate_and_rebuild_gpe_reserved(
+        ring, res_id, guest_gpe0, guest_gpe1, rel_off_dw, host_dw,
+    ) else {
         return VGPU_ERR_DENIED;
     };
     // SAFETY: `out_gpe0` validated non-null and aligned.

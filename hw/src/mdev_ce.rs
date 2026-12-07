@@ -26,9 +26,10 @@
 use vgpu_core::ce_precopy::{
     PbHeader, PreCopyRangeLog, ce_blocklinear_surface_bytes, ce_launch_spans, ce_plan_phys_vid,
     decode_pb_header, decode_pb_header_shadow, is_ce_class, precopy_remap_fill_kind,
-    shadow_ce_sem_va_check, shadow_host_sem_va_check,
+    shadow_ce_sem_va_check, shadow_host_sem_va_check, shadow_remap_comp_valid,
+    shadow_remap_is_const_only,
 };
-use vgpu_core::ce_shadow::CE_SHADOW_MAX_PB_DW;
+use vgpu_core::ce_shadow::{CE_SHADOW_MAX_PB_DW, CeShadowRing};
 use vgpu_core::gmmu_ga102::{
     SHADOW_COMP_VA, SHADOW_PB_VA, SHADOW_VA_HOLE_END, va_overlaps_shadow_hole,
 };
@@ -117,6 +118,26 @@ pub fn ce_validate_and_rebuild_gpe(
     let hi8 = u32::try_from((host_pb_va >> 32) & 0xffu64).ok()?;
     let gpe1 = hi8 | ((host_dw & 0x1f_ffffu32) << 10) | ctrl_bits;
     Some((gpe0, gpe1))
+}
+
+/// Reservation-bound GPFIFO entry builder: resolves `(rel_off_dw, host_dw)`
+/// strictly against the active `Reserved` transaction `res_id` in `ring` before
+/// delegating to [`ce_validate_and_rebuild_gpe`].
+///
+/// Rejects stale/mismatched `res_id`, non-`Reserved` phases, and any subspan
+/// escaping `[pending.pb_start_dw, pending.pb_start_dw + pending.pb_len_dw)`
+/// even if it would otherwise fall inside the ring pool (Astra PR #4 Round-2 #11).
+#[must_use]
+pub fn ce_validate_and_rebuild_gpe_reserved(
+    ring: &CeShadowRing,
+    res_id: u64,
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    rel_off_dw: u32,
+    host_dw: u32,
+) -> Option<(u32, u32)> {
+    let abs_off_dw = ring.resolve_reserved_subspan(res_id, rel_off_dw, host_dw)?;
+    ce_validate_and_rebuild_gpe(guest_gpe0, guest_gpe1, abs_off_dw, ring.pb_cap_dw, host_dw)
 }
 
 /// Emit a host-generated `NVC56F` completion pushbuffer segment into `out`:
@@ -730,17 +751,6 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     true
 }
 
-fn is_remap_const_only(val: u32, remap_comp: u32) -> bool {
-    if (val & (1u32 << 10)) == 0 {
-        return false;
-    }
-    let c0 = remap_comp & 0xfu32;
-    let c1 = (remap_comp >> 4) & 0xfu32;
-    let c2 = (remap_comp >> 8) & 0xfu32;
-    let c3 = (remap_comp >> 12) & 0xfu32;
-    c0 >= 4 && c1 >= 4 && c2 >= 4 && c3 >= 4
-}
-
 fn remap_comp_multipliers(val: u32, remap_comp: u32) -> (u64, u64) {
     if (val & (1u32 << 10)) == 0 {
         return (1, 1);
@@ -767,11 +777,16 @@ fn shadow_check_virt_footprint(
     if !st.is_shadowed || (val & 3u32) == 0 {
         return true;
     }
+    // When REMAP_ENABLE == 1 on a shadowed channel, reject undocumented/invalid
+    // selector bits in NVC7B5_SET_REMAP_COMPONENTS (clc7b5.h).
+    if (val & (1u32 << 10)) != 0 && !shadow_remap_comp_valid(st.regs.remap_comp) {
+        return st.fail(CeFailReason::IllegalMethod, 0x0708u64, u64::from(st.regs.remap_comp));
+    }
     let (src_cm, dst_cm) = remap_comp_multipliers(val, st.regs.remap_comp);
     let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
 
-    // 1. Virtual SRC (when SRC_TYPE == VIRTUAL and copy actually reads source)
-    if (val & (1u32 << 12)) == 0 && !is_remap_const_only(val, st.regs.remap_comp) {
+    // 1. Virtual SRC (when SRC_TYPE == VIRTUAL and copy is NOT proven source-independent)
+    if (val & (1u32 << 12)) == 0 && !shadow_remap_is_const_only(val, st.regs.remap_comp) {
         if (st.regs.in_hi & !0x1_ffffu32) != 0 {
             return st.fail(CeFailReason::ShadowHoleBlocked, u64::from(st.regs.in_hi), src_span);
         }
@@ -1062,19 +1077,25 @@ fn ce_handle_one_method<O: CeScanOps>(
         return true;
     }
 
-    // On shadowed physical-CE channels, Copy Engine has NO methods in 0x0104..=0x01ff;
-    // block NVC076 (GP100_UVM_SW) privileged SW methods (FAULT_CANCEL / CLEAR_FAULTED)
-    // and any other unlisted SW methods in that range (0x0100 is harmless NOP).
-    if st.is_shadowed && (0x0104..=0x01ff).contains(&mcur) {
-        return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
-    }
-
     match mcur {
+        // Harmless NVC7B5_NOP (0x0100), NV5080_DEFERRED_API (0x0200, gated by
+        // classify_deferred_icmd), and NVC7B5_SET_SEMAPHORE_PAYLOAD_UPPER (0x024c).
+        0x0100 | 0x0200 | 0x024c => {}
         0x0240 => st.regs.ce_sem_hi = val,
         0x0244 => st.regs.ce_sem_lo = val,
         0x0248 => st.regs.ce_sem_pay = val,
-        0x0260 => st.regs.src_pm = val & 3u32,
-        0x0264 => st.regs.dst_pm = val & 3u32,
+        0x0260 => {
+            if st.is_shadowed && ((val & 3u32) == 3u32 || (val & !0x3fu32) != 0u32) {
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+            }
+            st.regs.src_pm = val & 3u32;
+        }
+        0x0264 => {
+            if st.is_shadowed && ((val & 3u32) == 3u32 || (val & !0x3fu32) != 0u32) {
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+            }
+            st.regs.dst_pm = val & 3u32;
+        }
         0x0400 | 0x0404 | 0x0408 | 0x040c => {
             let Some(pos) = pos_opt else {
                 return st.fail(CeFailReason::ImmdAddrBlocked, u64::from(mcur), u64::from(val));
@@ -1121,6 +1142,13 @@ fn ce_handle_one_method<O: CeScanOps>(
         0x0300 => {
             if pos_opt.is_none() && (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
                 return st.fail(CeFailReason::ImmdPhysLaunchBlocked, u64::from(val), 0);
+            }
+            if st.is_shadowed
+                && ((val & 3u32) == 3u32
+                    || ((val >> 5) & 3u32) == 3u32
+                    || (val & 0xf0f0_0000u32) != 0u32)
+            {
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
             }
             let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
                 u64::from(st.regs.line_cnt)
@@ -1247,7 +1275,15 @@ fn ce_handle_one_method<O: CeScanOps>(
                 *out_lo_p = None;
             }
         }
-        _ => {}
+        _ => {
+            if st.is_shadowed {
+                // Default-deny ALL unmodeled engine methods >= 0x0100 on shadowed
+                // physical-CE channels (including alternate 32-bit origins 0x0744..0x0750,
+                // SET_MONITORED_FENCE_* 0x021c..0x0224, SET_RENDER_ENABLE_* 0x0254..0x025c,
+                // NVC076 0x0104..0x01ff, and undocumented methods; Astra PR #4 Round-2 #2-#3).
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+            }
+        }
     }
     true
 }
@@ -2189,5 +2225,61 @@ mod tests {
         let mut pb_uvm_bad = [inc_hdr(5, 0x0110, 1), 0x1234]; // NVC076_CLEAR_FAULTED_A
         assert!(!ce_scan_pb_v1(&mut st_uvm, &mut ops, &mut pb_uvm_bad).ok);
         assert_eq!(st_uvm.fail_reason, CeFailReason::IllegalMethod);
+
+        // 10. Default-deny unmodeled engine methods on shadowed channels (alternate 32-bit
+        //     origins 0x0744..0x0750, SET_MONITORED_FENCE_* 0x021c..0x0224, SET_RENDER_ENABLE
+        //     0x0254..0x025c, PEERMEM/FLA phys mode, invalid REMAP bit 3 / selector 7).
+        for &(bad_meth, bad_val) in &[
+            (0x021cu32, 0u32),     // SET_MONITORED_FENCE_TYPE
+            (0x0220u32, 0xffu32),  // SET_MONITORED_FENCE_SIGNAL_ADDR_BASE_UPPER
+            (0x0254u32, 0xffu32),  // SET_RENDER_ENABLE_A
+            (0x0260u32, 3u32),     // SET_SRC_PHYS_MODE = PEERMEM
+            (0x0264u32, 1u32 << 9), // SET_DST_PHYS_MODE = FLA
+            (0x0744u32, 64u32),    // NVC7B5_SRC_ORIGIN_X (alternate origin)
+            (0x074cu32, 64u32),    // NVC7B5_DST_ORIGIN_X (alternate origin)
+            (0x0900u32, 0u32),     // Unknown engine method
+        ] {
+            let mut st_bad = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_bad.is_shadowed = true;
+            let mut pb_bad = [inc_hdr(4, bad_meth, 1), bad_val];
+            assert!(!ce_scan_pb_v1(&mut st_bad, &mut ops, &mut pb_bad).ok, "method 0x{bad_meth:x} val=0x{bad_val:x} must reject");
+            assert_eq!(st_bad.fail_reason, CeFailReason::IllegalMethod);
+        }
+
+        // 11. REMAP 3-bit selector bit-3 spoof (0x8888): bit 3 set with low 3 bits = 0 (SRC_X)
+        //     MUST NOT be misclassified as const-only and MUST reject!
+        let mut st_rem = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_rem.is_shadowed = true;
+        let mut pb_rem = [
+            inc_hdr(4, 0x0400, 8),
+            0x0000_00ff, 0xe01f_f000, // SRC pointing at SHADOW_COMP_VA!
+            0x0000_0001, 0x0000_0000,
+            64, 64, 64, 1,
+            inc_hdr(4, 0x0708, 1),
+            0x0000_8888, // bit 3 set in 4-bit nibble -> low 3 bits are 0 (SRC_X)!
+            inc_hdr(4, 0x0300, 1),
+            (1 << 7) | (1 << 8) | (1 << 10) | 2, // REMAP_ENABLE
+        ];
+        assert!(!ce_scan_pb_v1(&mut st_rem, &mut ops, &mut pb_rem).ok);
+        assert_eq!(st_rem.fail_reason, CeFailReason::IllegalMethod);
+
+        // 12. Reservation-bound GPE builder rejects stale res_id and out-of-reservation spans
+        //     even when inside the ring pool!
+        let mut ring_checked = false;
+        if let Some(mut ring) = CeShadowRing::init(1024, 64, 64) {
+            let (st1, res1) = ring.reserve(32, 2, 1);
+            assert_eq!(st1, vgpu_core::ce_shadow::ReserveStatus::Ok);
+            // Valid subspan inside res1 passes:
+            assert!(ce_validate_and_rebuild_gpe_reserved(&ring, res1.res_id, 0, 0, 0, 16).is_some());
+            // Subspan escaping res1 (off=24, len=16 -> end=40 > 32, even though 40 < pool cap 1024) REJECTS:
+            assert!(ce_validate_and_rebuild_gpe_reserved(&ring, res1.res_id, 0, 0, 24, 16).is_none());
+            // Stale/mismatched res_id REJECTS:
+            assert!(ce_validate_and_rebuild_gpe_reserved(&ring, res1.res_id + 1, 0, 0, 0, 16).is_none());
+            // Sealed phase REJECTS further GPE rebuilds:
+            assert!(ring.seal());
+            assert!(ce_validate_and_rebuild_gpe_reserved(&ring, res1.res_id, 0, 0, 0, 16).is_none());
+            ring_checked = true;
+        }
+        assert!(ring_checked);
     }
 }

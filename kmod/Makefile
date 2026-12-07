@@ -64,6 +64,7 @@ SYMS := \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
 	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
+	vgpu_vas_mirror_node_level_v1 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
@@ -80,7 +81,8 @@ SYMS := \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
 	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
-	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1
+	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
+	vgpu_rpc_is_tracked_alloc_class_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -111,6 +113,7 @@ TCB_SYMS := \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
 	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
+	vgpu_vas_mirror_node_level_v1 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
@@ -127,7 +130,8 @@ TCB_SYMS := \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
 	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
-	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1
+	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
+	vgpu_rpc_is_tracked_alloc_class_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
@@ -237,7 +241,7 @@ elf-audit:
 		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>' >&2; \
 		exit 1; \
 	fi
-	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc'; then \
+	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees'; then \
 		echo "ELF AUDIT FAIL: fault-injection string found in production vgpu_rs.ko .rodata!" >&2; \
 		exit 1; \
 	fi

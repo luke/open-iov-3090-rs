@@ -80,6 +80,7 @@ pub enum ReserveStatus {
 /// Unpublished reservation metadata owned by the active submission transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShadowReservation {
+    pub res_id: u64,
     pub pb_start_dw: u32,
     pub pb_len_dw: u32,
     pub pb_consumed_dw: u32,
@@ -91,6 +92,7 @@ pub struct ShadowReservation {
 impl ShadowReservation {
     pub const fn empty() -> Self {
         Self {
+            res_id: 0,
             pb_start_dw: 0,
             pb_len_dw: 0,
             pb_consumed_dw: 0,
@@ -570,6 +572,7 @@ pub struct CeShadowRing {
     pub lease_head: u32,
     pub lease_count: u32,
     pub phase: ShadowPhase,
+    pub next_res_id: u64,
     pub pending: ShadowReservation,
     pub leases: [ShadowLease; CE_SHADOW_MAX_LEASES],
     pub peak_pb_used_dw: u32,
@@ -636,7 +639,9 @@ impl CeShadowRing {
             self.gpe_cap as int,
         )
         &&& (self.phase != ShadowPhase::Idle ==> (
-            self.pending.pb_len_dw > 0
+            self.pending.res_id > 0
+            && self.pending.res_id <= self.next_res_id
+            && self.pending.pb_len_dw > 0
             && self.pending.pb_consumed_dw >= self.pending.pb_len_dw
             && (self.pending.pb_start_dw as int + self.pending.pb_len_dw as int)
                 <= self.pb_cap_dw as int
@@ -771,6 +776,7 @@ impl CeShadowRing {
             lease_head: 0,
             lease_count: 0,
             phase: ShadowPhase::Idle,
+            next_res_id: 0,
             pending: ShadowReservation::empty(),
             leases: [ShadowLease::empty(); CE_SHADOW_MAX_LEASES],
             peak_pb_used_dw: 0,
@@ -850,7 +856,12 @@ impl CeShadowRing {
             (0u32, consumed)
         };
 
+        let Some(res_id) = self.next_res_id.checked_add(1u64) else {
+            return (ReserveStatus::InvalidState, ShadowReservation::empty());
+        };
+        self.next_res_id = res_id;
         let res = ShadowReservation {
+            res_id,
             pb_start_dw,
             pb_len_dw: need_dw,
             pb_consumed_dw,
@@ -864,6 +875,61 @@ impl CeShadowRing {
             assert(self.leases@ == old(self).leases@);
         }
         (ReserveStatus::Ok, res)
+    }
+
+    /// Resolve a relative dword subspan `(rel_off_dw, len_dw)` against the
+    /// active unpublished `Reserved` transaction identified by `res_id`.
+    ///
+    /// Guarantees on `Some(abs_off_dw)`:
+    /// - `self.phase == ShadowPhase::Reserved` and `self.pending.res_id == res_id`
+    /// - `[abs_off_dw, abs_off_dw + len_dw)` lies strictly within the active
+    ///   reservation `[pending.pb_start_dw, pending.pb_start_dw + pending.pb_len_dw)`
+    ///   (and therefore strictly disjoint from every live in-flight lease).
+    /// - Rejects stale/mismatched `res_id`, non-`Reserved` phases, zero lengths,
+    ///   and any subspan escaping the calling reservation even if inside the pool.
+    pub fn resolve_reserved_subspan(
+        &self,
+        res_id: u64,
+        rel_off_dw: u32,
+        len_dw: u32,
+    ) -> (r: Option<u32>)
+        requires
+            self.well_formed(),
+        ensures
+            (!matches!(self.phase, ShadowPhase::Reserved)
+                || res_id == 0u64
+                || self.pending.res_id != res_id
+                || len_dw == 0u32
+                || (rel_off_dw as int + len_dw as int) > self.pending.pb_len_dw as int)
+                ==> r.is_none(),
+            r matches Some(abs_off_dw) ==> (
+                matches!(self.phase, ShadowPhase::Reserved)
+                && self.pending.res_id == res_id
+                && abs_off_dw as int == self.pending.pb_start_dw as int + rel_off_dw as int
+                && (abs_off_dw as int + len_dw as int)
+                    <= (self.pending.pb_start_dw as int + self.pending.pb_len_dw as int)
+                && (abs_off_dw as int + len_dw as int) <= self.pb_cap_dw as int
+            ),
+    {
+        if !matches!(self.phase, ShadowPhase::Reserved)
+            || res_id == 0u64
+            || self.pending.res_id != res_id
+            || len_dw == 0u32
+        {
+            return None;
+        }
+        let rel_end = match rel_off_dw.checked_add(len_dw) {
+            Some(v) => v,
+            None => return None,
+        };
+        if rel_end > self.pending.pb_len_dw {
+            return None;
+        }
+        let abs_off_dw = match self.pending.pb_start_dw.checked_add(rel_off_dw) {
+            Some(v) => v,
+            None => return None,
+        };
+        Some(abs_off_dw)
     }
 
     /// Mark the active `Reserved` span as sealed after copying/validating/relocating.

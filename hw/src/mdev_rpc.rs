@@ -22,6 +22,7 @@
 use vgpu_core::allowlist::{
     Action, PolicyMode, classify_deferred_icmd, classify_internal_ctrl, decide_rpc_fn,
 };
+use vgpu_core::gmmu_ga102::va_overlaps_shadow_hole;
 use vgpu_core::rpc_med::{
     AllocClassKind, CtrlLocalAction, STATIC_INFO_MIN_LEN, chan_requests_phys_ce,
     classify_alloc_class, classify_ctrl_local, compute_guest_work_token, enforce_chan_alloc_flags,
@@ -142,6 +143,23 @@ pub struct PromoteEntryMeta {
     pub bid: u16,
 }
 
+/// Outcome of forwarding one host RPC via [`RpcMedOps::host_raw_rpc_ex`].
+///
+/// Explicitly distinguishes a pre-submit cancellation (`NeverSubmitted`, e.g.
+/// overlapping VFIO unmap detected BEFORE calling firmware) from a post-submit
+/// transport error (`SubmittedUnknown`), so pre-submit cancellation frees
+/// prepared shadow storage cleanly without latching firmware ambiguity or
+/// triggering PF-wide teardown escalation (Astra PR #4 Round-2 #1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpcRawResult {
+    /// Firmware returned a reply `(rpc_res, rsp_len)`.
+    Replied(u32, usize),
+    /// Canceled strictly BEFORE firmware submission (`rpc_alloc_submitted == false`).
+    NeverSubmitted,
+    /// Submitted to firmware (or unknown transport failure after submission).
+    SubmittedUnknown,
+}
+
 /// Atomic kernel-effect callbacks provided by `vgpu_rs_mdev.c`.
 pub trait RpcMedOps {
     /// Post a status reply record back into the guest status queue.
@@ -150,6 +168,15 @@ pub trait RpcMedOps {
     /// Forward an encoded host request `tx` to real GSP-RM, writing reply bytes
     /// into `rsp` and returning `Some((rpc_res, rsp_len))` on transport success.
     fn host_raw_rpc(&mut self, fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)>;
+
+    /// Tri-state host RPC forwarding distinguishing `NeverSubmitted` from
+    /// `SubmittedUnknown`. Default implementation delegates to [`Self::host_raw_rpc`].
+    fn host_raw_rpc_ex(&mut self, fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> RpcRawResult {
+        match self.host_raw_rpc(fn_num, tx, rsp) {
+            Some((res, len)) => RpcRawResult::Replied(res, len),
+            None => RpcRawResult::SubmittedUnknown,
+        }
+    }
 
     /// Copy the host's boot-time `GET_GSP_STATIC_INFO` snapshot into `rsp`,
     /// returning `Some(len)` if present and valid.
@@ -608,6 +635,23 @@ fn handle_rm_alloc<O: RpcMedOps>(
         ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_NOT_SUPPORTED, rpc_seq, tx_slice);
         return;
     }
+    if kind == AllocClassKind::DeniedChannel {
+        // Explicitly deny unsupported GPFIFO channel classes (e.g. 0xc76f/0xc86f)
+        // before any descriptor translation, shadow prep, or firmware submission
+        // (Astra PR #4 Round-2 #7). Stamp inner params->status too so guest RM
+        // never misinterprets an error reply as NV_OK.
+        let rej_len = req.len().min(rsp.len());
+        if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+            copy_bytes(dst, src);
+            if dst.len() >= 20 {
+                let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
+            }
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
+        } else {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+        }
+        return;
+    }
 
     let mut host_hc = hc;
     let mut saved_dev_share: u32 = 0;
@@ -655,6 +699,25 @@ fn handle_rm_alloc<O: RpcMedOps>(
         host_hc = rhc;
         let _ = wr_u32(tx_slice, 0, rhc);
         let _ = wr_u32(tx_slice, 4, rhp);
+
+        // Enforce default-deny shadowed-channel parent-child policy BEFORE any
+        // class dispatch, descriptor translation, or shadow preparation so
+        // Device / ReturnClient / Channel / Tsg / EngineGr / Other children
+        // under a shadowed channel parent can NEVER bypass the guard or reach
+        // firmware (Astra PR #4 Round-2 #7).
+        if ops.is_shadowed_chan(hc, hp) && !shadow_chan_child_allowed(hcls) {
+            let rej_len = req.len().min(rsp.len());
+            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+                copy_bytes(dst, src);
+                if dst.len() >= 20 {
+                    let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            }
+            return;
+        }
 
         match kind {
             AllocClassKind::Device if tx_slice.len() >= 40 => {
@@ -878,12 +941,6 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     k = k.saturating_add(1);
                 }
             }
-            _ if ops.is_shadowed_chan(hc, hp) && !shadow_chan_child_allowed(hcls) => {
-                // Default-deny policy on shadowed physical-CE channels: allow ONLY
-                // Copy Engine classes and explicitly enumerated Event classes.
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
-                return;
-            }
             AllocClassKind::EngineGr
             | AllocClassKind::EngineCe
             | AllocClassKind::EngineNvdec
@@ -907,12 +964,42 @@ fn handle_rm_alloc<O: RpcMedOps>(
         }
     }
 
-    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_ALLOC, tx_slice, rsp) else {
-        if shadow_hdl != 0 {
-            ops.alloc_chan_abort_shadow(shadow_hdl, false);
+    let (rpc_res, rsp_len_raw) = match ops.host_raw_rpc_ex(RPC_FN_GSP_RM_ALLOC, tx_slice, rsp) {
+        RpcRawResult::Replied(res, len) => (res, len),
+        RpcRawResult::NeverSubmitted => {
+            if shadow_hdl != 0 {
+                // Canceled strictly before firmware ever saw the descriptors:
+                // free shadow storage cleanly with ZERO ambiguity/PF escalation.
+                ops.alloc_chan_abort_shadow(shadow_hdl, true);
+            }
+            let rej_len = req.len().min(rsp.len());
+            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+                copy_bytes(dst, src);
+                if dst.len() >= 20 {
+                    let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            }
+            return;
         }
-        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
-        return;
+        RpcRawResult::SubmittedUnknown => {
+            if shadow_hdl != 0 {
+                ops.alloc_chan_abort_shadow(shadow_hdl, false);
+            }
+            let rej_len = req.len().min(rsp.len());
+            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+                copy_bytes(dst, src);
+                if dst.len() >= 20 {
+                    let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            }
+            return;
+        }
     };
     let rsp_len = rsp_len_raw.min(rsp.len());
     let Some(rsp_slice) = rsp.get_mut(..rsp_len) else {
@@ -1208,11 +1295,33 @@ fn handle_rm_control<O: RpcMedOps>(
 
     // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
     if cmd == 0x90f1_0106 {
-        let (Some(va_lo), Some(num)) = (rd_u64(tx_slice, 24 + 16), rd_u32(tx_slice, 24 + 32))
-        else {
+        let (Some(va_lo), Some(va_hi), Some(num)) = (
+            rd_u64(tx_slice, 24 + 16),
+            rd_u64(tx_slice, 24 + 24),
+            rd_u32(tx_slice, 24 + 32),
+        ) else {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         };
+        let va_span = if va_hi >= va_lo {
+            va_hi.saturating_sub(va_lo).saturating_add(1u64)
+        } else {
+            0u64
+        };
+        // Reject reservations targeting the host-only shadow VA hole (Astra PR #4 R2 #8).
+        if va_span == 0u64 || va_overlaps_shadow_hole(va_lo, va_span) {
+            let rej_len = req.len().min(rsp.len());
+            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+                copy_bytes(dst, src);
+                if dst.len() >= 16 {
+                    let _ = wr_u32(dst, 12, NV_ERR_GENERIC);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, dst);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            }
+            return;
+        }
         let num_u = usize::try_from(num).unwrap_or(usize::MAX);
         let need = num_u.saturating_mul(24).saturating_add(64);
         if num_u > 6 || need > tx_slice.len() {
@@ -2982,14 +3091,40 @@ mod tests {
             rsp_gp_off: u64,
             rsp_gp_ent: u32,
             replied_res: u32,
+            prep_calls: u32,
+            raw_calls: u32,
             abort_calls: u32,
             last_abort_def_rej: bool,
             commits: u32,
             last_commit_shadowed: bool,
-            transport_ok: bool,
+            raw_mode: u8, // 0=ok, 1=SubmittedUnknown, 2=NeverSubmitted
             inner_st: u32,
             rsp_len: usize,
             shadow_chan_ho: u32,
+        }
+        impl ShOps {
+            fn base() -> Self {
+                Self {
+                    tx_flags: 0,
+                    tx_gp_off: 0,
+                    tx_gp_ent: 0,
+                    tx_userd_dma: 0,
+                    rsp_flags: 0,
+                    rsp_gp_off: 0,
+                    rsp_gp_ent: 0,
+                    replied_res: 99,
+                    prep_calls: 0,
+                    raw_calls: 0,
+                    abort_calls: 0,
+                    last_abort_def_rej: false,
+                    commits: 0,
+                    last_commit_shadowed: false,
+                    raw_mode: 0,
+                    inner_st: 0,
+                    rsp_len: 328,
+                    shadow_chan_ho: 0x3002,
+                }
+            }
         }
         impl RpcMedOps for ShOps {
             fn post_reply(&mut self, _: u32, r: u32, _: u32, p: &[u8]) {
@@ -3001,13 +3136,14 @@ mod tests {
                 }
             }
             fn host_raw_rpc(&mut self, _: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                self.raw_calls += 1;
                 if tx.len() >= 32 + 192 {
                     self.tx_gp_off = rd_u64(tx, 32 + 8).unwrap_or(0);
                     self.tx_gp_ent = rd_u32(tx, 32 + 16).unwrap_or(0);
                     self.tx_flags = rd_u32(tx, 32 + 20).unwrap_or(0);
                     self.tx_userd_dma = rd_u64(tx, 32 + 168).unwrap_or(0);
                 }
-                if !self.transport_ok {
+                if self.raw_mode != 0 {
                     return None;
                 }
                 let n = self.rsp_len.min(tx.len()).min(rsp.len());
@@ -3018,6 +3154,15 @@ mod tests {
                     }
                 }
                 Some((0, n))
+            }
+            fn host_raw_rpc_ex(&mut self, fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> RpcRawResult {
+                if self.raw_mode == 2 {
+                    return RpcRawResult::NeverSubmitted;
+                }
+                match self.host_raw_rpc(fn_num, tx, rsp) {
+                    Some((res, len)) => RpcRawResult::Replied(res, len),
+                    None => RpcRawResult::SubmittedUnknown,
+                }
             }
             fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
             fn remap_handle_in(&mut self, g: u32) -> Option<u32> { Some(g) }
@@ -3031,6 +3176,7 @@ mod tests {
             fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
             fn alloc_chan_has_slot(&mut self) -> bool { true }
             fn alloc_chan_prep_shadow(&mut self, _: u32, _: u64, _: bool, mthd_sz: u64) -> Option<ChanShadowPrep> {
+                self.prep_calls += 1;
                 let has_mthd = mthd_sz > 0 && mthd_sz <= 256 * 1024;
                 Some(ChanShadowPrep {
                     shadow_hdl: 0xdead_beef,
@@ -3100,12 +3246,7 @@ mod tests {
         let _ = wr_u32(&mut req, 32 + 16, 4096);
         let _ = wr_u32(&mut req, 32 + 20, 0x0020_0120);
         let _ = wr_u32(&mut req, 32 + 128, 0x0c); // COPY1 -> unshadowed
-        let mut ops = ShOps {
-            tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-            rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 99,
-            abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
-            transport_ok: true, inner_st: 0, rsp_len: 328, shadow_chan_ho: 0x3002,
-        };
+        let mut ops = ShOps::base();
         mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 1, &req, &mut tx, &mut rsp);
         assert_eq!(ops.tx_flags & 0x0040_0080, 0x0040_0080);
         assert_eq!(ops.rsp_flags, 0x0020_0120);
@@ -3116,12 +3257,7 @@ mod tests {
         cfg_vm2.vm_id = 2;
         let _ = wr_u32(&mut req, 8, 0x3002);
         let _ = wr_u32(&mut req, 32 + 128, 0x0b); // COPY0 -> shadowed
-        let mut ops2 = ShOps {
-            tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-            rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 99,
-            abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
-            transport_ok: true, inner_st: 0, rsp_len: 328, shadow_chan_ho: 0x3002,
-        };
+        let mut ops2 = ShOps::base();
         mdev_handle_rpc_v1(&cfg_vm2, &mut ops2, &mut insts, RPC_FN_GSP_RM_ALLOC, 2, &req, &mut tx, &mut rsp);
         assert_eq!(ops2.tx_gp_off, 0x00ff_e000_0000);
         assert_eq!(ops2.tx_gp_ent, 2048);
@@ -3135,57 +3271,67 @@ mod tests {
         assert_eq!(ops2.abort_calls, 0);
 
         // 3. Definite firmware rejection frees shadow immediately (definitely_rejected=true).
-        let mut ops3 = ShOps {
-            tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-            rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 99,
-            abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
-            transport_ok: true, inner_st: 0x1f, rsp_len: 328, shadow_chan_ho: 0x3002,
-        };
+        let mut ops3 = ShOps { inner_st: 0x1f, ..ShOps::base() };
         mdev_handle_rpc_v1(&cfg, &mut ops3, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &req, &mut tx, &mut rsp);
         assert_eq!(ops3.abort_calls, 1);
         assert!(ops3.last_abort_def_rej);
 
-        // 4. Ambiguous transport failure retains shadow (definitely_rejected=false).
-        let mut ops4 = ShOps {
-            tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-            rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 99,
-            abort_calls: 0, last_abort_def_rej: true, commits: 0, last_commit_shadowed: false,
-            transport_ok: false, inner_st: 0, rsp_len: 328, shadow_chan_ho: 0x3002,
-        };
+        // 4a. Ambiguous transport failure retains shadow (definitely_rejected=false).
+        let mut ops4 = ShOps { raw_mode: 1, last_abort_def_rej: true, ..ShOps::base() };
         mdev_handle_rpc_v1(&cfg, &mut ops4, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &req, &mut tx, &mut rsp);
         assert_eq!(ops4.abort_calls, 1);
         assert!(!ops4.last_abort_def_rej);
 
-        // 5. Default-deny child allocation on shadowed channel 0x3002:
-        //    EngineGr (0xc797) AND unknown class (0xbeef) MUST be rejected with zero firmware calls,
-        //    while EngineCe (0xc6b5), Event (0x0079), mediated NV50_DEFERRED_API (0x5080), and
-        //    Linux UVM init GP100_UVM_SW (0xc076) are allowed!
+        // 4b. Pre-submit cancellation (NeverSubmitted) frees shadow immediately with ZERO ambiguity!
+        let mut ops4b = ShOps { raw_mode: 2, ..ShOps::base() };
+        mdev_handle_rpc_v1(&cfg, &mut ops4b, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &req, &mut tx, &mut rsp);
+        assert_eq!(ops4b.abort_calls, 1);
+        assert!(ops4b.last_abort_def_rej);
+        assert_eq!(ops4b.raw_calls, 0);
+
+        // 5. Default-deny child allocation on shadowed channel 0x3002 (BEFORE class dispatch!):
+        //    Device (0x0080), ReturnClient (0xc574), Channel (0xc56f), Tsg (0xa06c), EngineGr (0xc797),
+        //    and unknown class (0xbeef) MUST all reject with ZERO shadow preps and ZERO firmware calls!
         for &(cls, expect_ok) in &[
-            (0xc797u32, false),
-            (0xbeefu32, false),
-            (0xc6b5u32, true),
-            (0x0079u32, true),
-            (0x5080u32, true),
-            (0xc076u32, true),
+            (0x0080u32, false), // Device
+            (0xc574u32, false), // ReturnClient
+            (0xc56fu32, false), // Channel (nested under shadowed chan!)
+            (0xa06cu32, false), // Tsg
+            (0xc797u32, false), // EngineGr
+            (0xbeefu32, false), // Other
+            (0xc6b5u32, true),  // EngineCe
+            (0x0079u32, true),  // Event
+            (0x5080u32, true),  // Mediated NV50_DEFERRED_API
+            (0xc076u32, true),  // Linux UVM init GP100_UVM_SW
         ] {
-            let mut eng_req = [0u8; 64];
+            let mut eng_req = req;
             let _ = wr_u32(&mut eng_req, 0, 0x1001);
             let _ = wr_u32(&mut eng_req, 4, 0x3002); // parent = shadowed COPY0 channel!
             let _ = wr_u32(&mut eng_req, 8, 0x4001);
             let _ = wr_u32(&mut eng_req, 12, cls);
-            let mut ops5 = ShOps {
-                tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-                rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 99,
-                abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
-                transport_ok: true, inner_st: 0, rsp_len: 64, shadow_chan_ho: 0x3002,
-            };
+            let mut ops5 = ShOps { rsp_len: 64, ..ShOps::base() };
             mdev_handle_rpc_v1(&cfg, &mut ops5, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &eng_req, &mut tx, &mut rsp);
             if expect_ok {
                 assert_eq!(ops5.replied_res, 0, "class 0x{cls:x} should be allowed on shadowed chan");
+                assert_eq!(ops5.raw_calls, 1);
             } else {
                 assert_eq!(ops5.replied_res, NV_ERR_GENERIC, "class 0x{cls:x} MUST be rejected on shadowed chan");
-                assert_eq!(ops5.tx_gp_ent, 0, "rejected class 0x{cls:x} must not touch host_raw_rpc");
+                assert_eq!(ops5.prep_calls, 0, "denied class 0x{cls:x} must do ZERO shadow preps");
+                assert_eq!(ops5.raw_calls, 0, "denied class 0x{cls:x} must issue ZERO firmware calls");
             }
+        }
+
+        // 5b. Unsupported GPFIFO channel classes (0xc76f, 0xc86f, 0xb06f) under an ORDINARY parent
+        //     MUST be explicitly denied with ZERO shadow preps and ZERO firmware calls!
+        for &bad_chan_cls in &[0xc76fu32, 0xc86fu32, 0xc96fu32, 0xb06fu32] {
+            let mut bad_ch_req = req;
+            let _ = wr_u32(&mut bad_ch_req, 4, 0x2001); // ordinary parent
+            let _ = wr_u32(&mut bad_ch_req, 12, bad_chan_cls);
+            let mut ops5b = ShOps::base();
+            mdev_handle_rpc_v1(&cfg, &mut ops5b, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &bad_ch_req, &mut tx, &mut rsp);
+            assert_eq!(ops5b.replied_res, NV_ERR_GENERIC, "unsupported channel 0x{bad_chan_cls:x} must reject");
+            assert_eq!(ops5b.prep_calls, 0);
+            assert_eq!(ops5b.raw_calls, 0);
         }
 
         // 6. Over-capacity shadowed channel descriptors (instanceMem > 4 KiB, userdMem > 4 KiB,
@@ -3195,15 +3341,10 @@ mod tests {
             let _ = wr_u64(&mut bad_req, 32 + desc_off, 0x1000_0000);
             let _ = wr_u64(&mut bad_req, 32 + desc_off + 8, bad_sz);
             let _ = wr_u32(&mut bad_req, 32 + desc_off + 16, 1); // SYSMEM
-            let mut ops6 = ShOps {
-                tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-                rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 0,
-                abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
-                transport_ok: true, inner_st: 0, rsp_len: 328, shadow_chan_ho: 0x3002,
-            };
+            let mut ops6 = ShOps::base();
             mdev_handle_rpc_v1(&cfg, &mut ops6, &mut insts, RPC_FN_GSP_RM_ALLOC, 6, &bad_req, &mut tx, &mut rsp);
             assert_eq!(ops6.replied_res, NV_ERR_GENERIC, "over-capacity desc @{desc_off} sz={bad_sz} must reject");
-            assert_eq!(ops6.tx_gp_ent, 0, "over-capacity desc @{desc_off} must issue ZERO firmware calls");
+            assert_eq!(ops6.raw_calls, 0, "over-capacity desc @{desc_off} must issue ZERO firmware calls");
             assert_eq!(ops6.abort_calls, 1);
             assert!(ops6.last_abort_def_rej);
         }

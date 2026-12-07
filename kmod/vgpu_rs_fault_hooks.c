@@ -51,6 +51,10 @@ static struct {
 	u64 reconcile_quarantined;
 	u32 unresolved_shadow_cnt;
 	size_t unresolved_shadow_bytes;
+	u64 partial_unmap_survived;
+	u64 partial_unmap_cleared_ptes;
+	u64 unrelated_obj_frees;
+	u64 unrelated_root_frees;
 
 	int (*reclaim_cb)(void *ctx);
 	void *reclaim_ctx;
@@ -73,6 +77,7 @@ static const char *fault_op_name(enum vgpu_fault_op op)
 	case VGPU_FAULT_RING_PRESSURE:        return "ring_pressure";
 	case VGPU_FAULT_RECONCILE_FAIL:       return "reconcile_fail";
 	case VGPU_FAULT_AMBIG_CHAN_ALLOC:     return "ambig_chan_alloc";
+	case VGPU_FAULT_PRE_SUBMIT_CANCEL:    return "pre_submit_cancel_alloc";
 	default:                              return "unknown";
 	}
 }
@@ -91,6 +96,7 @@ static enum vgpu_fault_op parse_fault_op(const char *s)
 	if (!strcmp(s, "ring_pressure"))          return VGPU_FAULT_RING_PRESSURE;
 	if (!strcmp(s, "reconcile_fail"))         return VGPU_FAULT_RECONCILE_FAIL;
 	if (!strcmp(s, "ambig_chan_alloc"))       return VGPU_FAULT_AMBIG_CHAN_ALLOC;
+	if (!strcmp(s, "pre_submit_cancel_alloc")) return VGPU_FAULT_PRE_SUBMIT_CANCEL;
 	return VGPU_FAULT_NONE;
 }
 
@@ -218,6 +224,25 @@ void vgpu_fault_note_unresolved_shadow(u32 count, size_t bytes)
 	mutex_unlock(&g_fault_lock);
 }
 
+void vgpu_fault_note_partial_unmap_survived(u32 surviving_sh, u64 cleared_ptes)
+{
+	mutex_lock(&g_fault_lock);
+	if (surviving_sh > 0u)
+		g_ft.partial_unmap_survived++;
+	g_ft.partial_unmap_cleared_ptes += cleared_ptes;
+	mutex_unlock(&g_fault_lock);
+}
+
+void vgpu_fault_note_unrelated_free(bool is_root)
+{
+	mutex_lock(&g_fault_lock);
+	if (is_root)
+		g_ft.unrelated_root_frees++;
+	else
+		g_ft.unrelated_obj_frees++;
+	mutex_unlock(&g_fault_lock);
+}
+
 void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx)
 {
 	mutex_lock(&g_fault_lock);
@@ -275,6 +300,10 @@ static ssize_t fault_arm_write(struct file *file, const char __user *ubuf,
 		g_ft.reconcile_quarantined = 0;
 		g_ft.unresolved_shadow_cnt = 0;
 		g_ft.unresolved_shadow_bytes = 0;
+		g_ft.partial_unmap_survived = 0;
+		g_ft.partial_unmap_cleared_ptes = 0;
+		g_ft.unrelated_obj_frees = 0;
+		g_ft.unrelated_root_frees = 0;
 		mutex_unlock(&g_fault_lock);
 		return count;
 	}
@@ -346,6 +375,9 @@ static int fault_status_show(struct seq_file *m, void *v)
 	seq_printf(m, "ring_pressure_recovered=%llu reconcile_quarantined=%llu unresolved_shadow_cnt=%u unresolved_shadow_bytes=%zu\n",
 		   g_ft.ring_pressure_recovered, g_ft.reconcile_quarantined,
 		   g_ft.unresolved_shadow_cnt, g_ft.unresolved_shadow_bytes);
+	seq_printf(m, "partial_unmap_survived=%llu partial_unmap_cleared_ptes=%llu unrelated_obj_frees=%llu unrelated_root_frees=%llu\n",
+		   g_ft.partial_unmap_survived, g_ft.partial_unmap_cleared_ptes,
+		   g_ft.unrelated_obj_frees, g_ft.unrelated_root_frees);
 	mutex_unlock(&g_fault_lock);
 	return 0;
 }

@@ -1592,6 +1592,7 @@ fn prove_ce_batch_finish_ffi_contract() {
 fn prove_ce_shadow_zero_max_wrap_and_abort_unpublished() {
     let mut storage = [0u64; 512];
     let mut res = VgpuCeShadowReservationC {
+        res_id: 0,
         pb_start_dw: 0,
         pb_len_dw: 0,
         pb_consumed_dw: 0,
@@ -1654,6 +1655,7 @@ fn prove_ce_shadow_zero_max_wrap_and_abort_unpublished() {
 fn prove_ce_shadow_stale_duplicate_and_isolation_reset() {
     let mut storage = [0u64; 512];
     let mut res = VgpuCeShadowReservationC {
+        res_id: 0,
         pb_start_dw: 0,
         pb_len_dw: 0,
         pb_consumed_dw: 0,
@@ -1744,26 +1746,61 @@ fn prove_rpc_enforce_chan_flags_v1_denies_unshadowed_phys_ce() {
 
 #[kani::proof]
 fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
+    let mut storage = [0u64; 512];
+    let mut res = VgpuCeShadowReservationC {
+        res_id: 0,
+        pb_start_dw: 0,
+        pb_len_dw: 0,
+        pb_consumed_dw: 0,
+        gpe_start: 0,
+        gpe_cnt: 0,
+        guest_put_after: 0,
+    };
     let g0: u32 = kani::any();
     let g1: u32 = kani::any();
-    let pb_off_dw: u32 = kani::any();
-    let pb_cap_dw: u32 = kani::any();
+    let need_dw: u32 = kani::any();
+    let rel_off_dw: u32 = kani::any();
     let dw: u32 = kani::any();
     let mut hg0: u32 = 0;
     let mut hg1: u32 = 0;
 
     const SHADOW_PB_VA: u64 = 0x00FF_E001_0000u64;
     const SHADOW_COMP_VA: u64 = 0x00FF_E01F_F000u64;
-    const MAX_PB_DW: u32 = 262_144u32;
+    const RING_PB_CAP: u32 = 256u32;
+
+    kani::assume(need_dw >= 1 && need_dw <= RING_PB_CAP);
 
     unsafe {
-        let rc = vgpu_ce_shadow_rebuild_gpe_v1(g0, g1, pb_off_dw, pb_cap_dw, dw, &mut hg0, &mut hg1);
+        let st = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        assert_eq!(vgpu_ce_shadow_init_v1(st, RING_PB_CAP, 8, 8), VGPU_OK);
+        // Idle ring (no active reservation) must reject GPE rebuild.
+        assert_eq!(
+            vgpu_ce_shadow_rebuild_gpe_v1(st, 1, 0, 0, 0, 1, &mut hg0, &mut hg1),
+            VGPU_ERR_DENIED
+        );
+
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, need_dw, 2, 1, &mut res), VGPU_OK);
+        assert!(res.res_id > 0);
+        // Stale/wrong reservation id must be rejected even for an in-bounds span!
+        assert_eq!(
+            vgpu_ce_shadow_rebuild_gpe_v1(st, res.res_id + 1, 0, 0, 0, 1, &mut hg0, &mut hg1),
+            VGPU_ERR_DENIED
+        );
+
+        let rc = vgpu_ce_shadow_rebuild_gpe_v1(
+            st,
+            res.res_id,
+            g0,
+            g1,
+            rel_off_dw,
+            dw,
+            &mut hg0,
+            &mut hg1,
+        );
         let cond_or_rsvd = (g0 & 3u32) != 0 || (g1 & (1u32 << 8)) != 0;
-        let bad_span = pb_cap_dw == 0
-            || pb_cap_dw > MAX_PB_DW
-            || dw == 0
+        let bad_span = dw == 0
             || dw > 65536
-            || pb_off_dw.checked_add(dw).is_none_or(|end| end > pb_cap_dw);
+            || rel_off_dw.checked_add(dw).is_none_or(|end| end > res.pb_len_dw);
         if cond_or_rsvd || bad_span {
             assert_eq!(rc, VGPU_ERR_DENIED);
         } else {
@@ -1773,14 +1810,23 @@ fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
             assert_eq!((hg1 >> 10) & 0x1f_ffffu32, dw);
             assert_eq!(hg1 & ((1u32 << 31) | (1u32 << 9)), g1 & ((1u32 << 31) | (1u32 << 9))); // SYNC + LEVEL preserved
             let decoded_va = (u64::from(hg1 & 0xffu32) << 32) | u64::from(hg0 & !3u32);
-            let expected_va = SHADOW_PB_VA + u64::from(pb_off_dw) * 4u64;
+            let res_start_va = SHADOW_PB_VA + u64::from(res.pb_start_dw) * 4u64;
+            let res_end_va = res_start_va + u64::from(res.pb_len_dw) * 4u64;
+            let expected_va = res_start_va + u64::from(rel_off_dw) * 4u64;
             let expected_end = expected_va + u64::from(dw) * 4u64;
             assert_eq!(decoded_va, expected_va);
-            // Strictly confined inside the RO shadow PB window (cannot reach completion page or outside).
-            assert!(decoded_va >= SHADOW_PB_VA);
-            assert!(expected_end <= SHADOW_PB_VA + u64::from(pb_cap_dw) * 4u64);
+            // Strictly confined inside the ACTIVE reservation (cannot escape into adjacent pool or completion page).
+            assert!(decoded_va >= res_start_va);
+            assert!(expected_end <= res_end_va);
             assert!(expected_end <= SHADOW_COMP_VA);
         }
+
+        // Once sealed, GPE rebuild against the old reservation must be denied!
+        assert_eq!(vgpu_ce_shadow_seal_v1(st), VGPU_OK);
+        assert_eq!(
+            vgpu_ce_shadow_rebuild_gpe_v1(st, res.res_id, 0, 0, 0, 1, &mut hg0, &mut hg1),
+            VGPU_ERR_DENIED
+        );
 
         let seq: u64 = kani::any();
         let r_lo: u32 = kani::any();
@@ -1822,6 +1868,7 @@ fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
 fn prove_ce_shadow_final_gpe_abort_leaves_batch_unpublished() {
     let mut storage = [0u64; 1024];
     let mut res = VgpuCeShadowReservationC {
+        res_id: 0,
         pb_start_dw: 0,
         pb_len_dw: 0,
         pb_consumed_dw: 0,

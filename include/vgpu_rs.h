@@ -1002,6 +1002,7 @@ int32_t  vgpu_vas_mirror_pd3_v1(
 );
 uint64_t vgpu_translate_bar1_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
 uint64_t vgpu_translate_vas_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
+uint8_t  vgpu_vas_mirror_node_level_v1(uint64_t va, uint8_t geom_level);
 
 /* -------------------------------------------------------------------------
  * Phase 4 C-TCB shrink exports: Unified CE Pushbuffer Scanner, Physical
@@ -1244,6 +1245,7 @@ int32_t  vgpu_rpc_remap_chan_chid_v1(uint32_t chid, uint32_t vm_id, uint32_t *ou
 int32_t  vgpu_rpc_validate_fb_buf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpa, uint64_t esz, uint32_t check_inst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_hfb);
 uint32_t vgpu_rpc_chan_requests_phys_ce_v1(uint32_t guest_flags, uint32_t eng_type);
 int32_t  vgpu_rpc_enforce_chan_flags_v1(uint32_t guest_flags, uint32_t is_shadowed, uint32_t *out_host_flags, uint32_t *out_phys_ce_allowed);
+uint32_t vgpu_rpc_is_tracked_alloc_class_v1(uint32_t hcls);
 
 /* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
 #define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u
@@ -1256,6 +1258,7 @@ int32_t  vgpu_rpc_enforce_chan_flags_v1(uint32_t guest_flags, uint32_t is_shadow
 #define VGPU_CE_SHADOW_COMP_VA        0x00FFE01FF000ULL
 
 struct vgpu_ce_shadow_reservation {
+    uint64_t res_id;
     uint32_t pb_start_dw;
     uint32_t pb_len_dw;
     uint32_t pb_consumed_dw;
@@ -1292,7 +1295,7 @@ int32_t  vgpu_ce_shadow_publish_v1(void *storage, uint64_t vm_gen, uint64_t chan
 int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t completed_seq, struct vgpu_ce_shadow_retire *out_summary);
 int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
 int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
-int32_t  vgpu_ce_shadow_rebuild_gpe_v1(uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t pb_off_dw, uint32_t pb_cap_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
+int32_t  vgpu_ce_shadow_rebuild_gpe_v1(const void *storage, uint64_t res_id, uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t rel_off_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
 int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
 
 #ifdef __cplusplus

@@ -102,6 +102,10 @@ pub enum AllocClassKind {
     Device,
     Tsg,
     Channel,
+    /// Unsupported GPFIFO channel classes (e.g. `0xc76f`, `0xc86f`, legacy `*6f`)
+    /// that MUST be explicitly rejected before firmware submission rather than
+    /// falling through to generic `Other` forwarding (Astra PR #4 Round-2 #7).
+    DeniedChannel,
     Event,
     ReturnClient,
     EngineGr,
@@ -119,10 +123,26 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
         (hcls == 0x0000u32) <==> matches!(r, AllocClassKind::Root),
         (hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32)
             <==> matches!(r, AllocClassKind::Channel),
+        ((hcls & 0xffu32) == 0x6fu32
+            && hcls != 0xc56fu32 && hcls != 0xc46fu32 && hcls != 0xc36fu32)
+            <==> matches!(r, AllocClassKind::DeniedChannel),
         (hcls == 0x0005u32 || hcls == 0x0078u32 || hcls == 0x0079u32
             || hcls == 0x007eu32 || hcls == 0x83deu32)
             <==> matches!(r, AllocClassKind::Event),
 {
+    proof {
+        assert((0xc670u32 & 0xffu32) != 0x6fu32
+            && (0xc67du32 & 0xffu32) != 0x6fu32
+            && (0xc372u32 & 0xffu32) != 0x6fu32
+            && (0x0000u32 & 0xffu32) != 0x6fu32
+            && (0x0080u32 & 0xffu32) != 0x6fu32
+            && (0xa06cu32 & 0xffu32) != 0x6fu32
+            && (0x0005u32 & 0xffu32) != 0x6fu32
+            && (0x0078u32 & 0xffu32) != 0x6fu32
+            && (0x0079u32 & 0xffu32) != 0x6fu32
+            && (0x007eu32 & 0xffu32) != 0x6fu32
+            && (0x83deu32 & 0xffu32) != 0x6fu32) by (bit_vector);
+    }
     if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
         AllocClassKind::DisplaylessReject
     } else if hcls == 0x0000u32 {
@@ -133,6 +153,8 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
         AllocClassKind::Tsg
     } else if hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32 {
         AllocClassKind::Channel
+    } else if (hcls & 0xffu32) == 0x6fu32 {
+        AllocClassKind::DeniedChannel
     } else if hcls == 0x0005u32
         || hcls == 0x0078u32
         || hcls == 0x0079u32
@@ -647,6 +669,15 @@ pub fn shadow_chan_child_allowed(hcls: u32) -> (ok: bool)
         || hcls == 0x5080u32
         || hcls == 0xc076u32
         || matches!(classify_alloc_class(hcls), AllocClassKind::Event)
+}
+
+/// Single canonical predicate shared between Rust and C for `GSP_RM_ALLOC`
+/// classes that require explicit commit callbacks (`Root` or supported `Channel`).
+pub fn is_tracked_alloc_class(hcls: u32) -> (r: bool)
+    ensures
+        r == (hcls == 0x0000u32 || hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32),
+{
+    matches!(classify_alloc_class(hcls), AllocClassKind::Root | AllocClassKind::Channel)
 }
 
 } // verus!

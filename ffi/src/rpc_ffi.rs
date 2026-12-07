@@ -9,13 +9,14 @@ use core::slice;
 
 use vgpu_core::rpc_med::{
     chan_requests_phys_ce, compute_guest_work_token, enforce_chan_alloc_flags,
-    patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid, remap_chan_upg,
-    validate_guest_root_alloc_handle, validate_rpc_fb_buf,
+    is_tracked_alloc_class, patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid,
+    remap_chan_upg, validate_guest_root_alloc_handle, validate_rpc_fb_buf,
 };
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_rpc::{
     ChanAllocCommit, ChanShadowPrep, EnginePreAction, GoldenPromoteAction, PromoteEntryMeta,
-    RPC_MAX_CHAN_INSTS, RpcMedOps, RpcVmCfg, SingletonClaim, VasReserveLevel, mdev_handle_rpc_v1,
+    RPC_MAX_CHAN_INSTS, RpcMedOps, RpcRawResult, RpcVmCfg, SingletonClaim, VasReserveLevel,
+    mdev_handle_rpc_v1,
 };
 
 use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -303,6 +304,12 @@ impl RpcMedOps for CRpcOps {
         }
     }
     fn host_raw_rpc(&mut self, fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+        match self.host_raw_rpc_ex(fn_num, tx, rsp) {
+            RpcRawResult::Replied(res, rlen) => Some((res, rlen)),
+            RpcRawResult::NeverSubmitted | RpcRawResult::SubmittedUnknown => None,
+        }
+    }
+    fn host_raw_rpc_ex(&mut self, fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> RpcRawResult {
         let mut res: u32 = 0;
         let mut rlen: usize = 0;
         // SAFETY: Caller guarantees callbacks and `ctx` remain valid; `tx`/`rsp` are valid slices.
@@ -318,7 +325,14 @@ impl RpcMedOps for CRpcOps {
                 &raw mut rlen,
             )
         };
-        if rc == 0 { Some((res, rlen)) } else { None }
+        if rc == 0 {
+            RpcRawResult::Replied(res, rlen)
+        } else if rc == -16 {
+            // -EBUSY: C host_raw_rpc aborted before submitting to firmware.
+            RpcRawResult::NeverSubmitted
+        } else {
+            RpcRawResult::SubmittedUnknown
+        }
     }
     fn copy_static_info_snapshot(&mut self, rsp: &mut [u8]) -> Option<usize> {
         let mut len: usize = 0;
@@ -1032,4 +1046,11 @@ pub unsafe extern "C" fn vgpu_rpc_enforce_chan_flags_v1(
         ptr::write(out_phys_ce_allowed, u32::from(dec.phys_ce_allowed));
     }
     VGPU_OK
+}
+
+/// Canonical Verus-proved predicate: `1` iff `hcls` is a tracked root or supported
+/// channel allocation class (Astra PR #4 Round-2 #1 single source of truth).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_rpc_is_tracked_alloc_class_v1(hcls: u32) -> u32 {
+    u32::from(is_tracked_alloc_class(hcls))
 }

@@ -256,8 +256,7 @@ struct vgpu_rs_mdev {
 	u64 dma_unmap_gen; /* bumped under chan_lock on VFIO DMA unmap (Astra R3 #10) */
 	u32 active_doorbells; /* in-flight doorbells including BAR1/VAS sync (Astra R4 #4) */
 	wait_queue_head_t doorbell_wq;
-	atomic_t drain_readers; /* driver-owned refcount for PF-stop sibling drain (Astra R11 #10) */
-	wait_queue_head_t drain_readers_wq;
+	atomic_t drain_readers; /* driver-owned refcount for PF-stop sibling drain; wakes d->drain_readers_wq (Astra R12 #10) */
 	bool in_mdev_list;
 	u32 *ce_orig_scratch; /* reusable under chan_lock; avoids alloc on clean PBs (Astra R4) */
 	size_t ce_orig_scratch_dw;
@@ -804,6 +803,7 @@ static int guest_q_rw(struct vgpu_rs_mdev *m, u64 q_off, void *buf,
 static bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
 static int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
 static void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
+static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
 static DEFINE_SPINLOCK(g_dma_quarantine_lock);
 static LIST_HEAD(g_dma_quarantined_pins);
@@ -813,15 +813,35 @@ static LIST_HEAD(g_dma_quarantined_contigs);
 static struct pci_dev *g_dma_quarantine_pdev;
 static bool g_dma_quarantine_mod_pinned;
 
-static void mdev_quarantine_note_owner_locked(struct vgpu_rs_dev *d,
-					      bool *need_mod_pin)
+/* Acquire and verify the single persistent module + pci_dev reference BEFORE
+ * publishing any entry to the global quarantine lists (called from VFIO close
+ * or dma_unmap while VFIO holds a live module reference, Astra R12 #10). */
+static bool mdev_quarantine_ensure_owner(struct vgpu_rs_dev *d)
 {
+	unsigned long flags;
+	bool have_pin;
+
+	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
+	have_pin = g_dma_quarantine_mod_pinned;
 	if (!g_dma_quarantine_pdev && d && d->pdev)
 		g_dma_quarantine_pdev = pci_dev_get(d->pdev);
-	if (!g_dma_quarantine_mod_pinned) {
-		g_dma_quarantine_mod_pinned = true;
-		*need_mod_pin = true;
+	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	if (have_pin)
+		return true;
+
+	if (!try_module_get(THIS_MODULE)) {
+		pr_err("vgpu_rs: failed to acquire module reference for DMA quarantine\n");
+		return false;
 	}
+	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
+	if (g_dma_quarantine_mod_pinned) {
+		spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+		module_put(THIS_MODULE);
+		return true;
+	}
+	g_dma_quarantine_mod_pinned = true;
+	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+	return true;
 }
 
 static bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m)
@@ -841,13 +861,14 @@ static bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m)
 }
 
 /* Acquire a real driver-owned FOLL_PIN via Linux 7.0 folio_add_pins() BEFORE
- * installing any DMA mapping, so catastrophic PF-stop failure can discharge
- * VFIO's external pin without losing Linux DMA-pin semantics (Astra R11 #10). */
+ * installing any DMA mapping, rejecting reserved/zone-device/zero/unpinned
+ * pages upfront so catastrophic PF-stop failure can discharge VFIO's external
+ * pin without losing Linux DMA-pin semantics (Astra R11/R12 #10). */
 static int mdev_acquire_drv_dma_pin(struct page *page)
 {
 	struct folio *folio;
 
-	if (!page || is_zone_device_page(page))
+	if (!page || PageReserved(page) || is_zone_device_page(page))
 		return -EOPNOTSUPP;
 	folio = page_folio(page);
 	if (is_zero_folio(folio) || !folio_maybe_dma_pinned(folio))
@@ -861,60 +882,40 @@ static void mdev_release_drv_dma_pin(struct page *page)
 		unpin_user_page(page);
 }
 
-static void mdev_quarantine_pin_entry(struct vgpu_rs_dev *d,
-				      struct vgpu_pin_entry *pe)
+static void mdev_quarantine_pin_entry(struct vgpu_pin_entry *pe)
 {
 	unsigned long flags;
-	bool need_mod_pin = false;
 
 	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
 	list_add_tail(&pe->lnode, &g_dma_quarantined_pins);
-	mdev_quarantine_note_owner_locked(d, &need_mod_pin);
 	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
-	if (need_mod_pin)
-		(void)try_module_get(THIS_MODULE);
 }
 
-static void mdev_quarantine_run_entry(struct vgpu_rs_dev *d,
-				      struct vgpu_run_entry *re)
+static void mdev_quarantine_run_entry(struct vgpu_run_entry *re)
 {
 	unsigned long flags;
-	bool need_mod_pin = false;
 
 	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
 	list_add_tail(&re->lnode, &g_dma_quarantined_runs);
-	mdev_quarantine_note_owner_locked(d, &need_mod_pin);
 	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
-	if (need_mod_pin)
-		(void)try_module_get(THIS_MODULE);
 }
 
-static void mdev_quarantine_pt_entry(struct vgpu_rs_dev *d,
-				     struct vgpu_pt_node *pt)
+static void mdev_quarantine_pt_entry(struct vgpu_pt_node *pt)
 {
 	unsigned long flags;
-	bool need_mod_pin = false;
 
 	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
 	list_add_tail(&pt->lnode, &g_dma_quarantined_pts);
-	mdev_quarantine_note_owner_locked(d, &need_mod_pin);
 	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
-	if (need_mod_pin)
-		(void)try_module_get(THIS_MODULE);
 }
 
-static void mdev_quarantine_contig_entry(struct vgpu_rs_dev *d,
-					 struct vgpu_contig_entry *ce)
+static void mdev_quarantine_contig_entry(struct vgpu_contig_entry *ce)
 {
 	unsigned long flags;
-	bool need_mod_pin = false;
 
 	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
 	list_add_tail(&ce->lnode, &g_dma_quarantined_contigs);
-	mdev_quarantine_note_owner_locked(d, &need_mod_pin);
 	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
-	if (need_mod_pin)
-		(void)try_module_get(THIS_MODULE);
 }
 
 static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
@@ -7178,6 +7179,148 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 	return 0;
 }
 
+/* Finalize any DMA mappings or pins left behind after a quarantined
+ * mdev_quiesce_and_unpin() INSIDE vgpu_vfio_close() while VFIO is still
+ * attached (allowing vfio_unpin_pages()) and holds a live THIS_MODULE ref.
+ * Synchronizes with concurrent vgpu_vfio_dma_unmap() under chan_lock ->
+ * pt_lock -> pin_lock so every entry is handled exactly once (Astra R12 #10). */
+static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_pt_node *pt, *pt_tmp;
+	struct vgpu_pin_entry *pe, *pe_tmp;
+	struct vgpu_run_entry *re, *re_tmp;
+	struct vgpu_contig_entry *ce, *ce_tmp;
+	struct vgpu_ce_staged_pre *spre, *spre_tmp;
+	bool has_residual;
+	bool pf_stop_confirmed;
+	bool owner_ok = true;
+
+	if (!d)
+		return;
+
+	mutex_lock(&m->chan_lock);
+	mutex_lock(&m->pt_lock);
+	mutex_lock(&m->pin_lock);
+	has_residual = !list_empty(&m->pt_list) ||
+		       !list_empty(&m->pin_list) ||
+		       !list_empty(&m->run_list) ||
+		       !list_empty(&m->contig_list);
+	mutex_unlock(&m->pin_lock);
+	mutex_unlock(&m->pt_lock);
+	mutex_unlock(&m->chan_lock);
+	if (!has_residual)
+		return;
+
+	pf_stop_confirmed = mdev_wait_or_run_pf_stop(d);
+	if (!pf_stop_confirmed) {
+		owner_ok = mdev_quarantine_ensure_owner(d);
+		WARN_ON_ONCE(!owner_ok);
+	}
+
+	mutex_lock(&m->chan_lock);
+	mutex_lock(&m->pt_lock);
+	mutex_lock(&m->pin_lock);
+
+	list_for_each_entry_safe(pt, pt_tmp, &m->pt_list, lnode) {
+		hlist_del(&pt->hnode);
+		list_del(&pt->lnode);
+		if (pf_stop_confirmed) {
+			if (pt->cpu)
+				dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
+			kfree(pt->gcopy);
+			kfree(pt);
+		} else if (owner_ok) {
+			mdev_quarantine_pt_entry(pt);
+		}
+	}
+	list_for_each_entry_safe(spre, spre_tmp, &m->ce_pre_overlays, lnode) {
+		list_del(&spre->lnode);
+		kfree(spre->old_data);
+		kfree(spre->data);
+		kfree(spre);
+	}
+	m->pt_node_count = 0;
+	m->has_sys_pt = false;
+	bitmap_zero(m->pt_page_bloom, 65536);
+	bitmap_zero(m->bar_pt_bloom, 65536);
+	bitmap_zero(m->bar1_pt_bloom, 65536);
+	{
+		unsigned long dflags;
+		spin_lock_irqsave(&m->dirty_pt_lock, dflags);
+		m->dirty_pt_cnt = 0;
+		m->pt_full_resync = true;
+		spin_unlock_irqrestore(&m->dirty_pt_lock, dflags);
+	}
+	atomic_inc(&m->va_tlb_gen);
+	atomic_inc(&m->bar_tlb_gen);
+	atomic_set(&m->pt_vram_dirty, 1);
+
+	list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
+		hlist_del(&pe->hnode);
+		list_del(&pe->lnode);
+		if (pf_stop_confirmed) {
+			dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+			mdev_release_drv_dma_pin(pe->page);
+			vfio_unpin_pages(&m->vdev, pe->iova, 1);
+			kfree(pe);
+		} else {
+			vfio_unpin_pages(&m->vdev, pe->iova, 1);
+			if (owner_ok)
+				mdev_quarantine_pin_entry(pe);
+		}
+		if (m->pin_count > 0)
+			m->pin_count--;
+	}
+	m->pin_count = 0;
+
+	list_for_each_entry_safe(re, re_tmp, &m->run_list, lnode) {
+		u32 off = 0;
+		hlist_del(&re->hnode);
+		list_del(&re->lnode);
+		if (pf_stop_confirmed) {
+			dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+			sg_free_table(&re->sgt);
+			if (re->pages && re->npages > 0u)
+				unpin_user_pages(re->pages, re->npages);
+			while (off < re->npages) {
+				u32 step = min_t(u32, re->npages - off, 512u);
+				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				off += step;
+			}
+			kfree(re->pages);
+			kfree(re);
+		} else {
+			while (off < re->npages) {
+				u32 step = min_t(u32, re->npages - off, 512u);
+				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				off += step;
+			}
+			if (owner_ok)
+				mdev_quarantine_run_entry(re);
+		}
+		if (m->run_count > 0)
+			m->run_count--;
+	}
+	m->run_count = 0;
+
+	list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
+		list_del(&ce->lnode);
+		if (pf_stop_confirmed) {
+			if (ce->cpu)
+				dma_free_coherent(&d->pdev->dev, ce->size, ce->cpu, ce->dma);
+			kfree(ce);
+		} else if (owner_ok) {
+			mdev_quarantine_contig_entry(ce);
+		}
+	}
+	m->contig_buf_count = 0;
+
+	mutex_unlock(&m->pin_lock);
+	mutex_unlock(&m->pt_lock);
+	mutex_unlock(&m->chan_lock);
+}
+
 static void vgpu_vfio_close(struct vfio_device *vdev)
 {
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
@@ -7188,6 +7331,7 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 			m->gsp_thread = NULL;
 		}
 		mdev_quiesce_and_unpin(m, false);
+		mdev_finalize_quarantined_close(m);
 		mdev_clear_irqs(m);
 		WRITE_ONCE(m->queue_linked, false);
 		atomic_set(&m->doorbell_seen, 0);
@@ -8375,8 +8519,11 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 				if (READ_ONCE(snap[i]->active_doorbells) != 0u)
 					all_drained = false;
 			}
+			/* Decrement is the reader's LAST access to snap[i]; wake the
+			 * PF-owned d->drain_readers_wq so remove cannot free snap[i]
+			 * underneath wake_up_all() (Astra R12 #10). */
 			if (atomic_dec_and_test(&snap[i]->drain_readers))
-				wake_up_all(&snap[i]->drain_readers_wq);
+				wake_up_all(&d->drain_readers_wq);
 		}
 		return vgpu_rs_pf_emergency_stop_and_reset(d, all_drained);
 	}
@@ -8752,6 +8899,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	{
 		bool pf_involved = need_pf_halt || READ_ONCE(d->pf_fatal_reset);
 		bool allow_dma_unmap = true;
+		bool owner_ok = true;
 
 		if (pf_involved) {
 			bool pf_stop_confirmed;
@@ -8760,6 +8908,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			mutex_unlock(&m->pt_lock);
 			mutex_unlock(&m->chan_lock);
 			pf_stop_confirmed = mdev_wait_or_run_pf_stop(d);
+			if (!pf_stop_confirmed) {
+				owner_ok = mdev_quarantine_ensure_owner(d);
+				WARN_ON_ONCE(!owner_ok);
+			}
 			mutex_lock(&m->chan_lock);
 			mutex_lock(&m->pt_lock);
 			mutex_lock(&m->pin_lock);
@@ -8773,10 +8925,11 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		 * - When PF PCIe stop/reset FAILED (`allow_dma_unmap == false`):
 		 *   SKIP dma_unmap_* and KEEP our driver-owned FOLL_PIN intact (zero fallible
 		 *   pin acquisition in the catastrophic callback!), transfer pe/re to the
-		 *   module-lifetime quarantine owner (surviving cleanup_dev/kfree(d)), and
-		 *   call vfio_unpin_pages() to discharge VFIO type1 external-pin accounting
+		 *   module-lifetime quarantine owner (already pinned via
+		 *   mdev_quarantine_ensure_owner while VFIO holds THIS_MODULE), and call
+		 *   vfio_unpin_pages() to discharge VFIO type1 external-pin accounting
 		 *   cleanly while Linux continues treating every folio as DMA-pinned
-		 *   (Astra R11 #10). */
+		 *   (Astra R11/R12 #10). */
 		list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
 			if (pe->iova >= iova && pe->iova < end) {
 				hlist_del(&pe->hnode);
@@ -8788,7 +8941,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					kfree(pe);
 				} else {
 					vfio_unpin_pages(&m->vdev, pe->iova, 1);
-					mdev_quarantine_pin_entry(d, pe);
+					if (owner_ok)
+						mdev_quarantine_pin_entry(pe);
 				}
 				if (m->pin_count > 0)
 					m->pin_count--;
@@ -8818,7 +8972,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
 						off += step;
 					}
-					mdev_quarantine_run_entry(d, re);
+					if (owner_ok)
+						mdev_quarantine_run_entry(re);
 				}
 				if (m->run_count > 0)
 					m->run_count--;
@@ -8970,7 +9125,6 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	}
 	init_waitqueue_head(&m->gsp_wq);
 	init_waitqueue_head(&m->doorbell_wq);
-	init_waitqueue_head(&m->drain_readers_wq);
 	init_waitqueue_head(&m->alloc_wq);
 	init_waitqueue_head(&m->reconcile_wq);
 	atomic_set(&m->drain_readers, 0);
@@ -9091,7 +9245,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 			m->in_mdev_list = false;
 		}
 		mutex_unlock(&d->mdev_lock);
-		wait_event(m->drain_readers_wq, atomic_read(&m->drain_readers) == 0);
+		wait_event(d->drain_readers_wq, atomic_read(&m->drain_readers) == 0);
 		goto err_slice;
 	}
 	m->vfio_registered = true;
@@ -9140,9 +9294,10 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		m->in_mdev_list = false;
 	}
 	mutex_unlock(&d->mdev_lock);
-	/* Wait OUTSIDE d->mdev_lock for any PF-stop drain leader holding a snapshot
-	 * reference on m before tearing down or freeing m (Astra R11 #10). */
-	wait_event(m->drain_readers_wq, atomic_read(&m->drain_readers) == 0);
+	/* Wait OUTSIDE d->mdev_lock on PF-owned d->drain_readers_wq for any
+	 * PF-stop drain leader holding a snapshot reference on m before tearing
+	 * down or freeing m (Astra R11/R12 #10). */
+	wait_event(d->drain_readers_wq, atomic_read(&m->drain_readers) == 0);
 
 	/* Resume cleanly from SysUnpinned (if already closed) or drive Active -> SysUnpinned
 	 * if never opened, using the unified checked teardown helper (Astra Round-2 #4). */
@@ -9219,45 +9374,16 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		}
 	}
 
-	/* If m was quarantined and any DMA entries remain on m->pt_list, m->pin_list,
-	 * m->run_list, or m->contig_list, transfer them to the module-lifetime
-	 * quarantine owner BEFORE vfio_put_device(&m->vdev) frees m (Astra R11 #10). */
+	/* Quarantine handoff and VFIO external-pin discharge MUST already have
+	 * completed inside vgpu_vfio_close() / vgpu_vfio_dma_unmap() while VFIO
+	 * was still open and held THIS_MODULE (Astra R12 #10). */
 	mutex_lock(&m->pt_lock);
-	{
-		struct vgpu_pt_node *pt, *pt_tmp;
-
-		list_for_each_entry_safe(pt, pt_tmp, &m->pt_list, lnode) {
-			hlist_del(&pt->hnode);
-			list_del(&pt->lnode);
-			mdev_quarantine_pt_entry(d, pt);
-		}
-		m->pt_node_count = 0;
-	}
+	WARN_ON_ONCE(!list_empty(&m->pt_list));
 	mutex_unlock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
-	{
-		struct vgpu_pin_entry *pe, *pe_tmp;
-		struct vgpu_run_entry *re, *re_tmp;
-		struct vgpu_contig_entry *ce, *ce_tmp;
-
-		list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
-			hlist_del(&pe->hnode);
-			list_del(&pe->lnode);
-			mdev_quarantine_pin_entry(d, pe);
-		}
-		m->pin_count = 0;
-		list_for_each_entry_safe(re, re_tmp, &m->run_list, lnode) {
-			hlist_del(&re->hnode);
-			list_del(&re->lnode);
-			mdev_quarantine_run_entry(d, re);
-		}
-		m->run_count = 0;
-		list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
-			list_del(&ce->lnode);
-			mdev_quarantine_contig_entry(d, ce);
-		}
-		m->contig_buf_count = 0;
-	}
+	WARN_ON_ONCE(!list_empty(&m->pin_list) ||
+		     !list_empty(&m->run_list) ||
+		     !list_empty(&m->contig_list));
 	mutex_unlock(&m->pin_lock);
 
 	pr_info("vgpu_rs[vm%u]: removed mdev %s cleanly\n", m->vm_id, dev_name(&mdev->dev));

@@ -176,6 +176,7 @@ struct vgpu_rs_dev {
 	spinlock_t pf_stop_lock;
 	enum vgpu_pf_stop_state pf_stop_state;
 	struct completion pf_stop_done;
+	wait_queue_head_t drain_readers_wq; /* PF-owned wait queue for mdev drain_readers (Astra R12 #10) */
 	void *rusd_va;
 	dma_addr_t rusd_dma;
 };

@@ -1969,6 +1969,7 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->rpc_lock);
 	spin_lock_init(&d->pf_stop_lock);
 	init_completion(&d->pf_stop_done);
+	init_waitqueue_head(&d->drain_readers_wq);
 	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);

@@ -38,6 +38,8 @@ mod mdev_ffi;
 pub use mdev_ffi::*;
 mod mmu_ffi;
 pub use mmu_ffi::*;
+mod rpc_ffi;
+pub use rpc_ffi::*;
 mod tcb_ffi;
 pub use tcb_ffi::*;
 

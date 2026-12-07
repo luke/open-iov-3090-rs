@@ -17,6 +17,7 @@ pub mod guest_boot;
 pub mod host_boot;
 pub mod mdev_ce;
 pub mod mdev_mmu;
+pub mod mdev_rpc;
 pub mod proxy;
 pub mod rm_client;
 pub mod rpc_codec;

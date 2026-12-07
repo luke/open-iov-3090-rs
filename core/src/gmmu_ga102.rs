@@ -425,7 +425,7 @@ pub fn overlaps_any_inst(gpa: u64, len: u64, insts: &[u64], cnt: usize) -> (r: b
                 }
             }
         }
-        i = i + 1;
+        i += 1;
     }
     false
 }

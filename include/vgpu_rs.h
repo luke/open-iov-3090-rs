@@ -1081,6 +1081,120 @@ uint32_t vgpu_ce_batch_try_skip_dw_v1(struct vgpu_ce_batch_state *storage, uint3
 int32_t  vgpu_ce_scan_pb_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_scan_ops *ops, uint32_t *pb, uint32_t dw, uint32_t *out_dirty);
 int32_t  vgpu_ce_batch_finish_v1(const struct vgpu_ce_batch_state *storage, struct vgpu_ce_batch_summary *out_summary, uint64_t *out_dirty_pages, uint32_t dirty_cap, uint64_t *out_miss_vas, uint32_t miss_cap);
 
+/* -------------------------------------------------------------------------
+ * Phase 5 C-TCB shrink exports: Verus-backed GSP-RM RPC Mediator
+ * ------------------------------------------------------------------------- */
+
+#define VGPU_RPC_ENGINE_FORWARD         0u
+#define VGPU_RPC_ENGINE_EMULATED_GOLDEN 1u
+#define VGPU_RPC_SGL_EMULATE_OK         0u
+#define VGPU_RPC_SGL_CLAIMED            1u
+#define VGPU_RPC_SGL_FAIL_BUSY          2u
+#define VGPU_RPC_GOLDEN_PROCEED         0u
+#define VGPU_RPC_GOLDEN_EMULATED_OK     1u
+#define VGPU_RPC_GOLDEN_TIMEOUT         2u
+
+struct vgpu_rpc_vm_cfg {
+    uint32_t vm_id;
+    uint32_t handle_prefix;
+    uint64_t slice_base;
+    uint64_t slice_size;
+    uint64_t guest_bar1_bytes;
+    uint64_t rusd_dma;
+    uint32_t has_rusd;
+    uint32_t pad;
+};
+
+struct vgpu_chan_alloc_commit {
+    uint32_t hc;
+    uint32_t hp;
+    uint32_t ho;
+    uint32_t host_hc;
+    uint32_t flags;
+    uint32_t h_vaspace;
+    uint32_t cid;
+    uint32_t gp_entries;
+    uint32_t eng_type;
+    uint32_t inst_is_sys;
+    uint32_t errn_is_sys;
+    uint32_t userd_is_sys;
+    uint64_t gp_offset;
+    uint64_t inst_base;
+    uint64_t errn_base;
+    uint64_t userd_base;
+};
+
+struct vgpu_vas_reserve_level {
+    uint64_t pa;
+    uint32_t ap;
+    uint8_t  page_shift;
+    uint8_t  pad[3];
+};
+
+struct vgpu_promote_entry_meta {
+    uint64_t gpa;
+    uint64_t esz;
+    uint32_t pattr;
+    uint16_t bid;
+    uint16_t pad;
+};
+
+struct vgpu_rpc_med_ops {
+    void     *ctx;
+    void     (*post_reply)(void *ctx, uint32_t fn_num, uint32_t rpc_res, uint32_t rpc_seq, const uint8_t *payload, size_t len);
+    int32_t  (*host_raw_rpc)(void *ctx, uint32_t fn_num, const uint8_t *tx, size_t tx_len, uint8_t *rsp, size_t rsp_cap, uint32_t *out_rpc_res, size_t *out_rsp_len);
+    int32_t  (*copy_static_info_snapshot)(void *ctx, uint8_t *rsp, size_t rsp_cap, size_t *out_len);
+    uint32_t (*remap_handle_in)(void *ctx, uint32_t guest_h);
+    uint32_t (*is_internal_handle)(void *ctx, uint32_t h);
+    int32_t  (*pin_gpa)(void *ctx, uint64_t gpa, uint64_t *out_hdma);
+    int32_t  (*pin_contig_or_dma)(void *ctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma);
+    uint32_t (*snapshot_insts)(void *ctx, uint64_t *out_insts, uint32_t cap);
+    void     (*on_update_bar_pde)(void *ctx, uint32_t bar_type, uint64_t entry, uint64_t shift);
+    void     (*on_unload_guest)(void *ctx);
+    uint32_t (*alloc_root_has_slot)(void *ctx);
+    uint32_t (*alloc_root_commit)(void *ctx, uint32_t guest_hc, uint32_t host_hc, uint32_t hcls);
+    uint32_t (*alloc_chan_has_slot)(void *ctx);
+    void     (*alloc_chan_commit)(void *ctx, const struct vgpu_chan_alloc_commit *info);
+    void     (*alloc_tsg_commit)(void *ctx, uint32_t hc, uint32_t hp, uint32_t ho);
+    uint32_t (*alloc_engine_pre)(void *ctx, uint32_t hc, uint32_t hp, uint32_t ho, uint32_t hcls);
+    void     (*alloc_engine_post)(void *ctx, uint32_t hc, uint32_t hp, uint32_t host_hc, uint32_t hcls);
+    uint32_t (*ctrl_singleton_acquire)(void *ctx, uint32_t cmd);
+    void     (*ctrl_singleton_finish)(void *ctx, uint32_t cmd, uint32_t transport_ok, uint32_t ctrl_status);
+    uint32_t (*ctrl_vas_copy_reserved_pdes)(void *ctx, uint64_t va_lo, struct vgpu_vas_reserve_level *levels, uint32_t cnt);
+    uint32_t (*ctrl_golden_promote_try)(void *ctx, uint32_t ch_ho, const struct vgpu_promote_entry_meta *entries, uint32_t cnt);
+    void     (*ctrl_golden_promote_record)(void *ctx, uint16_t bid, uint32_t is_sys, uint64_t gpa, uint64_t hdma, uint64_t sz);
+    void     (*ctrl_golden_promote_abort)(void *ctx);
+    void     (*ctrl_sync_vas)(void *ctx, uint32_t mark_bar1_pts_dirty);
+    void     (*ctrl_query_unbound_tokens)(void *ctx);
+    uint32_t (*ctrl_bind_work_token)(void *ctx, uint32_t hc, uint32_t ho, uint32_t host_tok, uint32_t *out_guest_tok);
+    uint32_t (*free_check_emul_golden)(void *ctx, uint32_t hr, uint32_t ho);
+    void     (*free_commit)(void *ctx, uint32_t hr, uint32_t hp, uint32_t ho, uint32_t host_hr);
+    int32_t  (*set_pd_prepare_and_mirror)(void *ctx, uint32_t hc, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, int32_t *out_slot, uint64_t *out_mirror_dma);
+    void     (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
+    void     (*unset_pd_commit)(void *ctx, uint32_t hc, uint32_t hvas);
+};
+
+int32_t  vgpu_mdev_handle_rpc_v1(
+    const struct vgpu_rpc_vm_cfg *cfg,
+    const struct vgpu_rpc_med_ops *ops,
+    uint64_t *inst_snap,
+    uint32_t fn_num,
+    uint32_t rpc_seq,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *tx,
+    size_t tx_cap,
+    uint8_t *rsp,
+    size_t rsp_cap
+);
+uint32_t vgpu_rpc_guest_work_token_v1(uint32_t flags, uint32_t host_tok);
+int32_t  vgpu_rpc_patch_static_info_v1(uint8_t *buf, size_t len, uint64_t slice_size);
+uint32_t vgpu_rpc_patch_pci_bar1_v1(uint8_t *buf, size_t len, uint64_t guest_bar1_bytes);
+int32_t  vgpu_rpc_validate_root_handle_v1(uint32_t hc, uint32_t handle_prefix, uint32_t is_internal, uint32_t *out_host_hc);
+int32_t  vgpu_rpc_remap_chan_upg_v1(uint32_t cflags, uint32_t vm_id, uint32_t *out_host_cflags);
+int32_t  vgpu_rpc_remap_chan_chid_v1(uint32_t chid, uint32_t vm_id, uint32_t *out_host_chid);
+int32_t  vgpu_rpc_validate_fb_buf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpa, uint64_t esz, uint32_t check_inst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_hfb);
+
 #ifdef __cplusplus
 }
 #endif

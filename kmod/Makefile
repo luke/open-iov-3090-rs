@@ -66,7 +66,11 @@ SYMS := \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
-	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1
+	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
+	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
+	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
+	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -99,7 +103,11 @@ TCB_SYMS := \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
-	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1
+	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
+	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
+	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
+	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

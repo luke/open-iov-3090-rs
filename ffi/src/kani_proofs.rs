@@ -20,6 +20,10 @@ use super::mmu_ffi::{
     vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
     vgpu_translate_vas_leaf_v1,
 };
+use super::rpc_ffi::{
+    vgpu_rpc_patch_pci_bar1_v1, vgpu_rpc_patch_static_info_v1, vgpu_rpc_remap_chan_chid_v1,
+    vgpu_rpc_remap_chan_upg_v1, vgpu_rpc_validate_fb_buf_v1, vgpu_rpc_validate_root_handle_v1,
+};
 use super::tcb_ffi::{
     VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_FENCE_UNKNOWN,
     VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_PREEMPT, VgpuBar1LayoutC, VgpuBar1SlotC,
@@ -1293,5 +1297,119 @@ fn prove_ce_phys_vid_dst_blocks_inst_base_and_oob() {
         } else {
             assert_eq!(h_pa, 0);
         }
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_root_handle_and_bank_isolation() {
+    let hc: u32 = kani::any();
+    let is_internal: u32 = kani::any();
+    let mut host_hc: u32 = 0;
+    let pfx: u32 = 0xc1a2_0000;
+
+    unsafe {
+        assert_eq!(
+            vgpu_rpc_validate_root_handle_v1(hc, pfx, is_internal, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_rpc_validate_root_handle_v1(hc, pfx, is_internal, &mut host_hc);
+        if rc == VGPU_OK {
+            assert_eq!(is_internal, 0);
+            if hc != 0 {
+                let g_pfx = hc & 0xffff_0000;
+                assert!(!(g_pfx >= 0xc1a1_0000 && g_pfx <= 0xc1b8_0000));
+                assert!(!(g_pfx >= 0xc1d1_0000 && g_pfx <= 0xc1df_0000));
+                assert_eq!(host_hc, (hc & 0xffff) | pfx);
+            }
+        }
+    }
+
+    // Disjoint per-VM ChID and UPG banks across VM 1 vs VM 2.
+    let c1: u32 = kani::any();
+    let c2: u32 = kani::any();
+    let mut hc1: u32 = 0;
+    let mut hc2: u32 = 0;
+    unsafe {
+        if c1 != 0xffff_ffff
+            && c2 != 0xffff_ffff
+            && vgpu_rpc_remap_chan_chid_v1(c1, 1, &mut hc1) == VGPU_OK
+            && vgpu_rpc_remap_chan_chid_v1(c2, 2, &mut hc2) == VGPU_OK
+        {
+            assert_ne!(hc1, hc2);
+        }
+    }
+
+    let f1: u32 = kani::any();
+    let f2: u32 = kani::any();
+    let mut hf1: u32 = 0;
+    let mut hf2: u32 = 0;
+    unsafe {
+        if (f1 & 0x0020_0000) != 0
+            && (f2 & 0x0020_0000) != 0
+            && vgpu_rpc_remap_chan_upg_v1(f1, 1, &mut hf1) == VGPU_OK
+            && vgpu_rpc_remap_chan_upg_v1(f2, 2, &mut hf2) == VGPU_OK
+        {
+            assert_ne!((hf1 >> 12) & 0x1ff, (hf2 >> 12) & 0x1ff);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_fb_buf_blocks_inst_base_and_oob() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let inst: u64 = 0x0010_0000;
+    let insts = [inst];
+    let gpa: u64 = kani::any();
+    let esz: u64 = kani::any();
+    let mut hfb: u64 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_rpc_validate_fb_buf_v1(sl_base, sl_size, gpa, esz, 1, insts.as_ptr(), 1, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_rpc_validate_fb_buf_v1(sl_base, sl_size, gpa, esz, 1, insts.as_ptr(), 1, &mut hfb);
+        if rc == VGPU_OK {
+            assert!(esz > 0);
+            assert!(gpa <= sl_size && esz <= sl_size - gpa);
+            assert_eq!(hfb, sl_base + gpa);
+            assert!(gpa + esz <= inst || gpa >= inst + 0x1000);
+        } else {
+            assert_eq!(hfb, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_pci_bar1_clamp_and_static_info_bounds() {
+    let mut bar_buf = [0u8; 80];
+    let bar_cnt: u32 = kani::any();
+    bar_buf[24..28].copy_from_slice(&bar_cnt.to_le_bytes());
+
+    unsafe {
+        assert_eq!(vgpu_rpc_patch_pci_bar1_v1(ptr::null_mut(), 80, 0x1000_0000), 0);
+        assert_eq!(vgpu_rpc_patch_pci_bar1_v1(bar_buf.as_mut_ptr(), 79, 0x1000_0000), 0);
+        let patched = vgpu_rpc_patch_pci_bar1_v1(bar_buf.as_mut_ptr(), 80, 0x1000_0000);
+        if bar_cnt >= 2 {
+            assert_eq!(patched, 1);
+            assert_eq!(u32::from_le_bytes([bar_buf[60], bar_buf[61], bar_buf[62], bar_buf[63]]), 256);
+            assert_eq!(
+                u64::from_le_bytes([
+                    bar_buf[64], bar_buf[65], bar_buf[66], bar_buf[67],
+                    bar_buf[68], bar_buf[69], bar_buf[70], bar_buf[71],
+                ]),
+                0x1000_0000
+            );
+        } else {
+            assert_eq!(patched, 0);
+        }
+
+        // Short static_info buffer or too-small slice MUST return VGPU_ERR_INVAL.
+        let mut short_buf = [0u8; 32];
+        assert_eq!(
+            vgpu_rpc_patch_static_info_v1(short_buf.as_mut_ptr(), 32, 0x8000_0000),
+            VGPU_ERR_INVAL
+        );
     }
 }

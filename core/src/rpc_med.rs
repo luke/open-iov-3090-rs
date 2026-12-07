@@ -1,0 +1,516 @@
+//! Verus-verified pure GSP-RM RPC mediation helpers: payload bounds checks,
+//! `GET_GSP_STATIC_INFO` & `BUS_GET_PCI_BAR_INFO` patching, per-VM handle/UPG/
+//! ChID bank isolation, Astra C1 FBMEM buffer relocation, and RPC class/CTRL
+//! classification (Phase 5).
+//!
+//! Guarantees (`#![no_std]`, `#![forbid(unsafe_code)]`, zero `assume`/`admit`):
+//! - Zero out-of-bounds reads or writes on untrusted guest RPC payloads.
+//! - Forged cross-VM root handle prefixes (`0xc1a1xxxx..0xc1b8xxxx`,
+//!   `0xc1d1xxxx..0xc1dfxxxx`) and internal host handles are unconditionally
+//!   rejected on `ALLOC_ROOT`.
+//! - Per-VM `USERD` page bank (`upg < 16`, `upg + (vm_id - 1) * 16 < 512`) and
+//!   per-VM `ChID` bank (`chid < 128`, `chid + (vm_id - 1) * 128`) are strictly
+//!   disjoint across distinct `vm_id`s.
+//! - Every RPC FBMEM buffer (`PROMOTE_CTX`, `INITIALIZE_CTX`, `DEFERRED_API`,
+//!   `PROMOTE_FAULT_METHOD_BUFFERS`) is strictly contained in `slice` AND never
+//!   overlaps any active channel `inst_base` (Astra C1/C2/C3).
+
+#![allow(
+    missing_docs,
+    clippy::cast_lossless,
+    clippy::cast_possible_truncation,
+    clippy::manual_range_contains,
+    clippy::must_use_candidate,
+    clippy::verbose_bit_mask
+)]
+
+use vstd::prelude::*;
+
+use crate::ce_precopy::is_ce_class;
+use crate::gmmu_ga102::overlaps_any_inst;
+#[cfg(verus_keep_ghost)]
+use crate::gmmu_ga102::spec_overlaps_any_inst;
+#[cfg(verus_keep_ghost)]
+use crate::range::in_range;
+use crate::range::range_ok;
+use crate::types::{VramSlice, slice_ok};
+#[cfg(verus_keep_ghost)]
+use crate::types::spec_slice_ok;
+
+verus! {
+
+/// Minimum valid `GET_GSP_STATIC_INFO` payload length in bytes.
+pub const STATIC_INFO_MIN_LEN: usize = 1656;
+
+/// Minimum slice size required for static-info carveout patching (`32 MiB`).
+pub const STATIC_INFO_MIN_SLICE: u64 = 33_554_432u64;
+
+/// Minimum `BUS_GET_PCI_BAR_INFO` (`0x20801803`) RPC response payload length.
+pub const PCI_BAR_INFO_MIN_LEN: usize = 24 + 8 + 48;
+
+/// Local handling classification for `GSP_RM_CONTROL` commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CtrlLocalAction {
+    /// Displayless multi-VM vGPU: return `NV_ERR_NOT_SUPPORTED` (`0x56`) inside CTRL status.
+    DisplaylessNotSupported,
+    /// Multi-tenant UVM global fault / access-counter buffer: emulate OK (`0`).
+    EmulateUvmOk,
+    /// Physical NVLink link-training RPC (`0x20800a24`): return `0x56` inside CTRL status.
+    EmulateNvlinkNotSupported,
+    /// Forward (with normal allowlist/handle/buffer mediation) to host GSP-RM.
+    Forward,
+}
+
+/// Classify whether a `GSP_RM_CONTROL` command is handled locally before
+/// forwarding to GSP-RM.
+pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
+    ensures
+        (cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32)
+            <==> matches!(r, CtrlLocalAction::DisplaylessNotSupported),
+        (cmd == 0x2080_0a9bu32
+            || cmd == 0x2080_0a9du32
+            || cmd == 0x2080_0a1du32
+            || cmd == 0x2080_0a9cu32
+            || cmd == 0x2080_0a9eu32
+            || cmd == 0x2080_0a1eu32)
+            <==> matches!(r, CtrlLocalAction::EmulateUvmOk),
+        (cmd == 0x2080_0a24u32)
+            <==> matches!(r, CtrlLocalAction::EmulateNvlinkNotSupported),
+{
+    if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 {
+        CtrlLocalAction::DisplaylessNotSupported
+    } else if cmd == 0x2080_0a9bu32
+        || cmd == 0x2080_0a9du32
+        || cmd == 0x2080_0a1du32
+        || cmd == 0x2080_0a9cu32
+        || cmd == 0x2080_0a9eu32
+        || cmd == 0x2080_0a1eu32
+    {
+        CtrlLocalAction::EmulateUvmOk
+    } else if cmd == 0x2080_0a24u32 {
+        CtrlLocalAction::EmulateNvlinkNotSupported
+    } else {
+        CtrlLocalAction::Forward
+    }
+}
+
+/// Classification of `GSP_RM_ALLOC` classes for mediation routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocClassKind {
+    DisplaylessReject,
+    Root,
+    Device,
+    Tsg,
+    Channel,
+    Event,
+    ReturnClient,
+    EngineGr,
+    EngineCe,
+    EngineNvdec,
+    EngineNvenc,
+    Other,
+}
+
+/// Classify a `GSP_RM_ALLOC` class ID (`hcls`).
+pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
+    ensures
+        (hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32)
+            <==> matches!(r, AllocClassKind::DisplaylessReject),
+        (hcls == 0x0000u32) <==> matches!(r, AllocClassKind::Root),
+        (hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32)
+            <==> matches!(r, AllocClassKind::Channel),
+{
+    if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
+        AllocClassKind::DisplaylessReject
+    } else if hcls == 0x0000u32 {
+        AllocClassKind::Root
+    } else if hcls == 0x0080u32 {
+        AllocClassKind::Device
+    } else if hcls == 0xa06cu32 {
+        AllocClassKind::Tsg
+    } else if hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32 {
+        AllocClassKind::Channel
+    } else if hcls == 0x0005u32
+        || hcls == 0x0078u32
+        || hcls == 0x0079u32
+        || hcls == 0x007eu32
+        || hcls == 0x83deu32
+    {
+        AllocClassKind::Event
+    } else if hcls == 0xc574u32 {
+        AllocClassKind::ReturnClient
+    } else if hcls == 0xc797u32 || hcls == 0xc7c0u32 || hcls == 0xc597u32 || hcls == 0xc5c0u32 {
+        AllocClassKind::EngineGr
+    } else if is_ce_class(hcls) {
+        AllocClassKind::EngineCe
+    } else if hcls == 0xc7b0u32 || hcls == 0xc6b0u32 || hcls == 0xc4b0u32 || hcls == 0xb8b0u32 {
+        AllocClassKind::EngineNvdec
+    } else if hcls == 0xc7b7u32 || hcls == 0xc6b7u32 || hcls == 0xc4b7u32 {
+        AllocClassKind::EngineNvenc
+    } else {
+        AllocClassKind::Other
+    }
+}
+
+/// Validate a guest `ALLOC_ROOT` client handle `hc` and rewrite it into this
+/// VM's disjoint `handle_prefix` (`0xc1a0_0000 | (vm_id << 16)`).
+///
+/// Rejects forged cross-VM handle prefixes (`0xc1a1_0000..=0xc1b8_0000`,
+/// `0xc1d1_0000..=0xc1df_0000`) and internal host handles.
+pub fn validate_guest_root_alloc_handle(
+    hc: u32,
+    handle_prefix: u32,
+    is_internal: bool,
+) -> (r: Option<u32>)
+    ensures
+        is_internal ==> r.is_none(),
+        (hc == 0u32 && !is_internal) ==> r == Some(0u32),
+        (hc != 0u32 && !is_internal && (
+            ((hc & 0xffff_0000u32) >= 0xc1a1_0000u32 && (hc & 0xffff_0000u32) <= 0xc1b8_0000u32)
+                || ((hc & 0xffff_0000u32) >= 0xc1d1_0000u32
+                    && (hc & 0xffff_0000u32) <= 0xc1df_0000u32)
+        )) ==> r.is_none(),
+        r matches Some(host_hc) ==> (
+            hc != 0u32 ==> (host_hc == ((hc & 0x0000_ffffu32) | handle_prefix))
+        ),
+{
+    if is_internal {
+        return None;
+    }
+    if hc == 0u32 {
+        return Some(0u32);
+    }
+    let pfx = hc & 0xffff_0000u32;
+    if (pfx >= 0xc1a1_0000u32 && pfx <= 0xc1b8_0000u32)
+        || (pfx >= 0xc1d1_0000u32 && pfx <= 0xc1df_0000u32)
+    {
+        return None;
+    }
+    Some((hc & 0x0000_ffffu32) | handle_prefix)
+}
+
+/// Remap a channel's `USERD` page bank (`cflags[20:12]`) when `cflags & 0x200000 != 0`
+/// into VM `vm_id`'s disjoint 16-page bank (`(vm_id - 1) * 16 .. +16 < 512`).
+///
+/// Returns `Some((host_cflags, patched))` on success, `None` if `upg >= 16` or
+/// bank overflow occurs.
+pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
+    ensures
+        (cflags & 0x0020_0000u32) == 0u32 ==> r == Some((cflags, false)),
+        ((cflags & 0x0020_0000u32) != 0u32 && ((cflags >> 12u32) & 0x1ffu32) >= 16u32)
+            ==> r.is_none(),
+        r matches Some((hc, true)) ==> (
+            vm_id > 1u32
+                && ((cflags >> 12u32) & 0x1ffu32) < 16u32
+                && (((hc >> 12u32) & 0x1ffu32) as int)
+                    == (((cflags >> 12u32) & 0x1ffu32) as int) + ((vm_id - 1u32) as int) * 16
+        ),
+{
+    if (cflags & 0x0020_0000u32) == 0u32 {
+        return Some((cflags, false));
+    }
+    let upg = (cflags >> 12) & 0x1ffu32;
+    if upg >= 16u32 {
+        return None;
+    }
+    if vm_id <= 1u32 {
+        return Some((cflags, false));
+    }
+    let vm_idx = vm_id - 1u32;
+    let vm_upg_off = match vm_idx.checked_mul(16u32) {
+        Some(v) => v,
+        None => return None,
+    };
+    let host_upg = match upg.checked_add(vm_upg_off) {
+        Some(v) if v < 512u32 => v,
+        _ => return None,
+    };
+    let host_cflags = (cflags & !0x001f_f000u32) | (host_upg << 12);
+    proof {
+        assert(host_upg < 512u32 ==> (((((cflags & !0x001f_f000u32) | (host_upg << 12u32)) >> 12u32) & 0x1ffu32) == host_upg))
+            by (bit_vector);
+    }
+    Some((host_cflags, true))
+}
+
+/// Remap a guest channel ID (`p_chid`) in `PROMOTE_CTX` / `EVICT_CTX` /
+/// `INITIALIZE_CTX` into VM `vm_id`'s disjoint 128-channel bank.
+///
+/// `0xffff_ffff` is the sentinel "unspecified" ChID and passes through unchanged.
+/// Returns `Some((host_chid, patched))` on success, `None` if `chid >= 128` or overflow.
+pub fn remap_chan_chid(chid: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
+    ensures
+        chid == 0xffff_ffffu32 ==> r == Some((0xffff_ffffu32, false)),
+        (chid != 0xffff_ffffu32 && chid >= 128u32) ==> r.is_none(),
+        r matches Some((h, true)) ==> (
+            vm_id > 1u32
+                && chid < 128u32
+                && (h as int) == (chid as int) + ((vm_id - 1u32) as int) * 128
+        ),
+{
+    if chid == 0xffff_ffffu32 {
+        return Some((0xffff_ffffu32, false));
+    }
+    if chid >= 128u32 {
+        return None;
+    }
+    if vm_id <= 1u32 {
+        return Some((chid, false));
+    }
+    let vm_idx = vm_id - 1u32;
+    let off = match vm_idx.checked_mul(128u32) {
+        Some(v) => v,
+        None => return None,
+    };
+    let host_chid = match chid.checked_add(off) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some((host_chid, true))
+}
+
+/// Derive the guest-visible work submit token from `host_tok` and channel `flags`.
+pub fn compute_guest_work_token(flags: u32, host_tok: u32) -> (r: u32)
+    ensures
+        (flags & 0x0020_0000u32) == 0u32 ==> r == host_tok,
+        (r & 0xffff_0000u32) == (host_tok & 0xffff_0000u32),
+{
+    if (flags & 0x0020_0000u32) == 0u32 {
+        return host_tok;
+    }
+    proof {
+        assert(((flags >> 12u32) & 0x1ffu32) <= 0x1ffu32) by (bit_vector);
+        assert(((flags >> 8u32) & 7u32) <= 7u32) by (bit_vector);
+    }
+    let gchid = (((flags >> 12) & 0x1ffu32) * 8u32) + ((flags >> 8) & 7u32);
+    let out = (host_tok & 0xffff_0000u32) | (gchid & 0x0000_ffffu32);
+    proof {
+        assert((((host_tok & 0xffff_0000u32) | (gchid & 0x0000_ffffu32)) & 0xffff_0000u32)
+            == (host_tok & 0xffff_0000u32)) by (bit_vector);
+    }
+    out
+}
+
+/// Bounds check for `RPC_FN_ALLOC_MEMORY` (`fn = 4`): requires at least a 56-byte
+/// header and `pg_cnt` 8-byte page addresses wholly within `payload_len`.
+pub fn validate_alloc_mem_bounds(payload_len: usize, pg_cnt: u32) -> (ok: bool)
+    ensures
+        ok ==> (
+            payload_len >= 56usize
+                && 56 + (pg_cnt as int) * 8 <= (payload_len as int)
+        ),
+{
+    if payload_len < 56usize {
+        return false;
+    }
+    let rem = payload_len - 56usize;
+    let max_pgs = rem / 8usize;
+    (pg_cnt as usize) <= max_pgs
+}
+
+/// Bounds check for `PROMOTE_CTX` (`0x2080012b`) entry array: requires `cnt <= 16`
+/// and `header_off + cnt * 32 <= buf_len` without overflow.
+pub fn validate_promote_bounds(buf_len: usize, header_off: usize, cnt: u32) -> (ok: bool)
+    ensures
+        ok ==> (
+            cnt <= 16u32
+                && (header_off as int) + (cnt as int) * 32 <= (buf_len as int)
+        ),
+{
+    if cnt > 16u32 {
+        return false;
+    }
+    let entries_bytes: usize = (cnt as usize) * 32usize;
+    match header_off.checked_add(entries_bytes) {
+        Some(end) => end <= buf_len,
+        None => false,
+    }
+}
+
+/// Validate and relocate an RPC FBMEM buffer (`gpa`, `esz`) into `slice`,
+/// optionally enforcing Astra C1 `inst_base` non-overlap (`check_inst == true`).
+pub fn validate_rpc_fb_buf(
+    sl: VramSlice,
+    gpa: u64,
+    esz: u64,
+    check_inst: bool,
+    insts: &[u64],
+    inst_cnt: usize,
+) -> (r: Option<u64>)
+    requires
+        inst_cnt <= insts@.len(),
+    ensures
+        r matches Some(h_fb) ==> (
+            spec_slice_ok(sl)
+                && esz > 0u64
+                && in_range(gpa, esz, sl.size)
+                && (h_fb as int) == (sl.base as int) + (gpa as int)
+                && (check_inst ==> !spec_overlaps_any_inst(gpa, esz, insts@, inst_cnt as int))
+        ),
+        (check_inst && spec_overlaps_any_inst(gpa, esz, insts@, inst_cnt as int))
+            ==> r.is_none(),
+{
+    if esz == 0u64 || !slice_ok(sl) || !range_ok(gpa, esz, sl.size) {
+        return None;
+    }
+    let ic = if inst_cnt <= insts.len() {
+        inst_cnt
+    } else {
+        insts.len()
+    };
+    if check_inst && overlaps_any_inst(gpa, esz, insts, ic) {
+        return None;
+    }
+    sl.base.checked_add(gpa)
+}
+
+/// Helper: write a little-endian `u32` at `buf[off..off+4]` (panic-free).
+#[inline]
+fn put_le32(buf: &mut [u8], off: usize, v: u32)
+    requires
+        off + 4 <= old(buf)@.len(),
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+{
+    if let Some(end) = off.checked_add(4) {
+        if end <= buf.len() {
+            buf[off] = (v & 0xffu32) as u8;
+            buf[off + 1] = ((v >> 8) & 0xffu32) as u8;
+            buf[off + 2] = ((v >> 16) & 0xffu32) as u8;
+            buf[off + 3] = ((v >> 24) & 0xffu32) as u8;
+        }
+    }
+}
+
+/// Helper: write a little-endian `u64` at `buf[off..off+8]` (panic-free).
+#[inline]
+fn put_le64(buf: &mut [u8], off: usize, v: u64)
+    requires
+        off <= usize::MAX - 8usize,
+        off + 8 <= old(buf)@.len(),
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+{
+    proof {
+        assert((v & 0xffff_ffffu64) <= 0xffff_ffffu64) by (bit_vector);
+        assert((v >> 32u64) <= 0xffff_ffffu64) by (bit_vector);
+    }
+    put_le32(buf, off, (v & 0xffff_ffffu64) as u32);
+    put_le32(buf, off + 4, (v >> 32) as u32);
+}
+
+/// Helper: read a little-endian `u32` at `buf[off..off+4]` (panic-free).
+#[inline]
+fn get_le32(buf: &[u8], off: usize) -> (v: u32)
+    requires
+        off + 4 <= buf@.len(),
+{
+    if let Some(end) = off.checked_add(4) {
+        if end <= buf.len() {
+            return (buf[off] as u32)
+                | ((buf[off + 1] as u32) << 8)
+                | ((buf[off + 2] as u32) << 16)
+                | ((buf[off + 3] as u32) << 24);
+        }
+    }
+    0u32
+}
+
+/// Patch a `GET_GSP_STATIC_INFO` (`fn = 65`) response buffer in place to expose
+/// only the VM's isolated VRAM slice `[0 .. slice_size)` and carveout offsets.
+///
+/// Proves zero out-of-bounds accesses and zero underflow on carveout subtraction.
+pub fn patch_gsp_static_info(buf: &mut [u8], slice_size: u64) -> (ok: bool)
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        ok == (old(buf)@.len() >= STATIC_INFO_MIN_LEN && slice_size >= STATIC_INFO_MIN_SLICE),
+{
+    if buf.len() < STATIC_INFO_MIN_LEN || slice_size < STATIC_INFO_MIN_SLICE {
+        return false;
+    }
+    // Zero fbRegionInfoParams (offset 344, 776 bytes -> [344..1120)).
+    let mut i: usize = 344;
+    while i < 1120usize
+        invariant
+            buf@.len() == old(buf)@.len(),
+            buf@.len() >= STATIC_INFO_MIN_LEN,
+            344usize <= i && i <= 1120usize,
+        decreases 1120usize - i,
+    {
+        buf[i] = 0u8;
+        i += 1;
+    }
+    // Single ISO-capable slice region [0 .. slice_size - 1].
+    put_le32(buf, 344, 1u32);
+    put_le64(buf, 344 + 8, 0u64);
+    put_le64(buf, 344 + 16, slice_size - 1u64);
+    put_le64(buf, 344 + 24, 0u64);
+    put_le32(buf, 344 + 32, 0u32);
+    buf[344 + 36] = 0u8; // supportCompressed
+    buf[344 + 37] = 1u8; // supportISO
+    buf[344 + 38] = 0u8; // bProtected
+
+    // Patch fb_length (1224), bar1PdeBase (1536), bar2PdeBase (1544).
+    put_le64(buf, 1224, slice_size);
+    put_le64(buf, 1536, slice_size - 0x0020_0000u64);
+    put_le64(buf, 1544, slice_size - 0x001f_f000u64);
+
+    // Patch usable/reserved WPR bounds inside slice.
+    put_le64(buf, 1640, slice_size - 0x0100_0000u64);
+    put_le64(buf, 1648, slice_size - 0x0010_0000u64);
+    true
+}
+
+/// Patch `NV2080_CTRL_CMD_BUS_GET_PCI_BAR_INFO` (`0x20801803`) response so
+/// `pciBarInfo[1]` advertises the guest's virtual `guest_bar1_bytes` (`256 MiB`)
+/// even when host PF BAR1 is expanded via ReBAR (`8 GiB` / `32 GiB`).
+pub fn patch_pci_bar1_info(buf: &mut [u8], guest_bar1_bytes: u64) -> (patched: bool)
+    ensures
+        final(buf)@.len() == old(buf)@.len(),
+        old(buf)@.len() < PCI_BAR_INFO_MIN_LEN ==> !patched,
+{
+    if buf.len() < PCI_BAR_INFO_MIN_LEN {
+        return false;
+    }
+    let ctrl_st = get_le32(buf, 12);
+    if ctrl_st != 0u32 {
+        return false;
+    }
+    let bar_cnt = get_le32(buf, 24);
+    if bar_cnt < 2u32 {
+        return false;
+    }
+    // pciBarInfo[1] starts at 24 + 8 + 24 = 56; barSize (MiB) at +4 (60), barSizeBytes at +8 (64).
+    let bar_mib = ((guest_bar1_bytes >> 20) & 0xffff_ffffu64) as u32;
+    put_le32(buf, 60, bar_mib);
+    put_le64(buf, 64, guest_bar1_bytes);
+    true
+}
+
+/// Proof sanity: distinct VMs (`vm1 != vm2`) have strictly disjoint ChID banks.
+pub proof fn lemma_chid_banks_disjoint(vm1: u32, c1: u32, vm2: u32, c2: u32)
+    requires
+        vm1 >= 1u32,
+        vm2 >= 1u32,
+        vm1 != vm2,
+        c1 < 128u32,
+        c2 < 128u32,
+    ensures
+        (c1 as int) + ((vm1 - 1u32) as int) * 128 != (c2 as int) + ((vm2 - 1u32) as int) * 128,
+{
+}
+
+/// Proof sanity: distinct VMs (`vm1 != vm2`) have strictly disjoint USERD page banks.
+pub proof fn lemma_upg_banks_disjoint(vm1: u32, u1: u32, vm2: u32, u2: u32)
+    requires
+        vm1 >= 1u32,
+        vm2 >= 1u32,
+        vm1 != vm2,
+        u1 < 16u32,
+        u2 < 16u32,
+    ensures
+        (u1 as int) + ((vm1 - 1u32) as int) * 16 != (u2 as int) + ((vm2 - 1u32) as int) * 16,
+{
+}
+
+} // verus!

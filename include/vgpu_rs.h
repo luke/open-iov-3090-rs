@@ -1302,6 +1302,78 @@ int32_t  vgpu_ce_shadow_rebuild_gpe_v1(const void *storage, uint64_t res_id, uin
 int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t *out_written_dw);
 int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
 
+/* PR #5: Multi-GPU early admission, silicon identity detection, & fixed manifests */
+#define VGPU_PROFILE_NONE             0u
+#define VGPU_PROFILE_GA102_RTX3090    1u
+
+#define VGPU_REG_STATE_UNREAD         0u
+#define VGPU_REG_STATE_FAILED         1u
+#define VGPU_REG_STATE_VALID          2u
+
+#define VGPU_FW_MANIFEST_NONE         0u
+#define VGPU_FW_MANIFEST_GA102_570_144 1u
+
+struct vgpu_chip_probe_v1 {
+    uint16_t pci_vendor;
+    uint16_t pci_device;
+    uint32_t boot0_state;
+    uint32_t boot0_raw;
+    uint32_t boot42_state;
+    uint32_t boot42_raw;
+};
+
+struct vgpu_chip_info_v1 {
+    uint32_t profile_id;
+    uint32_t chip_id;
+    uint32_t series;
+    uint32_t mmu_format;
+    uint32_t boot_protocol;
+    uint32_t rpc_abi;
+    uint32_t fw_manifest_id;
+    uint32_t bar0_min_size;
+    uint8_t  gpu_va_bits;
+    uint8_t  gpfifo_va_bits;
+    uint8_t  dma_mask_bits;
+    uint8_t  supports_rebar_bar1;
+    uint32_t reg_pmc_boot_0;
+    uint32_t reg_pmc_boot_42;
+    uint32_t reg_pbus_bar0_window;
+    uint32_t reg_pramin_base;
+    uint32_t pramin_size;
+    uint32_t reg_local_memory_range;
+    uint32_t reg_usable_fb_size_mb;
+    uint32_t reg_wpr2_addr_lo;
+    uint32_t reg_wpr2_addr_hi;
+    uint32_t reg_gfw_boot_progress;
+    uint32_t reg_fuse_gsp_debug_dis;
+    uint32_t reg_gsp_ucode_fuse0;
+    uint32_t reg_sec2_ucode_fuse0;
+    uint32_t reg_gsp_riscv_cpuctl;
+    uint32_t reg_vf_doorbell;
+    uint32_t reg_mmu_inv_lo;
+    uint32_t reg_mmu_inv_hi;
+    uint32_t reg_mmu_inv_trigger;
+    uint32_t mmu_inv_trigger_val;
+    uint16_t guest_pci_vendor;
+    uint16_t guest_pci_device;
+    uint16_t guest_pci_subsys_device;
+    uint8_t  guest_pci_rev;
+    uint8_t  pad0;
+};
+
+struct vgpu_chip_fw_paths_v1 {
+    char     gsp[64];
+    char     bootloader[64];
+    char     booter_load[64];
+    char     booter_unload[64];
+    uint32_t has_booter_load;
+    uint32_t has_booter_unload;
+};
+
+int32_t  vgpu_pci_candidate_v1(uint16_t pci_vendor, uint16_t pci_device);
+int32_t  vgpu_chip_detect_v1(const struct vgpu_chip_probe_v1 *in_probe, struct vgpu_chip_info_v1 *out_info);
+int32_t  vgpu_chip_fw_paths_v1(uint32_t fw_manifest_id, struct vgpu_chip_fw_paths_v1 *out_paths);
+
 #ifdef __cplusplus
 }
 #endif

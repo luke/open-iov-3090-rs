@@ -24,6 +24,11 @@ use super::ce_ffi::{
     vgpu_ce_shadow_reset_isolated_v1, vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1,
     vgpu_ce_shadow_size_v1, vgpu_ce_shadow_stats_v1,
 };
+use super::chip_ffi::{
+    VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_NONE, VGPU_FW_MANIFEST_GA102_570_144,
+    VGPU_REG_STATE_VALID, VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1,
+    vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1, vgpu_pci_candidate_v1,
+};
 use super::mmu_ffi::{
     vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
     vgpu_translate_vas_leaf_v1,
@@ -1924,5 +1929,89 @@ fn prove_ce_shadow_final_gpe_abort_leaves_batch_unpublished() {
         assert_eq!(st_after.lease_count, st_before.lease_count);
         assert_eq!(st_after.guest_gp_get, st_before.guest_gp_get);
         assert_eq!(st_after.total_copied_bytes, st_before.total_copied_bytes);
+    }
+}
+
+#[kani::proof]
+fn prove_pci_candidate_and_chip_detect_v1() {
+    let ven: u16 = kani::any();
+    let dev: u16 = kani::any();
+    let cand = vgpu_pci_candidate_v1(ven, dev);
+    if ven == 0x10de && dev == 0x2204 {
+        assert_eq!(cand, VGPU_OK);
+    } else {
+        assert_eq!(cand, VGPU_ERR_UNSUPPORTED);
+    }
+
+    // Null and misaligned pointers fail closed without UB.
+    let mut info = VgpuChipInfoV1 {
+        profile_id: 0xdead_beef,
+        ..VgpuChipInfoV1::default()
+    };
+    let probe = VgpuChipProbeV1 {
+        pci_vendor: ven,
+        pci_device: dev,
+        boot0_state: kani::any(),
+        boot0_raw: kani::any(),
+        boot42_state: kani::any(),
+        boot42_raw: kani::any(),
+    };
+    unsafe {
+        assert_eq!(vgpu_chip_detect_v1(ptr::null(), &mut info), VGPU_ERR_INVAL);
+        assert_eq!(info.profile_id, VGPU_CHIP_PROFILE_NONE);
+        assert_eq!(vgpu_chip_detect_v1(&probe, ptr::null_mut()), VGPU_ERR_INVAL);
+        let bad_in = 1usize as *const VgpuChipProbeV1;
+        let bad_out = 1usize as *mut VgpuChipInfoV1;
+        assert_eq!(vgpu_chip_detect_v1(bad_in, &mut info), VGPU_ERR_INVAL);
+        assert_eq!(info.profile_id, VGPU_CHIP_PROFILE_NONE);
+        assert_eq!(vgpu_chip_detect_v1(&probe, bad_out), VGPU_ERR_INVAL);
+
+        let rc = vgpu_chip_detect_v1(&probe, &mut info);
+        if rc == VGPU_OK {
+            assert_eq!(info.profile_id, VGPU_CHIP_PROFILE_GA102_RTX3090);
+            assert_eq!(probe.pci_vendor, 0x10de);
+            assert_eq!(probe.pci_device, 0x2204);
+            assert_eq!(probe.boot0_state, VGPU_REG_STATE_VALID);
+            assert_eq!(probe.boot42_state, VGPU_REG_STATE_VALID);
+            // Bit 29 of BOOT_42 must be 0 and both registers must agree on 0x172.
+            assert_eq!((probe.boot0_raw >> 20) & 0x1ff, 0x172);
+            assert_eq!((probe.boot42_raw >> 20) & 0x3ff, 0x172);
+            assert_eq!(info.reg_vf_doorbell, 0x00bb_0090);
+            assert_eq!(info.reg_mmu_inv_trigger, 0x00b8_30b0);
+            assert_eq!(info.gpu_va_bits, 49);
+            assert_eq!(info.gpfifo_va_bits, 40);
+            assert_eq!(info.dma_mask_bits, 40);
+        } else {
+            // Every non-OK result MUST leave zero executable authority.
+            assert_eq!(info.profile_id, VGPU_CHIP_PROFILE_NONE);
+            assert_eq!(info.fw_manifest_id, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_chip_fw_paths_v1() {
+    let manifest_id: u32 = kani::any();
+    let mut paths = VgpuChipFwPathsV1::default();
+    unsafe {
+        assert_eq!(vgpu_chip_fw_paths_v1(manifest_id, ptr::null_mut()), VGPU_ERR_INVAL);
+        let bad_out = 1usize as *mut VgpuChipFwPathsV1;
+        assert_eq!(vgpu_chip_fw_paths_v1(manifest_id, bad_out), VGPU_ERR_INVAL);
+
+        let rc = vgpu_chip_fw_paths_v1(manifest_id, &mut paths);
+        if manifest_id == VGPU_FW_MANIFEST_GA102_570_144 {
+            assert_eq!(rc, VGPU_OK);
+            assert_eq!(paths.has_booter_load, 1);
+            assert_eq!(paths.has_booter_unload, 1);
+            assert_eq!(paths.gsp[63], 0);
+            assert_eq!(paths.bootloader[63], 0);
+            assert_eq!(paths.booter_load[63], 0);
+            assert_eq!(paths.booter_unload[63], 0);
+        } else {
+            assert_eq!(rc, VGPU_ERR_UNSUPPORTED);
+            assert_eq!(paths.has_booter_load, 0);
+            assert_eq!(paths.has_booter_unload, 0);
+            assert_eq!(paths.gsp[0], 0);
+        }
     }
 }

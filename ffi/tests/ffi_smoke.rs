@@ -25,18 +25,22 @@ use vgpu_ffi::{
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_BOARD_CLEAN, VGPU_BOOT_STATE_BOOTER_LOADED,
     VGPU_BOOT_STATE_FWSEC_FRTS_DONE, VGPU_BOOT_STATE_INVALID, VGPU_BOOT_STATE_PREBOOT_RPCS_QUEUED,
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_OK,
-    VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
-    VGPU_VOL_FORCE1, VgpuAllowlistDecision, VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard,
-    VgpuCeHit, VgpuCeScanOpsC, VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuClockOps,
-    VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan, VgpuQueueOps, VgpuWprLayout, vgpu_allowlist_decide,
-    vgpu_boot_booter_load, vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init,
-    vgpu_boot_preboot_rpcs, vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done,
-    vgpu_boot_wpr_layout, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_guard_init,
-    vgpu_ce_guard_step, vgpu_ce_scan_pb_v1, vgpu_ce_shadow_build_comp_pb_v1,
-    vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1, vgpu_ce_shadow_publish_v1,
-    vgpu_ce_shadow_rebuild_gpe_v1, vgpu_ce_shadow_reserve_v1, vgpu_ce_shadow_retire_v1,
-    vgpu_ce_shadow_seal_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_NONE,
+    VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_ERR_UNSUPPORTED,
+    VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
+    VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_REG_STATE_FAILED,
+    VGPU_REG_STATE_UNREAD, VGPU_REG_STATE_VALID, VGPU_VOL_FORCE1, VgpuAllowlistDecision,
+    VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard, VgpuCeHit, VgpuCeScanOpsC,
+    VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuChipFwPathsV1, VgpuChipInfoV1,
+    VgpuChipProbeV1, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan, VgpuQueueOps,
+    VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load, vgpu_boot_check_clean,
+    vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
+    vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout, vgpu_ce_batch_finish_v1,
+    vgpu_ce_batch_init_v1, vgpu_ce_guard_init, vgpu_ce_guard_step, vgpu_ce_scan_pb_v1,
+    vgpu_ce_shadow_build_comp_pb_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
+    vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_v1, vgpu_ce_shadow_reserve_v1,
+    vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
+    vgpu_pci_candidate_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
     vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
 };
 use vgpu_hw::ga102::{
@@ -778,4 +782,100 @@ fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs(
         assert_eq!(vgpu_ce_shadow_seal_v1(ring), VGPU_OK);
         assert_eq!(vgpu_ce_shadow_publish_v1(ring, 1, 1, 2, &raw mut hw_put), VGPU_OK);
     }
+}
+
+#[test]
+fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2204), VGPU_OK);
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2b85), VGPU_ERR_UNSUPPORTED); // RTX 5090
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_ERR_UNSUPPORTED); // RTX 4090
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti
+
+    let mut info = VgpuChipInfoV1::default();
+    let good = VgpuChipProbeV1 {
+        pci_vendor: 0x10de,
+        pci_device: 0x2204,
+        boot0_state: VGPU_REG_STATE_VALID,
+        boot0_raw: GA102_PMC_BOOT_0,
+        boot42_state: VGPU_REG_STATE_VALID,
+        boot42_raw: 0x172a_1000,
+    };
+    unsafe {
+        assert_eq!(vgpu_chip_detect_v1(&raw const good, &raw mut info), VGPU_OK);
+    }
+    assert_eq!(info.profile_id, VGPU_CHIP_PROFILE_GA102_RTX3090);
+    assert_eq!(info.fw_manifest_id, VGPU_FW_MANIFEST_GA102_570_144);
+    assert_eq!(info.reg_vf_doorbell, 0x00bb_0090);
+    assert_eq!(info.reg_mmu_inv_lo, 0x00b8_30a0);
+    assert_eq!(info.reg_mmu_inv_hi, 0x00b8_30a4);
+    assert_eq!(info.reg_mmu_inv_trigger, 0x00b8_30b0);
+    assert_eq!(info.mmu_inv_trigger_val, 0x8000_0023);
+    assert_eq!(info.gpu_va_bits, 49);
+    assert_eq!(info.gpfifo_va_bits, 40);
+    assert_eq!(info.dma_mask_bits, 40);
+    assert_eq!(info.guest_pci_vendor, 0x10de);
+    assert_eq!(info.guest_pci_device, 0x2204);
+    assert_eq!(info.guest_pci_subsys_device, 0x147d);
+    assert_eq!(info.guest_pci_rev, 0xa1);
+
+    // Bit-29 difference in BOOT_42, unread, failed/PRI, and GB202 mismatch MUST fail closed with profile_id == 0!
+    for &(probe, expect_rc) in &[
+        (
+            VgpuChipProbeV1 {
+                boot42_raw: 0x172a_1000 | (1u32 << 29),
+                ..good
+            },
+            VGPU_ERR_UNSUPPORTED,
+        ),
+        (
+            VgpuChipProbeV1 {
+                boot42_state: VGPU_REG_STATE_UNREAD,
+                ..good
+            },
+            VGPU_ERR_UNSUPPORTED,
+        ),
+        (
+            VgpuChipProbeV1 {
+                boot0_state: VGPU_REG_STATE_FAILED,
+                ..good
+            },
+            VGPU_ERR_PRI,
+        ),
+        (
+            VgpuChipProbeV1 {
+                boot0_raw: 0xbadf_0000,
+                ..good
+            },
+            VGPU_ERR_PRI,
+        ),
+        (
+            VgpuChipProbeV1 {
+                boot0_raw: 0xbb20_00a1,
+                boot42_raw: 0x1b2a_1000,
+                ..good
+            },
+            VGPU_ERR_UNSUPPORTED,
+        ),
+    ] {
+        unsafe {
+            assert_eq!(vgpu_chip_detect_v1(&raw const probe, &raw mut info), expect_rc);
+        }
+        assert_eq!(info.profile_id, VGPU_CHIP_PROFILE_NONE);
+    }
+
+    let mut fw = VgpuChipFwPathsV1::default();
+    unsafe {
+        assert_eq!(vgpu_chip_fw_paths_v1(0, &raw mut fw), VGPU_ERR_UNSUPPORTED);
+        assert_eq!(fw.has_booter_load, 0);
+        assert_eq!(
+            vgpu_chip_fw_paths_v1(VGPU_FW_MANIFEST_GA102_570_144, &raw mut fw),
+            VGPU_OK
+        );
+    }
+    assert_eq!(fw.has_booter_load, 1);
+    assert_eq!(fw.has_booter_unload, 1);
+    assert!(fw.gsp.starts_with(b"nvidia/ga102/gsp/gsp-570.144.bin\0"));
+    assert!(fw.bootloader.starts_with(b"nvidia/ga102/gsp/bootloader-570.144.bin\0"));
+    assert!(fw.booter_load.starts_with(b"nvidia/ga102/gsp/booter_load-570.144.bin\0"));
+    assert!(fw.booter_unload.starts_with(b"nvidia/ga102/gsp/booter_unload-570.144.bin\0"));
 }

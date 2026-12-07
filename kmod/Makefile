@@ -82,7 +82,8 @@ SYMS := \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
 	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
 	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
-	vgpu_rpc_is_tracked_alloc_class_v1
+	vgpu_rpc_is_tracked_alloc_class_v1 \
+	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -131,7 +132,8 @@ TCB_SYMS := \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
 	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
 	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
-	vgpu_rpc_is_tracked_alloc_class_v1
+	vgpu_rpc_is_tracked_alloc_class_v1 \
+	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

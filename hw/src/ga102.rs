@@ -254,6 +254,27 @@ pub const REG_USERMODE_DOORBELL: u32 = 0x0081_0090;
 /// Host tokens are written here unchanged to kick GR/CE channels.
 pub const REG_VF_DOORBELL: u32 = 0x00bb_0090;
 
+/// `NV_PBUS_BAR0_WINDOW` (`0x1700`): 64 KiB-aligned VRAM base selector for PRAMIN.
+pub const REG_PBUS_BAR0_WINDOW: u32 = 0x0000_1700;
+
+/// `NV_PRAMIN` aperture base inside BAR0 (`0x700000`, 1 MiB).
+pub const REG_PRAMIN_BASE: u32 = 0x0070_0000;
+
+/// `NV_PRAMIN` aperture byte length (`1 MiB`).
+pub const PRAMIN_SIZE: u32 = 0x0010_0000;
+
+/// GA102 PF MMU TLB invalidate PDB/VA low register (`0xb830a0`).
+pub const REG_MMU_INV_LO: u32 = 0x00b8_30a0;
+
+/// GA102 PF MMU TLB invalidate PDB/VA high register (`0xb830a4`).
+pub const REG_MMU_INV_HI: u32 = 0x00b8_30a4;
+
+/// GA102 PF MMU TLB invalidate trigger register (`0xb830b0`).
+pub const REG_MMU_INV_TRIGGER: u32 = 0x00b8_30b0;
+
+/// Canonical GA102 MMU invalidate trigger value (`ALL_VA | ALL_PDB | SYS_MEMBAR | TRIGGER`).
+pub const MMU_INV_TRIGGER_ALL: u32 = 0x8000_0023;
+
 // ---------------------------------------------------------------------------
 // GSP and SEC2 Falcon / RISC-V register map
 // ---------------------------------------------------------------------------

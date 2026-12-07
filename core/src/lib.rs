@@ -51,5 +51,6 @@ pub mod mirror;
 pub mod range;
 pub mod release;
 pub mod rpc;
+pub mod submission;
 pub mod types;
 pub mod walk;

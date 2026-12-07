@@ -38,7 +38,42 @@ SYMS := \
 	vgpu_tokenmap_init vgpu_tokenmap_insert \
 	vgpu_tokenmap_lookup vgpu_tokenmap_remove vgpu_tokenmap_remove_by_host \
 	vgpu_tokenmap_purge_owner \
-	vgpu_rm_raw_rpc vgpu_rpc_encode_reply
+	vgpu_rm_raw_rpc vgpu_rpc_encode_reply \
+	vgpu_release_storage_size vgpu_release_storage_align \
+	vgpu_release_init vgpu_release_step \
+	vgpu_release_is_reusable vgpu_release_is_quarantined \
+	vgpu_chan_submit_init vgpu_chan_submit_begin_prepare \
+	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
+	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
+	vgpu_chan_submit_commit_doorbell \
+	vgpu_fence_queue_storage_size vgpu_fence_queue_storage_align \
+	vgpu_fence_queue_capacity vgpu_fence_queue_init vgpu_fence_queue_reset \
+	vgpu_fence_queue_push vgpu_fence_queue_get vgpu_fence_queue_retire \
+	vgpu_fence_queue_has_pending vgpu_fence_queue_take_overflow \
+	vgpu_fence_eval_progress \
+	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
+	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
+	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1
+
+TCB_SYMS := \
+	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole \
+	vgpu_sanitize_kind vgpu_ce_guard_init vgpu_ce_guard_step \
+	vgpu_allowlist_decide \
+	vgpu_release_storage_size vgpu_release_storage_align \
+	vgpu_release_init vgpu_release_step \
+	vgpu_release_is_reusable vgpu_release_is_quarantined \
+	vgpu_chan_submit_init vgpu_chan_submit_begin_prepare \
+	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
+	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
+	vgpu_chan_submit_commit_doorbell \
+	vgpu_fence_queue_storage_size vgpu_fence_queue_storage_align \
+	vgpu_fence_queue_capacity vgpu_fence_queue_init vgpu_fence_queue_reset \
+	vgpu_fence_queue_push vgpu_fence_queue_get vgpu_fence_queue_retire \
+	vgpu_fence_queue_has_pending vgpu_fence_queue_take_overflow \
+	vgpu_fence_eval_progress \
+	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
+	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
+	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
@@ -50,11 +85,26 @@ rust-obj:
 	@echo "=== undefined symbols required by Rust staticlib ==="
 	nm -u vgpu_rs_rust.o_shipped
 
+rust-obj-check:
+	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
+		-p vgpu-staticlib --no-default-features --features panic-never \
+		--target x86_64-unknown-none -Zbuild-std=core
+	ld --gc-sections -e vgpu_range_ok $(addprefix -u ,$(TCB_SYMS)) \
+		--unresolved-symbols=ignore-all $(A) -o vgpu_rs_rust.check.elf
+	@if nm -u vgpu_rs_rust.check.elf | grep -q vgpu_core_panic_is_reachable; then \
+		echo "ERROR: panic path survived optimization in TCB_SYMS!" >&2; \
+		rm -f vgpu_rs_rust.check.elf; \
+		exit 1; \
+	fi
+	@echo "=== panic-never check PASS for all TCB_SYMS (undefined symbols) ==="
+	@nm -u vgpu_rs_rust.check.elf
+	@rm -f vgpu_rs_rust.check.elf
+
 modules:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
-	rm -f vgpu_rs_rust.o_shipped .vgpu_rs_rust.o.cmd
+	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd
 
-.PHONY: rust-obj modules clean
+.PHONY: rust-obj rust-obj-check modules clean

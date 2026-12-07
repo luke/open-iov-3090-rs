@@ -735,6 +735,145 @@ int32_t vgpu_rpc_encode_reply(
     size_t        *out_total_len
 );
 
+/* -------------------------------------------------------------------------
+ * Phase 1-2 C-TCB shrink exports: ReleaseMachine, Ticketed Doorbell Commit,
+ * Per-Submission Pending CE Fence Queue, BAR1 Sync Epochs, ReBAR Geometry
+ * ------------------------------------------------------------------------- */
+
+#define VGPU_REL_OP_CLOSE_ADMISSION     0u
+#define VGPU_REL_OP_CONFIRM_PREEMPT     1u
+#define VGPU_REL_OP_MARK_LEAVES_CLEARED 2u
+#define VGPU_REL_OP_CONFIRM_INVALIDATE  3u
+#define VGPU_REL_OP_CONFIRM_VAS_FREED   4u
+#define VGPU_REL_OP_MARK_SYS_UNPINNED   5u
+#define VGPU_REL_OP_CONFIRM_SCRUB       6u
+#define VGPU_REL_OP_QUARANTINE          7u
+
+struct vgpu_release_fsm;
+
+size_t   vgpu_release_storage_size(void);
+size_t   vgpu_release_storage_align(void);
+int32_t  vgpu_release_init(struct vgpu_release_fsm *storage, uint32_t vm_id, uint64_t generation, uint64_t slice_base, uint64_t slice_size);
+int32_t  vgpu_release_step(struct vgpu_release_fsm *rel, uint32_t op, uint32_t ok);
+uint32_t vgpu_release_is_reusable(const struct vgpu_release_fsm *rel);
+uint32_t vgpu_release_is_quarantined(const struct vgpu_release_fsm *rel);
+
+#define VGPU_CHAN_LC_INACTIVE    0u
+#define VGPU_CHAN_LC_PREPARING   1u
+#define VGPU_CHAN_LC_ACTIVE      2u
+#define VGPU_CHAN_LC_QUARANTINED 3u
+
+struct vgpu_chan_submit_state {
+    uint32_t lifecycle;
+    uint32_t reserved;
+    uint64_t incarnation;
+    uint64_t mirror_epoch;
+    uint64_t last_committed_seq;
+};
+
+struct vgpu_doorbell_ticket {
+    uint64_t incarnation;
+    uint64_t seq;
+    uint64_t required_mirror_epoch;
+    uint32_t pre_sync_ok;
+    uint32_t vm_quarantined;
+};
+
+int32_t  vgpu_chan_submit_init(struct vgpu_chan_submit_state *st);
+int32_t  vgpu_chan_submit_begin_prepare(struct vgpu_chan_submit_state *st, uint64_t next_incarnation);
+int32_t  vgpu_chan_submit_publish_active(struct vgpu_chan_submit_state *st, uint32_t inst_protected, uint32_t mirror_installed, uint32_t flush_ok);
+int32_t  vgpu_chan_submit_note_flushed(struct vgpu_chan_submit_state *st, uint64_t new_epoch);
+int32_t  vgpu_chan_submit_deactivate(struct vgpu_chan_submit_state *st);
+int32_t  vgpu_chan_submit_quarantine(struct vgpu_chan_submit_state *st);
+uint32_t vgpu_chan_submit_commit_doorbell(struct vgpu_chan_submit_state *st, const struct vgpu_doorbell_ticket *ticket);
+
+#define VGPU_FENCE_PENDING   0u
+#define VGPU_FENCE_COMPLETED 1u
+#define VGPU_FENCE_UNKNOWN   2u
+#define VGPU_FENCE_MAX_DIRTY_PAGES 8u
+
+struct vgpu_pending_fence {
+    uint32_t active;
+    uint32_t chan_idx;
+    uint64_t chan_incarnation;
+    uint64_t uaddr;
+    uint32_t userd_is_sys;
+    uint32_t gp_entries;
+    uint32_t put_target;
+    uint32_t sem_valid;
+    uint64_t sem_pa;
+    uint32_t sem_is_sys;
+    uint32_t sem_val;
+    uint32_t dirty_full;
+    uint32_t dirty_cnt;
+    uint64_t dirty_pages[VGPU_FENCE_MAX_DIRTY_PAGES];
+    uint32_t age;
+    uint32_t reserved;
+};
+
+struct vgpu_fence_queue;
+
+size_t   vgpu_fence_queue_storage_size(void);
+size_t   vgpu_fence_queue_storage_align(void);
+uint32_t vgpu_fence_queue_capacity(void);
+int32_t  vgpu_fence_queue_init(struct vgpu_fence_queue *storage);
+int32_t  vgpu_fence_queue_reset(struct vgpu_fence_queue *q);
+int32_t  vgpu_fence_queue_push(struct vgpu_fence_queue *q, const struct vgpu_pending_fence *fence, uint32_t *out_slot);
+int32_t  vgpu_fence_queue_get(const struct vgpu_fence_queue *q, uint32_t idx, struct vgpu_pending_fence *out_fence);
+int32_t  vgpu_fence_queue_retire(struct vgpu_fence_queue *q, uint32_t idx);
+uint32_t vgpu_fence_queue_has_pending(const struct vgpu_fence_queue *q);
+uint32_t vgpu_fence_queue_take_overflow(struct vgpu_fence_queue *q, uint32_t clear);
+uint32_t vgpu_fence_eval_progress(
+    uint32_t has_uaddr, uint32_t gp_read_ok, uint32_t gp_get, uint32_t put_target, uint32_t gp_entries,
+    uint32_t sem_valid, uint32_t sem_read_ok, uint32_t sem_cur, uint32_t sem_target
+);
+
+struct vgpu_bar1_sync_state {
+    uint64_t dirty_gen;
+    uint64_t synced_gen;
+    uint32_t synced;
+    uint32_t quarantined;
+};
+
+int32_t  vgpu_bar1_sync_init(struct vgpu_bar1_sync_state *st);
+int32_t  vgpu_bar1_sync_mark_dirty(struct vgpu_bar1_sync_state *st);
+uint32_t vgpu_bar1_sync_needs(const struct vgpu_bar1_sync_state *st);
+int32_t  vgpu_bar1_sync_begin(const struct vgpu_bar1_sync_state *st, uint64_t *out_target_gen);
+int32_t  vgpu_bar1_sync_finish(struct vgpu_bar1_sync_state *st, uint64_t target_gen, uint32_t alloc_ok, uint32_t pd0_read_ok, uint32_t flush_ok);
+int32_t  vgpu_bar1_sync_mark_revoked(struct vgpu_bar1_sync_state *st, uint32_t flush_ok);
+
+#define VGPU_BAR1_MODE_CAP_TRAPPED 0u
+#define VGPU_BAR1_MODE_CAP_LEGACY  1u
+#define VGPU_BAR1_MODE_CAP_FULL    2u
+
+struct vgpu_bar1_layout {
+    uint64_t bar1_phys_len;
+    uint64_t pool_bytes;
+    uint32_t rebar_mode;
+    uint32_t pd1_count;
+    uint32_t max_slots;
+    uint32_t pd0_slots_per_vm;
+    uint64_t mmap_size_per_vm;
+    uint64_t gsp_reserved_bytes;
+    uint64_t pd0_pool_off;
+    uint64_t scratch_off;
+};
+
+struct vgpu_bar1_slot {
+    uint64_t hw_bar1_off;
+    uint64_t mmap_size;
+    uint64_t pd0_pa;
+    uint64_t pd0_bytes;
+    uint64_t pt_small_pa;
+    uint64_t pt_big_pa;
+    uint64_t pt_big_stride;
+    uint32_t pd1_index;
+    uint32_t pd0_slots;
+};
+
+int32_t vgpu_bar1_layout_v1(uint64_t bar1_phys_len, uint64_t pool_bytes, uint32_t mode_cap, struct vgpu_bar1_layout *out);
+int32_t vgpu_bar1_slot_v1(const struct vgpu_bar1_layout *layout, uint32_t slot, uint64_t pd0_base_pa, uint64_t pool_base_pa, struct vgpu_bar1_slot *out);
+
 #ifdef __cplusplus
 }
 #endif

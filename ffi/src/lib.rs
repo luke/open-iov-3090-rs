@@ -34,6 +34,8 @@ mod heap_ffi;
 pub use heap_ffi::*;
 mod mdev_ffi;
 pub use mdev_ffi::*;
+mod tcb_ffi;
+pub use tcb_ffi::*;
 
 #[cfg(kani)]
 mod kani_proofs;

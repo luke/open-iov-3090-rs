@@ -160,6 +160,7 @@ struct vgpu_rs_dev {
 	u32 bar1_pd0_slots;        /* 128 (ReBAR) or 32 (legacy) 2 MiB slots per VM */
 	u32 bar1_max_slots;        /* up to 24 (8 GiB ReBAR), 14 (4 GiB ReBAR), or 3 (legacy) */
 	u32 bar1_pd1_count;        /* number of host-wired PD1 entries (1..12 in ReBAR mode, 0 legacy) */
+	struct vgpu_bar1_layout bar1_layout; /* Verus-verified single source of truth */
 	bool bar1_rebar_mode;
 	bool bar1_hw_ready;
 	void *rusd_va;

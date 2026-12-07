@@ -9399,6 +9399,7 @@ static struct mdev_driver vgpu_rs_mdev_driver = {
 	.show_description = vgpu_mdev_show_description,
 	.driver = {
 		.name = "vgpu_rs_mdev",
+		.owner = THIS_MODULE,
 	},
 };
 

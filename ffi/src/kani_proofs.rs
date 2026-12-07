@@ -1520,6 +1520,16 @@ fn prove_ce_batch_finish_ffi_contract() {
             vgpu_ce_batch_init_v1(st_ptr, &regs, 1, 0, 0x1_0000_0000, 0x1000_0000, ptr::null(), 0),
             VGPU_OK
         );
+        // Seed nonempty dirty_pages and miss_vas lists so truncation at zero, short,
+        // and exact capacities is actually exercised (Astra Round-2 #14).
+        let st_mut = &mut *st_ptr.cast::<vgpu_hw::mdev_ce::CeBatchState>();
+        st_mut.dirty_pages[0] = 0x1000;
+        st_mut.dirty_pages[1] = 0x2000;
+        st_mut.dirty_cnt = 2;
+        st_mut.miss_vas[0] = 0x0020_0000;
+        st_mut.miss_vas[1] = 0x0040_0000;
+        st_mut.miss_va_cnt = 2;
+
         assert_eq!(
             vgpu_ce_batch_finish_v1(st_ptr, sum.as_mut_ptr(), ptr::null_mut(), 2, miss_out.as_mut_ptr(), 2),
             VGPU_ERR_INVAL
@@ -1541,7 +1551,20 @@ fn prove_ce_batch_finish_ffi_contract() {
         );
         assert_eq!(rc, VGPU_OK);
         let s = sum.assume_init();
-        assert!(s.dirty_cnt <= dcap);
-        assert!(s.miss_va_cnt <= mcap);
+        assert_eq!(s.dirty_cnt, dcap.min(2));
+        assert_eq!(s.miss_va_cnt, mcap.min(2));
+        if dcap >= 1 {
+            assert_eq!(dirty_out[0], 0x1000);
+        }
+        if dcap >= 2 {
+            assert_eq!(dirty_out[1], 0x2000);
+        }
+        if mcap >= 1 {
+            assert_eq!(miss_out[0], 0x0020_0000);
+        }
+        if mcap >= 2 {
+            assert_eq!(miss_out[1], 0x0040_0000);
+        }
+        assert_eq!(s.batch_dirty_full, u32::from(dcap < 2 || mcap < 2));
     }
 }

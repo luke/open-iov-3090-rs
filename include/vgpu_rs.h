@@ -755,8 +755,20 @@ size_t   vgpu_release_storage_size(void);
 size_t   vgpu_release_storage_align(void);
 int32_t  vgpu_release_init(struct vgpu_release_fsm *storage, uint32_t vm_id, uint64_t generation, uint64_t slice_base, uint64_t slice_size);
 int32_t  vgpu_release_step(struct vgpu_release_fsm *rel, uint32_t op, uint32_t ok);
+#define VGPU_REL_STATE_ACTIVE            0u
+#define VGPU_REL_STATE_ADMISSION_CLOSED  1u
+#define VGPU_REL_STATE_PREEMPT_CONFIRMED 2u
+#define VGPU_REL_STATE_LEAVES_CLEARED    3u
+#define VGPU_REL_STATE_TLB_INVALIDATED   4u
+#define VGPU_REL_STATE_VAS_FREED         5u
+#define VGPU_REL_STATE_SYS_UNPINNED      6u
+#define VGPU_REL_STATE_SCRUBBED          7u
+#define VGPU_REL_STATE_QUARANTINED       8u
+
 uint32_t vgpu_release_is_reusable(const struct vgpu_release_fsm *rel);
 uint32_t vgpu_release_is_quarantined(const struct vgpu_release_fsm *rel);
+uint32_t vgpu_release_can_restart_same_owner(const struct vgpu_release_fsm *rel);
+uint32_t vgpu_release_state(const struct vgpu_release_fsm *rel);
 
 #define VGPU_CHAN_LC_INACTIVE    0u
 #define VGPU_CHAN_LC_PREPARING   1u
@@ -822,6 +834,7 @@ int32_t  vgpu_fence_queue_push(struct vgpu_fence_queue *q, const struct vgpu_pen
 int32_t  vgpu_fence_queue_get(const struct vgpu_fence_queue *q, uint32_t idx, struct vgpu_pending_fence *out_fence);
 int32_t  vgpu_fence_queue_retire(struct vgpu_fence_queue *q, uint32_t idx);
 uint32_t vgpu_fence_queue_has_pending(const struct vgpu_fence_queue *q);
+uint32_t vgpu_fence_queue_has_free_slot(const struct vgpu_fence_queue *q);
 uint32_t vgpu_fence_queue_take_overflow(struct vgpu_fence_queue *q, uint32_t clear);
 uint32_t vgpu_fence_eval_progress(
     uint32_t has_uaddr, uint32_t gp_read_ok, uint32_t gp_get, uint32_t put_target, uint32_t gp_entries,
@@ -1163,7 +1176,7 @@ struct vgpu_rpc_med_ops {
     void     (*ctrl_singleton_finish)(void *ctx, uint32_t cmd, uint32_t transport_ok, uint32_t ctrl_status);
     uint32_t (*ctrl_vas_copy_reserved_pdes)(void *ctx, uint64_t va_lo, struct vgpu_vas_reserve_level *levels, uint32_t cnt);
     uint32_t (*ctrl_golden_promote_try)(void *ctx, uint32_t ch_ho, const struct vgpu_promote_entry_meta *entries, uint32_t cnt);
-    void     (*ctrl_golden_promote_record)(void *ctx, uint16_t bid, uint32_t is_sys, uint64_t gpa, uint64_t hdma, uint64_t sz);
+    int32_t  (*ctrl_golden_promote_record)(void *ctx, uint16_t bid, uint32_t is_sys, uint64_t gpa, uint64_t hdma, uint64_t sz, uint64_t *out_pf_pa);
     void     (*ctrl_golden_promote_abort)(void *ctx);
     void     (*ctrl_sync_vas)(void *ctx, uint32_t mark_bar1_pts_dirty);
     void     (*ctrl_query_unbound_tokens)(void *ctx);

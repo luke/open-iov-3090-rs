@@ -345,27 +345,38 @@ pub open spec fn spec_word_is_zero(buf: Seq<u8>, k: int) -> bool {
     forall|b: int| 0 <= b < 8 ==> #[trigger] buf[k * 8 + b] == 0u8
 }
 
-/// Spec: 8-byte word `k` in `new_buf` is monotonically safe to pre-copy over
-/// `old_buf`: either `new_buf` installs a valid PTE/PDE (`(byte0 & 7) != 0`),
-/// OR BOTH `new_buf` and `old_buf` are identically `0u64` (zero-over-zero
-/// no-op, e.g. the unused half of a GA102 16-byte PD0 pair or unwritten tail
-/// of a fresh PT page). Never allows `0x8` sparse or clearing any non-zero slot.
-pub open spec fn spec_word_monotonic_safe(old_buf: Seq<u8>, new_buf: Seq<u8>, k: int) -> bool {
-    ((new_buf[k * 8] & 7u8) != 0u8)
-        || (spec_word_is_zero(new_buf, k) && spec_word_is_zero(old_buf, k))
+/// Spec: 8-byte word `k` in `old_buf` and `new_buf` are byte-for-byte equal.
+pub open spec fn spec_word_eq(old_buf: Seq<u8>, new_buf: Seq<u8>, k: int) -> bool {
+    forall|b: int| 0 <= b < 8 ==> #[trigger] old_buf[k * 8 + b] == new_buf[k * 8 + b]
 }
 
-/// Spec: whole-buffer monotonic pre-copy safety (Astra Finding #2 + GA102 PD0):
+/// Spec: 8-byte word `k` in `new_buf` is strictly monotonic over `old_buf`
+/// (Astra Round-2 #8):
+/// - `old == 0` AND `(new[0] & 7) != 0` (installing a brand-new valid PTE/PDE
+///   into an empty slot — the ONLY words written during pre-copy commit), OR
+/// - `old == new` AND (`new == 0` OR `(new[0] & 7) != 0`) (unchanged no-op
+///   word — skipped at pre-copy commit time so zero halves are never written
+///   early and live mappings are never replaced out of order).
+/// Strictly rejects `0x8` sparse entries, clearing non-zero slots, and
+/// replacing an existing non-zero word with a different valid word.
+pub open spec fn spec_word_monotonic_safe(old_buf: Seq<u8>, new_buf: Seq<u8>, k: int) -> bool {
+    (spec_word_is_zero(old_buf, k) && ((new_buf[k * 8] & 7u8) != 0u8))
+        || (spec_word_eq(old_buf, new_buf, k)
+            && (spec_word_is_zero(new_buf, k) || ((new_buf[k * 8] & 7u8) != 0u8)))
+}
+
+/// Spec: whole-buffer strictly monotonic pre-copy safety (Astra #2 & R2 #8):
 /// - Both slices have equal non-empty 8-byte-aligned length.
-/// - At least one 8-byte word installs a valid PTE/PDE (`(byte0 & 7) != 0`).
-/// - Every 8-byte word is monotonically safe (no unmap of any non-zero slot,
-///   no `0x8` sparse entry anywhere even over zero).
+/// - At least one 8-byte word installs a brand-new valid PTE/PDE over `0x0`.
+/// - Every 8-byte word satisfies [`spec_word_monotonic_safe`].
 pub open spec fn spec_monotonic_precopy_safe(old_buf: Seq<u8>, new_buf: Seq<u8>) -> bool {
     old_buf.len() == new_buf.len()
         && new_buf.len() >= 8
         && new_buf.len() % 8 == 0
         && (exists|k: int|
-            0 <= k < new_buf.len() / 8 && ((#[trigger] new_buf[k * 8]) & 7u8) != 0u8)
+            0 <= k < new_buf.len() / 8
+                && spec_word_is_zero(old_buf, k)
+                && ((#[trigger] new_buf[k * 8]) & 7u8) != 0u8)
         && (forall|k: int|
             0 <= k < new_buf.len() / 8 ==> #[trigger] spec_word_monotonic_safe(old_buf, new_buf, k))
 }
@@ -397,12 +408,42 @@ fn word_is_zero(buf: &[u8], off: usize) -> (r: bool)
     true
 }
 
-/// Verify monotonic pre-copy safety of writing `new_data` over current host
+/// Helper: check whether `old_buf[off..off+8] == new_buf[off..off+8]`.
+fn word_eq(old_buf: &[u8], new_buf: &[u8], off: usize) -> (r: bool)
+    requires
+        old_buf@.len() == new_buf@.len(),
+        new_buf@.len() >= 8,
+        off <= new_buf@.len() - 8,
+    ensures
+        r == (forall|b: int| 0 <= b < 8 ==> #[trigger] old_buf@[(off as int) + b] == new_buf@[(off as int) + b]),
+{
+    let _n = new_buf.len();
+    let mut b: usize = 0;
+    while b < 8
+        invariant
+            b <= 8,
+            old_buf@.len() == _n,
+            new_buf@.len() == _n,
+            _n >= 8,
+            off <= _n - 8,
+            forall|j: int| 0 <= j < (b as int) ==> #[trigger] old_buf@[(off as int) + j] == new_buf@[(off as int) + j],
+        decreases 8 - b,
+    {
+        if old_buf[off + b] != new_buf[off + b] {
+            return false;
+        }
+        b += 1;
+    }
+    true
+}
+
+/// Verify strictly monotonic pre-copy safety of `new_data` over current host
 /// VRAM bytes `old_data`: allows GA102 16-byte single-size PD0 pairs
-/// (`[0x0, valid_PDE]` / `[valid_PDE, 0x0]`) and fresh PT installs where `0x0`
-/// words only overwrite already-`0x0` VRAM slots, while strictly rejecting ALL
-/// `0x8` sparse entries, ALL all-zero unmaps, and ANY clearing of a non-zero
-/// slot ahead of hardware completion.
+/// (`[0x0, valid_PDE]` / `[valid_PDE, 0x0]`) and fresh PT installs where new
+/// valid entries land ONLY in `0x0` slots (and unchanged words are skipped at
+/// commit time), while strictly rejecting ALL `0x8` sparse entries, ALL unmaps
+/// of non-zero slots, AND ALL replacements of live non-zero entries with a
+/// different value (Astra Round-2 #8).
 pub fn precopy_monotonic_valid(old_data: &[u8], new_data: &[u8]) -> (r: bool)
     ensures
         r == spec_monotonic_precopy_safe(old_data@, new_data@),
@@ -418,7 +459,7 @@ pub fn precopy_monotonic_valid(old_data: &[u8], new_data: &[u8]) -> (r: bool)
         assert(((n & 7usize) == 0usize) <==> (n % 8usize == 0usize)) by (bit_vector);
     }
     let words = n / 8;
-    let mut has_valid = false;
+    let mut has_new_install = false;
     let mut k: usize = 0;
     while k < words
         invariant
@@ -428,8 +469,10 @@ pub fn precopy_monotonic_valid(old_data: &[u8], new_data: &[u8]) -> (r: bool)
             n % 8 == 0,
             words == n / 8,
             k <= words,
-            has_valid <==> (exists|j: int|
-                0 <= j < (k as int) && ((#[trigger] new_data@[j * 8]) & 7u8) != 0u8),
+            has_new_install <==> (exists|j: int|
+                0 <= j < (k as int)
+                    && spec_word_is_zero(old_data@, j)
+                    && ((#[trigger] new_data@[j * 8]) & 7u8) != 0u8),
             forall|j: int|
                 0 <= j < (k as int) ==> #[trigger] spec_word_monotonic_safe(
                     old_data@,
@@ -442,14 +485,29 @@ pub fn precopy_monotonic_valid(old_data: &[u8], new_data: &[u8]) -> (r: bool)
             Some(v) if v + 8 <= n => v,
             _ => return false,
         };
+        let oz_zero = word_is_zero(old_data, off);
         if (new_data[off] & 7u8) != 0u8 {
-            has_valid = true;
-            proof {
-                assert(spec_word_monotonic_safe(old_data@, new_data@, k as int));
+            if oz_zero {
+                has_new_install = true;
+                proof {
+                    assert(spec_word_is_zero(old_data@, k as int));
+                    assert(spec_word_monotonic_safe(old_data@, new_data@, k as int));
+                }
+            } else if word_eq(old_data, new_data, off) {
+                proof {
+                    assert(spec_word_eq(old_data@, new_data@, k as int));
+                    assert(spec_word_monotonic_safe(old_data@, new_data@, k as int));
+                }
+            } else {
+                proof {
+                    assert(!spec_word_is_zero(old_data@, k as int));
+                    assert(!spec_word_eq(old_data@, new_data@, k as int));
+                    assert(!spec_word_monotonic_safe(old_data@, new_data@, k as int));
+                }
+                return false;
             }
         } else {
             let nz_zero = word_is_zero(new_data, off);
-            let oz_zero = word_is_zero(old_data, off);
             if !nz_zero || !oz_zero {
                 proof {
                     assert(!spec_word_monotonic_safe(old_data@, new_data@, k as int));
@@ -459,12 +517,13 @@ pub fn precopy_monotonic_valid(old_data: &[u8], new_data: &[u8]) -> (r: bool)
             proof {
                 assert(spec_word_is_zero(new_data@, k as int));
                 assert(spec_word_is_zero(old_data@, k as int));
+                assert(spec_word_eq(old_data@, new_data@, k as int));
                 assert(spec_word_monotonic_safe(old_data@, new_data@, k as int));
             }
         }
         k += 1;
     }
-    has_valid
+    has_new_install
 }
 
 /// Validate a REMAP constant-fill pre-copy candidate (1× 4-byte or 2× 4-byte
@@ -820,17 +879,53 @@ pub proof fn lemma_precopy_rejects_unmap_or_sparse(buf: Seq<u8>, bad_idx: int)
     assert((buf[bad_idx * 8] & 7u8) == 0u8);
 }
 
-/// Proof (fast-path soundness): if every 8-byte word in `new_buf` is valid,
-/// then `new_buf` is monotonically safe over ANY `old_buf` of equal length.
+/// Proof (fresh-VRAM soundness): if every 8-byte word in `new_buf` is valid
+/// and `old_buf` is all-zero, then `new_buf` is strictly monotonic over `old_buf`.
 pub proof fn lemma_all_valid_implies_monotonic(old_buf: Seq<u8>, new_buf: Seq<u8>)
     requires
         old_buf.len() == new_buf.len(),
         spec_all_entries_valid_ptes(new_buf),
+        forall|i: int| 0 <= i < old_buf.len() ==> old_buf[i] == 0u8,
     ensures
         spec_monotonic_precopy_safe(old_buf, new_buf),
 {
     assert(0int < new_buf.len() / 8);
+    assert(spec_word_is_zero(old_buf, 0int));
     assert((new_buf[0int * 8] & 7u8) != 0u8);
+    assert forall|k: int| 0 <= k < new_buf.len() / 8 implies #[trigger] spec_word_monotonic_safe(
+        old_buf,
+        new_buf,
+        k,
+    ) by {
+        assert(spec_word_is_zero(old_buf, k));
+        assert((new_buf[k * 8] & 7u8) != 0u8);
+    }
+}
+
+/// Proof (Astra Round-2 #8): `spec_monotonic_precopy_safe` rejects replacing
+/// ANY non-zero word with a different word (even if the new word is valid).
+pub proof fn lemma_monotonic_rejects_live_replacement(
+    old_buf: Seq<u8>,
+    new_buf: Seq<u8>,
+    bad_idx: int,
+    nz_byte: int,
+    diff_byte: int,
+)
+    requires
+        old_buf.len() == new_buf.len(),
+        new_buf.len() >= 8,
+        new_buf.len() % 8 == 0,
+        0 <= bad_idx < new_buf.len() / 8,
+        0 <= nz_byte < 8,
+        0 <= diff_byte < 8,
+        old_buf[bad_idx * 8 + nz_byte] != 0u8,
+        old_buf[bad_idx * 8 + diff_byte] != new_buf[bad_idx * 8 + diff_byte],
+    ensures
+        !spec_monotonic_precopy_safe(old_buf, new_buf),
+{
+    assert(!spec_word_is_zero(old_buf, bad_idx));
+    assert(!spec_word_eq(old_buf, new_buf, bad_idx));
+    assert(!spec_word_monotonic_safe(old_buf, new_buf, bad_idx));
 }
 
 /// Proof (Astra Finding #2): `spec_monotonic_precopy_safe` rejects ANY buffer
@@ -859,6 +954,10 @@ pub proof fn lemma_monotonic_rejects_unmap_and_sparse(
     } else {
         assert(old_buf[bad_idx * 8 + nz_byte] != 0u8);
         assert(!spec_word_is_zero(old_buf, bad_idx));
+        if spec_word_eq(old_buf, new_buf, bad_idx) {
+            assert(new_buf[bad_idx * 8 + nz_byte] != 0u8);
+            assert(!spec_word_is_zero(new_buf, bad_idx));
+        }
     }
     assert(!spec_word_monotonic_safe(old_buf, new_buf, bad_idx));
 }

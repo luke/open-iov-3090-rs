@@ -575,6 +575,48 @@ impl ReleaseMachine {
             _ => false,
         }
     }
+
+    /// Returns `true` **only** when `self.state == ReleaseState::SysUnpinned`
+    /// (all channels preempted, mirror leaves cleared + TLB flushed, VAS freed,
+    /// and guest sysmem unpinned, with no quarantine). Used strictly for a
+    /// **same-owner** session restart (reset / implicit driver reload / VFIO
+    /// re-open of the same mdev) — never for cross-VM slice reuse, which
+    /// requires [`ReleaseMachine::can_reuse_slice`] (`Scrubbed`).
+    pub fn can_restart_same_owner(&self) -> (r: bool)
+        ensures
+            r == (self.state == ReleaseState::SysUnpinned),
+            self.state == ReleaseState::Quarantined ==> !r,
+            (self.wf() && r) ==> (self.closed && self.preempted && self.leaves_cleared
+                && self.invalidated && self.vas_freed && self.unpinned && !self.scrubbed),
+    {
+        match self.state {
+            ReleaseState::SysUnpinned => true,
+            _ => false,
+        }
+    }
+
+    /// Numeric state code for FFI callers (`0 = Active`, `1 = AdmissionClosed`,
+    /// `2 = PreemptConfirmed`, `3 = LeavesCleared`, `4 = TlbInvalidated`,
+    /// `5 = VasFreed`, `6 = SysUnpinned`, `7 = Scrubbed`, `8 = Quarantined`).
+    pub fn state_code(&self) -> (code: u32)
+        ensures
+            (code == 0u32) <==> (self.state == ReleaseState::Active),
+            (code == 6u32) <==> (self.state == ReleaseState::SysUnpinned),
+            (code == 7u32) <==> (self.state == ReleaseState::Scrubbed),
+            (code == 8u32) <==> (self.state == ReleaseState::Quarantined),
+    {
+        match self.state {
+            ReleaseState::Active => 0u32,
+            ReleaseState::AdmissionClosed => 1u32,
+            ReleaseState::PreemptConfirmed => 2u32,
+            ReleaseState::LeavesCleared => 3u32,
+            ReleaseState::TlbInvalidated => 4u32,
+            ReleaseState::VasFreed => 5u32,
+            ReleaseState::SysUnpinned => 6u32,
+            ReleaseState::Scrubbed => 7u32,
+            ReleaseState::Quarantined => 8u32,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -43,6 +43,7 @@ SYMS := \
 	vgpu_release_storage_size vgpu_release_storage_align \
 	vgpu_release_init vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
+	vgpu_release_can_restart_same_owner vgpu_release_state \
 	vgpu_chan_submit_init vgpu_chan_submit_begin_prepare \
 	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
 	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
@@ -50,7 +51,8 @@ SYMS := \
 	vgpu_fence_queue_storage_size vgpu_fence_queue_storage_align \
 	vgpu_fence_queue_capacity vgpu_fence_queue_init vgpu_fence_queue_reset \
 	vgpu_fence_queue_push vgpu_fence_queue_get vgpu_fence_queue_retire \
-	vgpu_fence_queue_has_pending vgpu_fence_queue_take_overflow \
+	vgpu_fence_queue_has_pending vgpu_fence_queue_has_free_slot \
+	vgpu_fence_queue_take_overflow \
 	vgpu_fence_eval_progress \
 	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
 	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
@@ -81,6 +83,7 @@ TCB_SYMS := \
 	vgpu_release_storage_size vgpu_release_storage_align \
 	vgpu_release_init vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
+	vgpu_release_can_restart_same_owner vgpu_release_state \
 	vgpu_chan_submit_init vgpu_chan_submit_begin_prepare \
 	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
 	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
@@ -88,7 +91,8 @@ TCB_SYMS := \
 	vgpu_fence_queue_storage_size vgpu_fence_queue_storage_align \
 	vgpu_fence_queue_capacity vgpu_fence_queue_init vgpu_fence_queue_reset \
 	vgpu_fence_queue_push vgpu_fence_queue_get vgpu_fence_queue_retire \
-	vgpu_fence_queue_has_pending vgpu_fence_queue_take_overflow \
+	vgpu_fence_queue_has_pending vgpu_fence_queue_has_free_slot \
+	vgpu_fence_queue_take_overflow \
 	vgpu_fence_eval_progress \
 	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
 	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
@@ -126,41 +130,78 @@ rust-obj:
 # panic markers, formatting/alloc stubs, or missing TCB_SYMS roots).
 ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk|__x86_indirect_thunk_[a-z0-9]+|__x86_return_thunk)$$
 
+# Check retained symbols & relocations via relocatable link (`ld -r --gc-sections`)
+# BEFORE final executable resolution so BOTH strong (`U`) and weak (`w`) undefined
+# symbols referenced by retained relocations are caught (Astra Round-2 #13).
 rust-obj-check:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
 		-p vgpu-staticlib --no-default-features --features panic-never \
 		--target x86_64-unknown-none -Zbuild-std=core
-	ld --gc-sections -e vgpu_range_ok $(addprefix -u ,$(TCB_SYMS)) \
-		--unresolved-symbols=ignore-all $(A) -o vgpu_rs_rust.check.elf
+	ld -r --gc-sections $(addprefix -u ,$(TCB_SYMS)) $(A) -o vgpu_rs_rust.check.o
 	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp" vgpu_rs_rust.check.o' EXIT; \
 	missing=0; \
-	defined=$$(nm --defined-only -g vgpu_rs_rust.check.elf | awk '{print $$3}'); \
+	defined=$$(nm --defined-only -g vgpu_rs_rust.check.o | awk '{print $$3}'); \
 	for sym in $(TCB_SYMS); do \
 		if ! printf '%s\n' "$$defined" | grep -qx "$$sym"; then \
-			echo "ERROR: TCB_SYMS root '$$sym' is NOT defined in vgpu_rs_rust.check.elf!" >&2; \
+			echo "ERROR: TCB_SYMS root '$$sym' is NOT defined in vgpu_rs_rust.check.o!" >&2; \
 			missing=1; \
 		fi; \
 	done; \
 	if [ "$$missing" -ne 0 ]; then \
-		rm -f vgpu_rs_rust.check.elf; \
 		exit 1; \
 	fi; \
-	if nm -u vgpu_rs_rust.check.elf | grep -q vgpu_core_panic_is_reachable; then \
+	nm -u vgpu_rs_rust.check.o | awk '{print $$NF}' | sort -u > "$$tmp/undefs"; \
+	readelf -rW vgpu_rs_rust.check.o | awk '/^[0-9a-f]+[[:space:]]+[0-9a-f]+[[:space:]]+R_/ && NF>=5 {print $$5}' | sort -u > "$$tmp/relocs"; \
+	active_undefs=$$(comm -12 "$$tmp/undefs" "$$tmp/relocs"); \
+	if printf '%s\n' "$$active_undefs" | grep -qx "vgpu_core_panic_is_reachable"; then \
 		echo "ERROR: panic path survived optimization in TCB_SYMS!" >&2; \
-		rm -f vgpu_rs_rust.check.elf; \
 		exit 1; \
 	fi; \
-	bad_undef=$$(nm -u vgpu_rs_rust.check.elf | awk '{print $$NF}' | grep -Ev '$(ALLOWED_EXTERNS)' || true); \
+	bad_undef=$$(printf '%s\n' "$$active_undefs" | grep -v '^$$' | grep -Ev '$(ALLOWED_EXTERNS)' || true); \
 	if [ -n "$$bad_undef" ]; then \
-		echo "ERROR: unexpected undefined symbols in TCB_SYMS:" >&2; \
+		echo "ERROR: unexpected referenced undefined symbols (strong or weak) in TCB_SYMS:" >&2; \
 		printf '%s\n' "$$bad_undef" >&2; \
-		rm -f vgpu_rs_rust.check.elf; \
 		exit 1; \
 	fi; \
 	cnt=$$(printf '%s\n' $(TCB_SYMS) | wc -w | tr -d ' '); \
-	echo "=== panic-never check PASS: $$cnt/$$cnt TCB_SYMS defined, 0 unexpected undefs ==="
-	@nm -u vgpu_rs_rust.check.elf
-	@rm -f vgpu_rs_rust.check.elf
+	echo "=== panic-never check PASS: $$cnt/$$cnt TCB_SYMS defined, 0 unexpected reloc undefs (strong+weak) ==="; \
+	printf '%s\n' "$$active_undefs"
+	@$(MAKE) --no-print-directory rust-obj-check-negatives
+
+# Three isolated x86-64 ELF negative controls verifying the gate catches:
+# (1) a missing root definition, (2) a strong panic marker, and (3) a referenced
+# weak undefined symbol that final executable linking would silently resolve to 0
+# (Astra Round-2 #13).
+rust-obj-check-negatives:
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	printf '.globl root_ok\n.type root_ok,@function\nroot_ok:\n  ret\n' > "$$tmp/ok.s"; \
+	printf '.globl root_panic\n.type root_panic,@function\nroot_panic:\n  call vgpu_core_panic_is_reachable\n  ret\n' > "$$tmp/panic.s"; \
+	printf '.weak weak_escape_sym\n.globl root_weak\n.type root_weak,@function\nroot_weak:\n  movabsq $$weak_escape_sym, %%rax\n  ret\n' > "$$tmp/weak.s"; \
+	as --64 "$$tmp/ok.s" -o "$$tmp/ok.o"; \
+	as --64 "$$tmp/panic.s" -o "$$tmp/panic.o"; \
+	as --64 "$$tmp/weak.s" -o "$$tmp/weak.o"; \
+	ar rcs "$$tmp/libneg.a" "$$tmp/ok.o" "$$tmp/panic.o" "$$tmp/weak.o"; \
+	ld -r --gc-sections -u root_ok -u missing_root "$$tmp/libneg.a" -o "$$tmp/c1.o"; \
+	if nm --defined-only -g "$$tmp/c1.o" | awk '{print $$3}' | grep -qx "missing_root"; then \
+		echo "NEG1 FAIL: missing root not detected!" >&2; exit 1; \
+	fi; \
+	ld -r --gc-sections -u root_panic "$$tmp/libneg.a" -o "$$tmp/c2.o"; \
+	nm -u "$$tmp/c2.o" | awk '{print $$NF}' | sort -u > "$$tmp/u2"; \
+	readelf -rW "$$tmp/c2.o" | awk '/^[0-9a-f]+[[:space:]]+[0-9a-f]+[[:space:]]+R_/ && NF>=5 {print $$5}' | sort -u > "$$tmp/r2"; \
+	if ! comm -12 "$$tmp/u2" "$$tmp/r2" | grep -qx "vgpu_core_panic_is_reachable"; then \
+		echo "NEG2 FAIL: strong panic marker not detected in relocs!" >&2; exit 1; \
+	fi; \
+	ld -r --gc-sections -u root_weak "$$tmp/libneg.a" -o "$$tmp/c3.o"; \
+	nm -u "$$tmp/c3.o" | awk '{print $$NF}' | sort -u > "$$tmp/u3"; \
+	readelf -rW "$$tmp/c3.o" | awk '/^[0-9a-f]+[[:space:]]+[0-9a-f]+[[:space:]]+R_/ && NF>=5 {print $$5}' | sort -u > "$$tmp/r3"; \
+	if ! comm -12 "$$tmp/u3" "$$tmp/r3" | grep -qx "weak_escape_sym"; then \
+		echo "NEG3 FAIL: referenced weak undefined symbol escaped!" >&2; exit 1; \
+	fi; \
+	echo "=== panic-never negative controls PASS (3/3: missing root, strong panic, weak undef) ==="
 
 modules:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
@@ -169,4 +210,4 @@ clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd
 
-.PHONY: rust-obj rust-obj-check modules clean
+.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules clean

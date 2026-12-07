@@ -198,7 +198,17 @@ pub trait RpcMedOps {
     ) -> GoldenPromoteAction;
 
     /// Record golden buffer descriptor (`bid 9..=11`) while owning golden capture.
-    fn ctrl_golden_promote_record(&mut self, bid: u16, is_sys: bool, gpa: u64, hdma: u64, sz: u64);
+    /// Returns `Some(0)` to keep the normal translated PA, `Some(pf_pa)` to redirect
+    /// firmware capture into a PF-owned buffer unmapped from the guest (Astra R2 #11),
+    /// or `None` if PF-owned capture allocation failed (caller aborts `PROMOTE_CTX`).
+    fn ctrl_golden_promote_record(
+        &mut self,
+        bid: u16,
+        is_sys: bool,
+        gpa: u64,
+        hdma: u64,
+        sz: u64,
+    ) -> Option<u64>;
 
     /// Release golden capture ownership if `PROMOTE_CTX` failed before completion.
     fn ctrl_golden_promote_abort(&mut self);
@@ -1049,6 +1059,32 @@ fn handle_rm_control<O: RpcMedOps>(
                 }
                 k = k.saturating_add(1);
             }
+            // Validate ALL PROMOTE_CTX destinations (slice bounds + inst_base exclusion
+            // + non-overflow) BEFORE golden replay or forwarding (Astra Round-2 #11).
+            let inst_cnt = ops.snapshot_insts(inst_snap);
+            k = 0;
+            while k < cnt_u {
+                if let Some(meta) = metas.get(k) {
+                    if meta.gpa != 0 && meta.esz != 0 {
+                        if (meta.pattr & 0x3u32) == 0 {
+                            if validate_rpc_fb_buf(
+                                cfg.slice, meta.gpa, meta.esz, true, inst_snap, inst_cnt,
+                            )
+                            .is_none()
+                            {
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            }
+                        } else if meta.esz > 0x0100_0000u64
+                            || meta.gpa.checked_add(meta.esz).is_none()
+                        {
+                            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                            return;
+                        }
+                    }
+                }
+                k = k.saturating_add(1);
+            }
             if ch_ho == 0xbaba_0045 && is_golden {
                 let mslice = metas.get(..cnt_u).unwrap_or(&[]);
                 match ops.ctrl_golden_promote_try(ch_ho, mslice) {
@@ -1069,13 +1105,12 @@ fn handle_rm_control<O: RpcMedOps>(
                     GoldenPromoteAction::ProceedForward => {}
                 }
             }
-            let inst_cnt = ops.snapshot_insts(inst_snap);
             k = 0;
             while k < cnt_u {
                 let off = 72usize.saturating_add(k.saturating_mul(32));
                 if let Some(meta) = metas.get(k) {
                     if meta.gpa != 0 && meta.esz != 0 {
-                        let Some((host_pa, hdma_out)) = translate_ctx_buf(
+                        let Some((mut host_pa, hdma_out)) = translate_ctx_buf(
                             cfg,
                             ops,
                             inst_snap,
@@ -1088,16 +1123,23 @@ fn handle_rm_control<O: RpcMedOps>(
                             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                             return;
                         };
-                        let _ = wr_u64(tx_slice, off, host_pa);
                         if ch_ho == 0xbaba_0045 && (9..=11).contains(&meta.bid) {
-                            ops.ctrl_golden_promote_record(
+                            let Some(pf_override) = ops.ctrl_golden_promote_record(
                                 meta.bid,
                                 (meta.pattr & 3) != 0,
                                 meta.gpa,
                                 hdma_out,
                                 meta.esz,
-                            );
+                            ) else {
+                                ops.ctrl_golden_promote_abort();
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            };
+                            if pf_override != 0 {
+                                host_pa = pf_override;
+                            }
                         }
+                        let _ = wr_u64(tx_slice, off, host_pa);
                     }
                 }
                 k = k.saturating_add(1);
@@ -1950,7 +1992,16 @@ mod tests {
         ) -> GoldenPromoteAction {
             GoldenPromoteAction::ProceedForward
         }
-        fn ctrl_golden_promote_record(&mut self, _bid: u16, _is_sys: bool, _gpa: u64, _hdma: u64, _sz: u64) {}
+        fn ctrl_golden_promote_record(
+            &mut self,
+            _bid: u16,
+            _is_sys: bool,
+            _gpa: u64,
+            _hdma: u64,
+            _sz: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
         fn ctrl_golden_promote_abort(&mut self) {}
         fn ctrl_sync_vas(&mut self, _mark_bar1_pts_dirty: bool) {}
         fn ctrl_query_unbound_tokens(&mut self) {}
@@ -2145,7 +2196,16 @@ mod tests {
         ) -> GoldenPromoteAction {
             GoldenPromoteAction::ProceedForward
         }
-        fn ctrl_golden_promote_record(&mut self, _b: u16, _s: bool, _g: u64, _d: u64, _z: u64) {}
+        fn ctrl_golden_promote_record(
+            &mut self,
+            _b: u16,
+            _s: bool,
+            _g: u64,
+            _d: u64,
+            _z: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
         fn ctrl_golden_promote_abort(&mut self) {}
         fn ctrl_sync_vas(&mut self, _force_dirty: bool) {}
         fn ctrl_query_unbound_tokens(&mut self) {}
@@ -2257,5 +2317,166 @@ mod tests {
         assert_eq!(ops.sgl_finishes, 1);
         assert!(!ops.last_sgl_ok);
         assert_ne!(ops.last_sgl_st, 0);
+
+        // 4. Astra R2 #11: PROMOTE_CTX with an invalid VID buffer overlapping a channel's
+        //    inst_base MUST be rejected BEFORE ctrl_golden_promote_try is ever called!
+        {
+            struct GoldenOrderOps {
+                golden_tries: usize,
+                inst_base: u64,
+                replied_res: u32,
+            }
+            impl RpcMedOps for GoldenOrderOps {
+                fn post_reply(&mut self, _f: u32, r: u32, _s: u32, _p: &[u8]) {
+                    self.replied_res = r;
+                }
+                fn host_raw_rpc(
+                    &mut self,
+                    _f: u32,
+                    _tx: &[u8],
+                    _rsp: &mut [u8],
+                ) -> Option<(u32, usize)> {
+                    None
+                }
+                fn copy_static_info_snapshot(&mut self, _r: &mut [u8]) -> Option<usize> {
+                    None
+                }
+                fn remap_handle_in(&mut self, g: u32) -> Option<u32> {
+                    Some(g)
+                }
+                fn is_internal_handle(&mut self, _h: u32) -> bool {
+                    false
+                }
+                fn pin_gpa(&mut self, g: u64) -> Option<u64> {
+                    Some(g)
+                }
+                fn pin_contig_or_dma(&mut self, g: u64, _s: u64) -> Option<u64> {
+                    Some(g)
+                }
+                fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+                    out[0] = self.inst_base;
+                    1
+                }
+                fn on_update_bar_pde(&mut self, _t: u32, _e: u64, _s: u64) {}
+                fn on_unload_guest(&mut self) {}
+                fn alloc_root_has_slot(&mut self) -> bool {
+                    false
+                }
+                fn alloc_root_commit(&mut self, _g: u32, _h: u32, _c: u32) -> bool {
+                    false
+                }
+                fn alloc_chan_has_slot(&mut self) -> bool {
+                    false
+                }
+                fn alloc_chan_commit(&mut self, _i: &ChanAllocCommit) {}
+                fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+                fn alloc_engine_pre(
+                    &mut self,
+                    _hc: u32,
+                    _hp: u32,
+                    _ho: u32,
+                    _c: u32,
+                ) -> EnginePreAction {
+                    EnginePreAction::Forward
+                }
+                fn alloc_engine_post(&mut self, _hc: u32, _hp: u32, _hhc: u32, _c: u32) {}
+                fn ctrl_singleton_acquire(&mut self, _c: u32) -> SingletonClaim {
+                    SingletonClaim::FailBusy
+                }
+                fn ctrl_singleton_finish(&mut self, _c: u32, _ok: bool, _st: u32) {}
+                fn ctrl_vas_copy_reserved_pdes(
+                    &mut self,
+                    _v: u64,
+                    _l: &mut [VasReserveLevel],
+                ) -> bool {
+                    false
+                }
+                fn ctrl_golden_promote_try(
+                    &mut self,
+                    _h: u32,
+                    _e: &[PromoteEntryMeta],
+                ) -> GoldenPromoteAction {
+                    self.golden_tries += 1;
+                    GoldenPromoteAction::EmulatedOk
+                }
+                fn ctrl_golden_promote_record(
+                    &mut self,
+                    _b: u16,
+                    _s: bool,
+                    _g: u64,
+                    _d: u64,
+                    _z: u64,
+                ) -> Option<u64> {
+                    Some(0)
+                }
+                fn ctrl_golden_promote_abort(&mut self) {}
+                fn ctrl_sync_vas(&mut self, _m: bool) {}
+                fn ctrl_query_unbound_tokens(&mut self) {}
+                fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, _ht: u32) -> Option<u32> {
+                    None
+                }
+                fn free_check_emul_golden(&mut self, _hr: u32, _ho: u32) -> bool {
+                    false
+                }
+                fn free_commit(&mut self, _hr: u32, _hp: u32, _ho: u32, _hhr: u32) {}
+                fn set_pd_prepare_and_mirror(
+                    &mut self,
+                    _hc: u32,
+                    _hv: u32,
+                    _g: u64,
+                    _s: bool,
+                ) -> Option<(i32, u64)> {
+                    None
+                }
+                fn set_pd_commit(
+                    &mut self,
+                    _idx: i32,
+                    _hc: u32,
+                    _hd: u32,
+                    _hv: u32,
+                    _g: u64,
+                    _s: bool,
+                    _d: u64,
+                ) {
+                }
+                fn unset_pd_commit(&mut self, _hc: u32, _hv: u32) {}
+            }
+            let mut prom_req = [0u8; 72 + 64];
+            let _ = wr_u32(&mut prom_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut prom_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut prom_req, 8, 0x2080_012b);
+            let _ = wr_u32(&mut prom_req, 24 + 8, 0xbaba_0045); // ch_ho = golden GR channel
+            let _ = wr_u32(&mut prom_req, 24 + 40, 2); // entry_count = 2
+            // Entry 0: bid=10, VID overlapping inst_base = 0x0005_0000!
+            let _ = wr_u64(&mut prom_req, 72, 0x0005_0000);
+            let _ = wr_u64(&mut prom_req, 72 + 16, 0x1000);
+            let _ = wr_u32(&mut prom_req, 72 + 24, 0); // VID
+            let _ = wr_u32(&mut prom_req, 72 + 28, 10);
+            // Entry 1: bid=11, valid VID
+            let _ = wr_u64(&mut prom_req, 104, 0x0006_0000);
+            let _ = wr_u64(&mut prom_req, 104 + 16, 0x1000);
+            let _ = wr_u32(&mut prom_req, 104 + 24, 0);
+            let _ = wr_u32(&mut prom_req, 104 + 28, 11);
+            let mut gops = GoldenOrderOps {
+                golden_tries: 0,
+                inst_base: 0x0005_0000,
+                replied_res: 0,
+            };
+            mdev_handle_rpc_v1(
+                &cfg,
+                &mut gops,
+                &mut insts,
+                RPC_FN_GSP_RM_CONTROL,
+                13,
+                &prom_req,
+                &mut tx,
+                &mut rsp,
+            );
+            assert_eq!(
+                gops.golden_tries, 0,
+                "golden replay MUST NOT run before destination validation"
+            );
+            assert_ne!(gops.replied_res, 0);
+        }
     }
 }

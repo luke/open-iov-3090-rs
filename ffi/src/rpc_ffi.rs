@@ -147,7 +147,8 @@ pub type VgpuRpcGoldenRecFn = unsafe extern "C" fn(
     gpa: u64,
     hdma: u64,
     sz: u64,
-);
+    out_pf_pa: *mut u64,
+) -> i32;
 pub type VgpuRpcSyncVasFn = unsafe extern "C" fn(ctx: *mut c_void, mark_bar1_pts_dirty: u32);
 pub type VgpuRpcBindTokFn = unsafe extern "C" fn(
     ctx: *mut c_void,
@@ -456,11 +457,28 @@ impl RpcMedOps for CRpcOps {
             _ => GoldenPromoteAction::TimeoutFail,
         }
     }
-    fn ctrl_golden_promote_record(&mut self, bid: u16, is_sys: bool, gpa: u64, hdma: u64, sz: u64) {
-        // SAFETY: Valid C callback.
-        unsafe {
-            (self.ctrl_golden_promote_record)(self.ctx, bid, u32::from(is_sys), gpa, hdma, sz);
-        }
+    fn ctrl_golden_promote_record(
+        &mut self,
+        bid: u16,
+        is_sys: bool,
+        gpa: u64,
+        hdma: u64,
+        sz: u64,
+    ) -> Option<u64> {
+        let mut pf_pa: u64 = 0;
+        // SAFETY: Valid C callback and writable `pf_pa` pointer.
+        let rc = unsafe {
+            (self.ctrl_golden_promote_record)(
+                self.ctx,
+                bid,
+                u32::from(is_sys),
+                gpa,
+                hdma,
+                sz,
+                &raw mut pf_pa,
+            )
+        };
+        (rc == 0).then_some(pf_pa)
     }
     fn ctrl_golden_promote_abort(&mut self) {
         // SAFETY: Valid C callback.

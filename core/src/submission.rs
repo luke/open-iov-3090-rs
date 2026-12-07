@@ -487,6 +487,28 @@ impl FenceQueue {
         false
     }
 
+    /// Returns true if at least one pending fence slot is currently free.
+    pub fn has_free_slot(&self) -> (r: bool)
+        requires
+            self.wf(),
+        ensures
+            r <==> exists|j: int| 0 <= j < MAX_PENDING_FENCES && !self.slots@[j].active,
+    {
+        let mut i: usize = 0;
+        while i < MAX_PENDING_FENCES
+            invariant
+                0 <= i <= MAX_PENDING_FENCES,
+                forall|j: int| 0 <= j < i ==> self.slots@[j].active,
+            decreases MAX_PENDING_FENCES - i,
+        {
+            if !self.slots[i].active {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
+    }
+
     /// Reset all fence slots (used only on VM close/cold-reset).
     pub fn reset(&mut self)
         ensures

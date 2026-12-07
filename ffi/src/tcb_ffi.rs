@@ -191,6 +191,37 @@ pub unsafe extern "C" fn vgpu_release_is_quarantined(rel: *const VgpuReleaseFsm)
     u32::from(matches!(s.fsm.state, ReleaseState::Quarantined))
 }
 
+/// Returns `1` iff the VM reached `ReleaseState::SysUnpinned` and may restart
+/// for the **same** owner (reset / implicit driver reload / VFIO re-open).
+/// Never returns `1` when quarantined or partially torn down (Astra Round-2 #4).
+///
+/// # Safety
+/// `rel` must be initialized by [`vgpu_release_init`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_release_can_restart_same_owner(rel: *const VgpuReleaseFsm) -> u32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `rel_ref` validates null, alignment, and magic.
+    let Ok(s) = (unsafe { rel_ref(rel) }) else {
+        return 0;
+    };
+    u32::from(s.fsm.can_restart_same_owner())
+}
+
+/// Returns the numeric [`ReleaseState`] code (`0=Active .. 6=SysUnpinned, 7=Scrubbed, 8=Quarantined`).
+/// Returns `8` (`Quarantined`) if `rel` is null/invalid (fail-closed!).
+///
+/// # Safety
+/// `rel` must be initialized by [`vgpu_release_init`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_release_state(rel: *const VgpuReleaseFsm) -> u32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `rel_ref` validates null, alignment, and magic.
+    let Ok(s) = (unsafe { rel_ref(rel) }) else {
+        return 8;
+    };
+    s.fsm.state_code()
+}
+
 // ---------------------------------------------------------------------------
 // 2. Verus-verified Channel Publication & Ticketed Doorbell Commit FFI
 // ---------------------------------------------------------------------------
@@ -702,6 +733,20 @@ pub unsafe extern "C" fn vgpu_fence_queue_has_pending(q: *const VgpuFenceQueue) 
         return 1;
     };
     u32::from(s.q.has_pending())
+}
+
+/// Returns `1` if at least one pending fence slot is free, `0` if full or invalid.
+///
+/// # Safety
+/// `q` must be initialized by [`vgpu_fence_queue_init`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fence_queue_has_free_slot(q: *const VgpuFenceQueue) -> u32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `fq_ref` validates null, alignment, and magic.
+    let Ok(s) = (unsafe { fq_ref(q) }) else {
+        return 0;
+    };
+    u32::from(s.q.has_free_slot())
 }
 
 /// Returns `1` if `overflow_full` was triggered; clears `overflow_full` if `clear != 0`.

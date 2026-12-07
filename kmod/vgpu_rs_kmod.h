@@ -156,6 +156,8 @@ struct vgpu_rs_dev {
 	u64 bar1_vram_pd0_pa;      /* Legacy: GSP-RM PD0; ReBAR: host-only VRAM PD0[0..N-1] array */
 	u64 bar1_vram_pt_pool;     /* Host-only VRAM pool for BAR1 PD0/PT_SMALL/PT_BIG (Verus RM-reserved) */
 	u64 bar1_vram_pt_pool_size;/* 16 MiB in ReBAR mode, 2 MiB in legacy fallback */
+	u64 golden_vram_pa;        /* Host-only 6 MiB VRAM pool (3 x 2 MiB) for PF-owned golden capture (Astra R2 #11) */
+	u64 golden_vram_size;
 	u64 bar1_mmap_size;        /* 256 MiB (ReBAR) or 64 MiB (legacy) */
 	u32 bar1_pd0_slots;        /* 128 (ReBAR) or 32 (legacy) 2 MiB slots per VM */
 	u32 bar1_max_slots;        /* up to 24 (8 GiB ReBAR), 14 (4 GiB ReBAR), or 3 (legacy) */
@@ -170,8 +172,8 @@ struct vgpu_rs_dev {
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */
 u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
 void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
-void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
-			  void *buf, size_t len, bool write);
+int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
+			 void *buf, size_t len, bool write);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,

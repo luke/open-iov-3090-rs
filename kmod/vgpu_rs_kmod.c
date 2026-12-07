@@ -778,14 +778,20 @@ void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val)
 	kmod_mmio_write32(d, off, val);
 }
 
-void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
-			  void *buf, size_t len, bool write)
+int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
+			 void *buf, size_t len, bool write)
 {
 	u8 *p = buf;
 	size_t done = 0;
 
-	if (!d || !d->bar0_lo || !d->pramin_wc || !buf || len == 0)
-		return;
+	if (!d || !d->bar0_lo || !d->pramin_wc || !buf)
+		return -EINVAL;
+	if (len == 0)
+		return 0;
+	if (phys_fb_off + len < phys_fb_off)
+		return -EINVAL;
+	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
+		return -ERANGE;
 
 	/* Bound pramin_lock hold to at most 4 KiB per acquire so large copies
 	 * never disable host IRQs for extended durations (Astra #25).
@@ -805,10 +811,16 @@ void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+			u32 rd_win;
 			mb();
 			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
-			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			rd_win = readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
 			rmb();
+			if (rd_win != reg_val) {
+				d->pramin_win_valid = false;
+				spin_unlock_irqrestore(&d->pramin_lock, flags);
+				return -EIO;
+			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
 		}
@@ -864,6 +876,7 @@ void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		}
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
 	}
+	return 0;
 }
 
 /* Real physical VRAM zero-fill over PRAMIN WC window + hardware readback verification.
@@ -1536,6 +1549,22 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 				if (vgpu_rs_phys_vram_zero(d, d->bar1_vram_pt_pool, want_pool) != 0) {
 					pr_err("vgpu_rs: BAR1 VRAM PT pool (%llu MiB) scrub FAILED\n",
 					       want_pool >> 20);
+					rc = -EIO;
+					goto err_hw;
+				}
+			}
+			/* Reserve 6 MiB PF-only VRAM (3 x 2 MiB) for zero-guest-provenance
+			 * golden context capture OUTSIDE FbHeap (Astra Round-2 #11). */
+			if (usable_size >= (8ULL << 20)) {
+				u64 gpool = 6ULL << 20;
+				d->golden_vram_pa = usable_base + usable_size - gpool;
+				d->golden_vram_size = gpool;
+				usable_size -= gpool;
+				rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->golden_vram_pa, gpool);
+				if (rc != VGPU_OK)
+					goto err_hw;
+				if (vgpu_rs_phys_vram_zero(d, d->golden_vram_pa, gpool) != 0) {
+					pr_err("vgpu_rs: PF golden VRAM pool scrub FAILED\n");
 					rc = -EIO;
 					goto err_hw;
 				}

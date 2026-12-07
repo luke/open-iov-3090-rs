@@ -382,6 +382,16 @@ fn handle_run_virt_launch<O: CeScanOps>(
         while va_pg <= va_end {
             if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(va_pg) {
                 if !dst_sys {
+                    // Record EVERY resolved VRAM virtual destination page (even outside the
+                    // current PT bloom!) so no later pre-copy in the same batch can leapfrog
+                    // it (Astra Round-2 #8).
+                    if dst_pa < st.slice.size
+                        && let Some(h_pa) = st.slice.base.checked_add(dst_pa & !0xfffu64)
+                    {
+                        st.precopy_log.record_deferred(h_pa, 0x1000u64);
+                    } else {
+                        st.precopy_log.mark_barrier();
+                    }
                     let b = ops.test_bloom(dst_pa);
                     if (b & CE_BLOOM_PT) != 0 {
                         st.precopy_log.mark_barrier();
@@ -413,22 +423,26 @@ fn handle_run_virt_launch<O: CeScanOps>(
             }
             va_pg = va_pg.saturating_add(0x1000u64);
         }
-    } else if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(dst_va) {
-        if !dst_sys && (ops.test_bloom(dst_pa) & CE_BLOOM_PT) != 0 {
-            st.precopy_log.mark_barrier();
-            st.batch_dirty_full = true;
-            st.batch_sem_valid = false;
-            st.batch_touched_pt = true;
-            st.batch_unapplied_pt = true;
-        } else if st.fence_pending {
+    } else {
+        // Large virtual destination span (> 64 KiB): cannot enumerate every target
+        // page cheaply, so mark the pre-copy barrier unconditionally to prevent any
+        // subsequent pre-copy in this batch from leapfrogging it (Astra Round-2 #8).
+        st.precopy_log.mark_barrier();
+        if let Some((dst_pa, dst_sys)) = ops.walk_chan_va(dst_va) {
+            if !dst_sys && (ops.test_bloom(dst_pa) & CE_BLOOM_PT) != 0 {
+                st.batch_dirty_full = true;
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                st.batch_unapplied_pt = true;
+            } else if st.fence_pending {
+                record_2m_miss_slots(st, dst_va, dst_span, false);
+                st.batch_pre_copied = true;
+            }
+        } else {
             record_2m_miss_slots(st, dst_va, dst_span, false);
+            st.batch_dirty_full = true;
             st.batch_pre_copied = true;
         }
-    } else {
-        st.precopy_log.mark_barrier();
-        record_2m_miss_slots(st, dst_va, dst_span, false);
-        st.batch_dirty_full = true;
-        st.batch_pre_copied = true;
     }
 }
 
@@ -1198,5 +1212,127 @@ mod tests {
         new_sparse[0] = 0x08; // sparse
         new_sparse[8] = 0x02;
         assert!(!precopy_monotonic_valid(&old_zero, &new_sparse));
+
+        // 4. Astra R2 #8: replacing an existing valid word with a DIFFERENT valid word MUST
+        //    be rejected (deferred to hardware CE), while identical valid word + new valid word
+        //    over zero is allowed.
+        let mut old_valid = [0u8; 16];
+        old_valid[0] = 0x01;
+        old_valid[1] = 0x10;
+        let mut new_diff_valid = [0u8; 16];
+        new_diff_valid[0] = 0x01;
+        new_diff_valid[1] = 0x20; // different target PA!
+        new_diff_valid[8] = 0x01;
+        assert!(!precopy_monotonic_valid(&old_valid, &new_diff_valid));
+        let mut new_same_plus_fresh = old_valid;
+        new_same_plus_fresh[8] = 0x01;
+        assert!(precopy_monotonic_valid(&old_valid, &new_same_plus_fresh));
+
+        // 5. Astra R2 #8: virtual destination outside PT bloom MUST block a later pre-copy to
+        //    the same VRAM page, and a large-span (> 64 KiB) virtual destination MUST raise a
+        //    pre-copy barrier for all later ops in the batch.
+        {
+            struct VirtDstOps {
+                walk_pa: u64,
+                fill_calls: usize,
+            }
+            impl CeScanOps for VirtDstOps {
+                fn walk_chan_va(&mut self, _va: u64) -> Option<(u64, bool)> {
+                    Some((self.walk_pa, false)) // VRAM page, NOT in bloom
+                }
+                fn test_bloom(&mut self, _gpa: u64) -> u32 {
+                    0
+                }
+                fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                    Some(gpa)
+                }
+                fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+                    true
+                }
+                fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+                    true
+                }
+                fn stage_precopy_sys(&mut self, _g_src_pa: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_va(&mut self, _src_va: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_fill(
+                    &mut self,
+                    _kind: u8,
+                    _ca: u32,
+                    _cb: u32,
+                    _h_pa: u64,
+                    _len: usize,
+                ) -> bool {
+                    self.fill_calls += 1;
+                    true
+                }
+            }
+            let mut vops = VirtDstOps {
+                walk_pa: 0x0002_0000,
+                fill_calls: 0,
+            };
+            let mut st_v =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_v = [
+                // Virtual DST write (not in bloom!) resolving to VRAM 0x0002_0000
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0010_0000,
+                inc_hdr(4, 0x0418, 2),
+                16,
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 8) | 2, // SRC_VIRT, DST_VIRT
+                // Later physical REMAP fill to same VRAM 0x0002_0000 — MUST NOT pre-copy!
+                inc_hdr(4, 0x0700, 3),
+                0x0000_0001,
+                0x0000_0000,
+                remap_comp,
+                inc_hdr(4, 0x0418, 1),
+                2,
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0002_0000,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 13) | (1 << 10) | (1 << 8) | 2,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_v, &mut vops, &mut pb_v).ok);
+            assert_eq!(vops.fill_calls, 0);
+
+            // Large-span (> 64 KiB) virtual destination -> barrier blocks later pre-copy even to other page!
+            let mut vops_lg = VirtDstOps {
+                walk_pa: 0x0003_0000,
+                fill_calls: 0,
+            };
+            let mut st_lg =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_lg = [
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0020_0000,
+                inc_hdr(4, 0x0418, 2),
+                0x0002_0000, // 128 KiB > 64 KiB
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 8) | 2,
+                // Later physical REMAP fill to DIFFERENT VRAM page 0x0005_0000 — blocked by large-span barrier!
+                inc_hdr(4, 0x0700, 3),
+                0x0000_0001,
+                0x0000_0000,
+                remap_comp,
+                inc_hdr(4, 0x0418, 1),
+                2,
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0005_0000,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 13) | (1 << 10) | (1 << 8) | 2,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_lg, &mut vops_lg, &mut pb_lg).ok);
+            assert_eq!(vops_lg.fill_calls, 0);
+        }
     }
 }

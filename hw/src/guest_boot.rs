@@ -348,9 +348,10 @@ impl GuestBar0Model {
         }
     }
 
-    /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close).
+    /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close),
+    /// preserving the guest-visible identity profile selected at construction.
     pub fn reset(&mut self) {
-        *self = Self::new(self.fb_bytes);
+        *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
     }
 
     /// Returns the current `PBUS_BAR0_WINDOW` (`0x1700`) value.

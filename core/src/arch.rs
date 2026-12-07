@@ -21,6 +21,8 @@ use vstd::prelude::*;
 use crate::allowlist::{spec_classify_alloc_class, spec_engine_runlist_allowed};
 use crate::allowlist::{Action, classify_alloc_class, engine_runlist_allowed};
 use crate::ce_precopy::{is_ce_class, shadow_launch_dma_valid};
+#[cfg(verus_keep_ghost)]
+use crate::rpc_med::spec_classify_alloc_class as spec_classify_alloc_kind;
 use crate::rpc_med::{
     AllocClassKind, classify_alloc_class as classify_alloc_kind, shadow_chan_child_allowed,
 };
@@ -120,10 +122,129 @@ pub struct ProfileCaps {
     pub supports_rebar_bar1: bool,
 }
 
+/// Spec decoding of a wire/FFI `profile_id` into a validated [`SupportedProfile`].
+pub open spec fn spec_profile_from_id(id: u32) -> Option<SupportedProfile> {
+    if id == VGPU_PROFILE_GA102_RTX3090 {
+        Some(SupportedProfile::Ga102Rtx3090)
+    } else {
+        None
+    }
+}
+
+/// Spec for profile-gated Copy Engine class check.
+pub open spec fn spec_profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> bool {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            ((cls16 & 0xffu32) == 0xb5u32) && cls16 >= 0xc0b5u32 && cls16 <= 0xc9b5u32
+        }
+        None => false,
+    }
+}
+
+/// Spec for profile-gated strict `GSP_RM_ALLOC` allowlist decision.
+pub open spec fn spec_profile_allowlist_alloc_class(
+    profile: Option<SupportedProfile>,
+    class_id: u32,
+) -> Action {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => spec_classify_alloc_class(class_id),
+        None => Action::Deny,
+    }
+}
+
+/// Spec for profile-gated `GSP_RM_ALLOC` mediation routing kind.
+pub open spec fn spec_profile_alloc_kind(
+    profile: Option<SupportedProfile>,
+    hcls: u32,
+) -> Option<AllocClassKind> {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => Some(spec_classify_alloc_kind(hcls)),
+        None => None,
+    }
+}
+
+/// Spec for profile-gated shadowed physical-CE child allocation allowlist.
+pub open spec fn spec_profile_shadow_chan_child_allowed(
+    profile: Option<SupportedProfile>,
+    hcls: u32,
+) -> bool {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            (((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xc9b5u32)
+                || hcls == 0x0005u32
+                || hcls == 0x0078u32
+                || hcls == 0x0079u32
+                || hcls == 0x007eu32
+                || hcls == 0x5080u32
+                || hcls == 0x83deu32
+                || hcls == 0xc076u32
+        }
+        None => false,
+    }
+}
+
+/// Spec for profile-gated per-engine hardware runlist allowlist.
+pub open spec fn spec_profile_engine_runlist_allowed(
+    profile: Option<SupportedProfile>,
+    req_runlist: u32,
+    has_work_token: bool,
+    is_ce: bool,
+    has_gr: bool,
+    is_nvdec: bool,
+    is_nvenc: bool,
+) -> bool {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => spec_engine_runlist_allowed(
+            req_runlist,
+            has_work_token,
+            is_ce,
+            has_gr,
+            is_nvdec,
+            is_nvenc,
+        ),
+        None => false,
+    }
+}
+
+/// Spec for profile-gated GPU VA domain check.
+pub open spec fn spec_profile_va_range_in_domain(
+    profile: Option<SupportedProfile>,
+    va_lo: u64,
+    va_hi: u64,
+) -> bool {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            va_lo < GA102_VA_DOMAIN_LIMIT && va_hi < GA102_VA_DOMAIN_LIMIT && va_hi >= va_lo
+        }
+        None => false,
+    }
+}
+
+/// Spec for profile-gated shadow `LAUNCH_DMA` bitfield validator.
+pub open spec fn spec_profile_shadow_launch_dma_valid(
+    profile: Option<SupportedProfile>,
+    val: u32,
+) -> bool {
+    match profile {
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            (val & 3u32) <= 2u32
+                && ((val >> 3u32) & 3u32) <= 2u32
+                && ((val >> 5u32) & 3u32) <= 2u32
+                && (val & 0xf1f0_0000u32) == 0u32
+                && (((val >> 19u32) & 1u32) == 0u32
+                    || (((val >> 14u32) & 0xfu32) <= 7u32
+                        || (((val >> 14u32) & 0xfu32) >= 10u32
+                            && ((val >> 14u32) & 0xfu32) <= 12u32)))
+        }
+        None => false,
+    }
+}
+
 /// Decode a wire/FFI `profile_id` into a validated [`SupportedProfile`].
 /// Any unknown or zero ID fails closed to `None`.
 pub fn profile_from_id(id: u32) -> (r: Option<SupportedProfile>)
     ensures
+        r == spec_profile_from_id(id),
         (id == VGPU_PROFILE_GA102_RTX3090) <==> matches!(r, Some(SupportedProfile::Ga102Rtx3090)),
         (id != VGPU_PROFILE_GA102_RTX3090) <==> r.is_none(),
         (id == VGPU_PROFILE_NONE) ==> r.is_none(),
@@ -181,6 +302,7 @@ pub fn profile_caps(p: SupportedProfile) -> (c: ProfileCaps)
 /// fail-closed for unsupported profiles).
 pub fn profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> (r: bool)
     ensures
+        r == spec_profile_is_ce_class(profile, cls16),
         profile.is_none() ==> !r,
         matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
             r == (((cls16 & 0xffu32) == 0xb5u32) && cls16 >= 0xc0b5u32 && cls16 <= 0xc9b5u32)
@@ -196,6 +318,7 @@ pub fn profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> (r:
 /// parity on GA102, unconditional `Action::Deny` for unsupported profiles).
 pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id: u32) -> (r: Action)
     ensures
+        r == spec_profile_allowlist_alloc_class(profile, class_id),
         profile.is_none() ==> (r == Action::Deny),
         matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
             r == spec_classify_alloc_class(class_id)
@@ -215,8 +338,11 @@ pub fn profile_classify_alloc_kind(
     hcls: u32,
 ) -> (r: Option<AllocClassKind>)
     ensures
+        r == spec_profile_alloc_kind(profile, hcls),
         profile.is_none() ==> r.is_none(),
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> r.is_some(),
+        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
+            r == Some(spec_classify_alloc_kind(hcls))
+        ),
 {
     match profile {
         Some(SupportedProfile::Ga102Rtx3090) => Some(classify_alloc_kind(hcls)),
@@ -228,6 +354,7 @@ pub fn profile_classify_alloc_kind(
 /// parity on GA102, fail-closed for unsupported profiles).
 pub fn profile_shadow_chan_child_allowed(profile: Option<SupportedProfile>, hcls: u32) -> (ok: bool)
     ensures
+        ok == spec_profile_shadow_chan_child_allowed(profile, hcls),
         profile.is_none() ==> !ok,
         matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
             ok == (
@@ -261,6 +388,15 @@ pub fn profile_engine_runlist_allowed(
     is_nvenc: bool,
 ) -> (r: bool)
     ensures
+        r == spec_profile_engine_runlist_allowed(
+            profile,
+            req_runlist,
+            has_work_token,
+            is_ce,
+            has_gr,
+            is_nvdec,
+            is_nvenc,
+        ),
         profile.is_none() ==> !r,
         matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
             r == spec_engine_runlist_allowed(
@@ -295,6 +431,7 @@ pub fn profile_va_range_in_domain(
     va_hi: u64,
 ) -> (ok: bool)
     ensures
+        ok == spec_profile_va_range_in_domain(profile, va_lo, va_hi),
         profile.is_none() ==> !ok,
         matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
             ok == (va_lo < GA102_VA_DOMAIN_LIMIT && va_hi < GA102_VA_DOMAIN_LIMIT && va_hi >= va_lo)
@@ -312,6 +449,7 @@ pub fn profile_va_range_in_domain(
 /// `clc7b5.h` rules; fail-closed for unsupported profiles).
 pub fn profile_shadow_launch_dma_valid(profile: Option<SupportedProfile>, val: u32) -> (ok: bool)
     ensures
+        ok == spec_profile_shadow_launch_dma_valid(profile, val),
         profile.is_none() ==> !ok,
         matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
             ok == (
@@ -332,14 +470,42 @@ pub fn profile_shadow_launch_dma_valid(profile: Option<SupportedProfile>, val: u
     }
 }
 
-/// Theorem: `VGPU_PROFILE_NONE` (and every unknown wire ID) decodes to `None`,
-/// which NEVER authorizes any CE class, alloc class, shadow child, runlist,
-/// VA range, or `LAUNCH_DMA` word.
-proof fn theorem_unsupported_profile_never_authorizes(id: u32)
+/// Composition theorem: `VGPU_PROFILE_NONE` and every unknown wire `id` decode
+/// via `spec_profile_from_id` to `None`, which NEVER authorizes ANY CE class,
+/// ALLOC allowlist entry, ALLOC routing kind, shadow child class, hardware
+/// runlist, GPU VA domain, or shadow `LAUNCH_DMA` word.
+proof fn theorem_unsupported_profile_never_authorizes(
+    id: u32,
+    cls: u32,
+    req_runlist: u32,
+    has_work_token: bool,
+    is_ce: bool,
+    has_gr: bool,
+    is_nvdec: bool,
+    is_nvenc: bool,
+    va_lo: u64,
+    va_hi: u64,
+    launch_dma: u32,
+)
     requires
         id != VGPU_PROFILE_GA102_RTX3090,
     ensures
-        id == VGPU_PROFILE_NONE || id > VGPU_PROFILE_GA102_RTX3090,
+        spec_profile_from_id(id).is_none(),
+        !spec_profile_is_ce_class(spec_profile_from_id(id), cls),
+        spec_profile_allowlist_alloc_class(spec_profile_from_id(id), cls) == Action::Deny,
+        spec_profile_alloc_kind(spec_profile_from_id(id), cls).is_none(),
+        !spec_profile_shadow_chan_child_allowed(spec_profile_from_id(id), cls),
+        !spec_profile_engine_runlist_allowed(
+            spec_profile_from_id(id),
+            req_runlist,
+            has_work_token,
+            is_ce,
+            has_gr,
+            is_nvdec,
+            is_nvenc,
+        ),
+        !spec_profile_va_range_in_domain(spec_profile_from_id(id), va_lo, va_hi),
+        !spec_profile_shadow_launch_dma_valid(spec_profile_from_id(id), launch_dma),
 {
 }
 

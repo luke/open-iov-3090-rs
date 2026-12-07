@@ -1973,9 +1973,11 @@ fn prove_pci_candidate_and_chip_detect_v1() {
             assert_eq!(probe.pci_device, 0x2204);
             assert_eq!(probe.boot0_state, VGPU_REG_STATE_VALID);
             assert_eq!(probe.boot42_state, VGPU_REG_STATE_VALID);
-            // Bit 29 of BOOT_42 must be 0 and both registers must agree on 0x172.
-            assert_eq!((probe.boot0_raw >> 20) & 0x1ff, 0x172);
-            assert_eq!((probe.boot42_raw >> 20) & 0x3ff, 0x172);
+            // Both full 10-bit codes (BOOT_0 [28:20] + bit 8 MSB, BOOT_42 [29:20]) must equal 0x172.
+            let boot0_10b = ((probe.boot0_raw >> 20) & 0x1ff) | (((probe.boot0_raw >> 8) & 1) << 9);
+            let boot42_10b = (probe.boot42_raw >> 20) & 0x3ff;
+            assert_eq!(boot0_10b, 0x172);
+            assert_eq!(boot42_10b, 0x172);
             assert_eq!(info.reg_vf_doorbell, 0x00bb_0090);
             assert_eq!(info.reg_mmu_inv_trigger, 0x00b8_30b0);
             assert_eq!(info.gpu_va_bits, 49);

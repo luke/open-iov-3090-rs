@@ -14,7 +14,7 @@
 use vgpu_core::arch::{BootProtocol, GpuSeries, MmuFormat, RpcAbiVersion, SupportedProfile};
 use vgpu_hw::chip::{
     ChipId, FirmwareManifestId, GA102_DESCRIPTOR, GA102_FW_MANIFEST, GA102_GUEST_IDENTITY,
-    GA102_REG_MAP, MeasuredPfResources, chip_from_arch_impl, chip_series,
+    GA102_REG_MAP, GuestIdentityProfile, MeasuredPfResources, chip_from_arch_impl, chip_series,
     firmware_manifest_for_id, unsupported_chip_descriptor,
 };
 use vgpu_hw::ga102::{GA102_PMC_BOOT_0, GA102_PMC_BOOT_42};
@@ -117,4 +117,27 @@ fn ga102_descriptor_guest_identity_and_fsm_match_b8e7397_baseline() {
         usable_fb_bytes: 24 << 30,
     };
     assert_eq!(pf_res.negotiated_bar1_len, 8 << 30);
+}
+
+#[test]
+fn guest_bar0_reset_preserves_custom_identity() {
+    let custom_id = GuestIdentityProfile {
+        pci_vendor: 0x10de,
+        pci_device: 0x2b85,
+        pci_subsys_vendor: 0x10de,
+        pci_subsys_device: 0x2040,
+        pci_rev: 0xa1,
+        bar0_pmc_boot_0: 0x1b20_00a1,
+        bar0_pmc_boot_42: 0x1b2a_1000,
+    };
+    assert_ne!(custom_id.bar0_pmc_boot_0, GA102_PMC_BOOT_0);
+    assert_ne!(custom_id.bar0_pmc_boot_42, GA102_PMC_BOOT_42);
+
+    let mut model = GuestBar0Model::new_with_identity(4u64 << 30, custom_id);
+    assert_eq!(model.mmio_read32_opt(REG_PMC_BOOT_0, 0), Some(custom_id.bar0_pmc_boot_0));
+    assert_eq!(model.mmio_read32_opt(REG_PMC_BOOT_42, 0), Some(custom_id.bar0_pmc_boot_42));
+
+    model.reset();
+    assert_eq!(model.mmio_read32_opt(REG_PMC_BOOT_0, 0), Some(custom_id.bar0_pmc_boot_0));
+    assert_eq!(model.mmio_read32_opt(REG_PMC_BOOT_42, 0), Some(custom_id.bar0_pmc_boot_42));
 }

@@ -819,8 +819,16 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(info.guest_pci_subsys_device, 0x4044);
     assert_eq!(info.guest_pci_rev, 0xa1);
 
-    // Bit-29 difference in BOOT_42, unread, failed/PRI, and GB202 mismatch MUST fail closed with profile_id == 0!
+    // Bit-8 difference in BOOT_0, bit-29 difference in BOOT_42, unread, failed/PRI,
+    // and GB202 mismatch MUST fail closed with profile_id == 0!
     for &(probe, expect_rc) in &[
+        (
+            VgpuChipProbeV1 {
+                boot0_raw: GA102_PMC_BOOT_0 | (1u32 << 8),
+                ..good
+            },
+            VGPU_ERR_UNSUPPORTED,
+        ),
         (
             VgpuChipProbeV1 {
                 boot42_raw: 0x172a_1000 | (1u32 << 29),

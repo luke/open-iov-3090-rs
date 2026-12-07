@@ -53,9 +53,7 @@ MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 G
 
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
-#define REG_PBUS_BAR0_WINDOW_D  0x00001700u
-#define REG_PRAMIN_BASE_D       0x00700000u
-#define REG_PRAMIN_SIZE_D       0x00100000u
+#define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
 
 static struct vgpu_rs_dev *g_dev;
 
@@ -273,11 +271,16 @@ static int queue_init(struct pci_dev *pdev, struct dma_chunk *q)
 
 static void __iomem *kmod_bar0_ptr(struct vgpu_rs_dev *d, u32 off)
 {
-	u32 bar0_lim = d && d->chip_detected ? d->chip.bar0_min_size : 0x01000000u;
-	u32 pramin_base = d && d->chip_detected ? d->chip.reg_pramin_base : REG_PRAMIN_BASE_D;
-	u32 pramin_size = d && d->chip_detected ? d->chip.pramin_size : REG_PRAMIN_SIZE_D;
+	u32 bar0_lim;
+	u32 pramin_base;
+	u32 pramin_size;
 
-	if (!d || off >= bar0_lim)
+	if (!d || !d->chip_detected)
+		return NULL;
+	bar0_lim = d->chip.bar0_min_size;
+	pramin_base = d->chip.reg_pramin_base;
+	pramin_size = d->chip.pramin_size;
+	if (off >= bar0_lim)
 		return NULL;
 	if (off < pramin_base)
 		return d->bar0_lo ? d->bar0_lo + off : NULL;
@@ -783,7 +786,7 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 	u8 *p = buf;
 	size_t done = 0;
 
-	if (!d || !d->bar0_lo || !d->pramin_wc || !buf)
+	if (!d || !d->chip_detected || !d->bar0_lo || !d->pramin_wc || !buf)
 		return -EINVAL;
 	if (len == 0)
 		return 0;
@@ -810,7 +813,7 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
-			u32 win_reg = d->chip_detected ? d->chip.reg_pbus_bar0_window : REG_PBUS_BAR0_WINDOW_D;
+			u32 win_reg = d->chip.reg_pbus_bar0_window;
 			u32 rd_win;
 			mb();
 			writel(reg_val, d->bar0_lo + win_reg);
@@ -886,7 +889,7 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	u64 done = 0;
 	u32 first_dw = 0xdeadbeefu, last_dw = 0xdeadbeefu;
 
-	if (!d || !d->bar0_lo || !d->pramin_wc || len == 0 ||
+	if (!d || !d->chip_detected || !d->bar0_lo || !d->pramin_wc || len == 0 ||
 	    (phys_fb_off & 3u) || (len & 3u))
 		return -EINVAL;
 	if (phys_fb_off + len < phys_fb_off)
@@ -908,7 +911,7 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		t_chunk = ktime_get_ns();
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
-			u32 win_reg = d->chip_detected ? d->chip.reg_pbus_bar0_window : REG_PBUS_BAR0_WINDOW_D;
+			u32 win_reg = d->chip.reg_pbus_bar0_window;
 			mb();
 			writel(reg_val, d->bar0_lo + win_reg);
 			(void)readl(d->bar0_lo + win_reg);
@@ -1811,53 +1814,51 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	struct vgpu_chip_info_v1 cinfo;
 	struct vgpu_chip_fw_paths_v1 fw_paths;
 	struct vgpu_wpr_layout wpr;
+	void __iomem *id_map = NULL;
+	resource_size_t bar0_phys = 0;
 	resource_size_t bar0_len = 0;
 	uint32_t boot0 = 0;
 	uint32_t fb_mb, lmr, gfw, dbg, gsp_fuse, sec2_fuse;
 	uint64_t fb_bytes;
 	int rc;
 
-	vgpu_rs_try_rebar_bar1(d->pdev);
-
+	/* PR #5: Temporarily enable memory decoding and map ONLY the 4 KiB
+	 * BAR0 identity page to read BOOT_0 + BOOT_42, then immediately
+	 * unmap, release, and disable BEFORE any BAR1 ReBAR resize, permanent
+	 * BAR0 mapping, DMA mask setup, bus mastering, or firmware loads. */
+	bar0_len = pci_resource_len(d->pdev, 0);
+	if (bar0_len < VGPU_BAR0_ID_PROBE_LEN) {
+		pr_err("vgpu_rs: %s BAR0 length 0x%llx too small for identity probe\n",
+		       pci_name(d->pdev), (u64)bar0_len);
+		return -EINVAL;
+	}
 	rc = pci_enable_device(d->pdev);
 	if (rc)
 		return rc;
-	d->dev_enabled = true;
-
-	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0");
-	if (rc)
+	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0_id");
+	if (rc) {
+		pci_disable_device(d->pdev);
 		return rc;
-	d->region_req = true;
-
-	{
-		resource_size_t bar0_phys = pci_resource_start(d->pdev, 0);
-		bar0_len = pci_resource_len(d->pdev, 0);
-
-		if (bar0_len < 0x01000000u) {
-			pr_err("vgpu_rs: unexpected BAR0 length 0x%llx\n", (u64)bar0_len);
-			return -EINVAL;
-		}
-		d->bar0_lo = ioremap(bar0_phys, REG_PRAMIN_BASE_D);
-		d->pramin_wc = ioremap_wc(bar0_phys + REG_PRAMIN_BASE_D, REG_PRAMIN_SIZE_D);
-		if (!d->pramin_wc)
-			d->pramin_wc = ioremap(bar0_phys + REG_PRAMIN_BASE_D, REG_PRAMIN_SIZE_D);
-		d->bar0_hi = ioremap(bar0_phys + REG_PRAMIN_BASE_D + REG_PRAMIN_SIZE_D,
-				     bar0_len - (REG_PRAMIN_BASE_D + REG_PRAMIN_SIZE_D));
-		if (!d->bar0_lo || !d->pramin_wc || !d->bar0_hi)
-			return -ENOMEM;
 	}
-
-	/* PR #5: Validate silicon identity (BOOT_0 + BOOT_42) via Rust BEFORE
-	 * any MMIO writes, bus mastering, DMA mask setup, or firmware loads. */
+	id_map = ioremap(pci_resource_start(d->pdev, 0), VGPU_BAR0_ID_PROBE_LEN);
+	if (!id_map) {
+		pci_release_region(d->pdev, 0);
+		pci_disable_device(d->pdev);
+		return -ENOMEM;
+	}
 	memset(&cprobe, 0, sizeof(cprobe));
 	memset(&cinfo, 0, sizeof(cinfo));
 	memset(&fw_paths, 0, sizeof(fw_paths));
 	cprobe.pci_vendor = d->pdev->vendor;
 	cprobe.pci_device = d->pdev->device;
 	cprobe.boot0_state = VGPU_REG_STATE_VALID;
-	cprobe.boot0_raw = kmod_mmio_read32(d, REG_PMC_BOOT_0_PROBE);
+	cprobe.boot0_raw = ioread32(id_map + REG_PMC_BOOT_0_PROBE);
 	cprobe.boot42_state = VGPU_REG_STATE_VALID;
-	cprobe.boot42_raw = kmod_mmio_read32(d, REG_PMC_BOOT_42_PROBE);
+	cprobe.boot42_raw = ioread32(id_map + REG_PMC_BOOT_42_PROBE);
+	iounmap(id_map);
+	pci_release_region(d->pdev, 0);
+	pci_disable_device(d->pdev);
+
 	rc = vgpu_chip_detect_v1(&cprobe, &cinfo);
 	if (rc != VGPU_OK || cinfo.profile_id == VGPU_PROFILE_NONE) {
 		pr_err("vgpu_rs: %s silicon identity rejected (pci=%04x:%04x boot0=0x%08x boot42=0x%08x rc=%d)\n",
@@ -1865,9 +1866,17 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		       cprobe.boot0_raw, cprobe.boot42_raw, rc);
 		return rc != VGPU_OK ? rc : -EOPNOTSUPP;
 	}
-	if (bar0_len < cinfo.bar0_min_size) {
-		pr_err("vgpu_rs: %s BAR0 length 0x%llx < required 0x%x\n",
-		       pci_name(d->pdev), (u64)bar0_len, cinfo.bar0_min_size);
+	if (bar0_len < cinfo.bar0_min_size ||
+	    cinfo.reg_pramin_base < 4u ||
+	    cinfo.pramin_size < 0x100000u ||
+	    cinfo.reg_pbus_bar0_window > cinfo.reg_pramin_base - 4u ||
+	    cinfo.reg_pramin_base >= cinfo.bar0_min_size ||
+	    cinfo.pramin_size >= cinfo.bar0_min_size - cinfo.reg_pramin_base ||
+	    cinfo.reg_pramin_base >= bar0_len ||
+	    cinfo.pramin_size >= bar0_len - cinfo.reg_pramin_base) {
+		pr_err("vgpu_rs: %s BAR0 length 0x%llx incompatible with descriptor (min=0x%x pramin=0x%x+0x%x)\n",
+		       pci_name(d->pdev), (u64)bar0_len, cinfo.bar0_min_size,
+		       cinfo.reg_pramin_base, cinfo.pramin_size);
 		return -EINVAL;
 	}
 	rc = vgpu_chip_fw_paths_v1(cinfo.fw_manifest_id, &fw_paths);
@@ -1879,6 +1888,40 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	/* Publish validated static chip descriptor once after detection succeeds. */
 	d->chip = cinfo;
 	d->chip_detected = true;
+
+	/* Only an accepted descriptor with ReBAR support advances to BAR1 resize. */
+	if (d->chip.supports_rebar_bar1)
+		vgpu_rs_try_rebar_bar1(d->pdev);
+
+	rc = pci_enable_device(d->pdev);
+	if (rc)
+		return rc;
+	d->dev_enabled = true;
+
+	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0");
+	if (rc)
+		return rc;
+	d->region_req = true;
+
+	bar0_phys = pci_resource_start(d->pdev, 0);
+	bar0_len = pci_resource_len(d->pdev, 0);
+	if (bar0_len < d->chip.bar0_min_size ||
+	    d->chip.reg_pramin_base >= bar0_len ||
+	    d->chip.pramin_size >= bar0_len - d->chip.reg_pramin_base) {
+		pr_err("vgpu_rs: %s unexpected post-ReBAR BAR0 length 0x%llx\n",
+		       pci_name(d->pdev), (u64)bar0_len);
+		return -EINVAL;
+	}
+	d->bar0_lo = ioremap(bar0_phys, d->chip.reg_pramin_base);
+	d->pramin_wc = ioremap_wc(bar0_phys + d->chip.reg_pramin_base,
+				  d->chip.pramin_size);
+	if (!d->pramin_wc)
+		d->pramin_wc = ioremap(bar0_phys + d->chip.reg_pramin_base,
+				       d->chip.pramin_size);
+	d->bar0_hi = ioremap(bar0_phys + d->chip.reg_pramin_base + d->chip.pramin_size,
+			     bar0_len - (d->chip.reg_pramin_base + d->chip.pramin_size));
+	if (!d->bar0_lo || !d->pramin_wc || !d->bar0_hi)
+		return -ENOMEM;
 
 	/* Constrain IOMMU IOVAs to profile dma_mask_bits (40 bits on GA102): fits
 	 * inside every 40-bit (GP_BASE/PB/RAMIN) and 47-bit (GMMU V2 SYS_MEM)

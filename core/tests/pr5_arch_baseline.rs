@@ -77,26 +77,41 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
         assert!(!profile_shadow_chan_child_allowed(None, cls));
     }
 
-    // Explicit b8e7397 GA102 CE & channel pins (must NOT narrow or widen silently).
+    // Independent explicit b8e7397 GA102 reference table (not derived from live functions).
+    for &(cls, expect_kind) in &[
+        (0xc670u32, AllocClassKind::DisplaylessReject),
+        (0xc67du32, AllocClassKind::DisplaylessReject),
+        (0xc372u32, AllocClassKind::DisplaylessReject),
+        (0x0000u32, AllocClassKind::Root),
+        (0x0080u32, AllocClassKind::Device),
+        (0xa06cu32, AllocClassKind::Tsg),
+        (0xc56fu32, AllocClassKind::Channel),
+        (0xc46fu32, AllocClassKind::Channel),
+        (0xc36fu32, AllocClassKind::Channel),
+        (0xc76fu32, AllocClassKind::DeniedChannel),
+        (0xc86fu32, AllocClassKind::DeniedChannel),
+        (0xc96fu32, AllocClassKind::DeniedChannel),
+        (0x0005u32, AllocClassKind::Event),
+        (0x0079u32, AllocClassKind::Event),
+        (0xc574u32, AllocClassKind::ReturnClient),
+        (0xc797u32, AllocClassKind::EngineGr),
+        (0xc7c0u32, AllocClassKind::EngineGr),
+        (0xc0b5u32, AllocClassKind::EngineCe),
+        (0xc6b5u32, AllocClassKind::EngineCe),
+        (0xc7b5u32, AllocClassKind::EngineCe),
+        (0xc8b5u32, AllocClassKind::EngineCe),
+        (0xc9b5u32, AllocClassKind::EngineCe),
+        (0xcab5u32, AllocClassKind::Other),
+        (0xc7b0u32, AllocClassKind::EngineNvdec),
+        (0xc7b7u32, AllocClassKind::EngineNvenc),
+        (0xbeefu32, AllocClassKind::Other),
+    ] {
+        assert_eq!(profile_classify_alloc_kind(ga102, cls), Some(expect_kind));
+        assert_eq!(profile_classify_alloc_kind(None, cls), None);
+    }
     assert!(profile_is_ce_class(ga102, 0xc0b5));
-    assert!(profile_is_ce_class(ga102, 0xc5b5));
-    assert!(profile_is_ce_class(ga102, 0xc6b5));
-    assert!(profile_is_ce_class(ga102, 0xc7b5));
-    assert!(profile_is_ce_class(ga102, 0xc8b5));
     assert!(profile_is_ce_class(ga102, 0xc9b5));
     assert!(!profile_is_ce_class(ga102, 0xcab5));
-    assert_eq!(
-        profile_classify_alloc_kind(ga102, 0xc56f),
-        Some(AllocClassKind::Channel)
-    );
-    assert_eq!(
-        profile_classify_alloc_kind(ga102, 0xc86f),
-        Some(AllocClassKind::DeniedChannel)
-    );
-    assert_eq!(
-        profile_classify_alloc_kind(ga102, 0xc96f),
-        Some(AllocClassKind::DeniedChannel)
-    );
 
     // Exhaustive runlist parity (0..=15 x all 32 boolean flag combinations).
     for rl in 0u32..=15u32 {

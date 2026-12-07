@@ -10,9 +10,11 @@
 //!   `Some(SupportedProfile::Ga102Rtx3090)` in PR #5; all other 20xx/30xx/
 //!   40xx/50xx/60xx cards resolve to `profile: None` and fail closed BEFORE
 //!   driver unbind, BAR1 resize, MMIO writes, bus mastering, or firmware loads.
-//! - `NV_PMC_BOOT_0` (`[28:20]`, 9-bit) and `NV_PMC_BOOT_42` (`[29:24]` arch +
-//!   `[23:20]` impl = full 10-bit, matching Linux `nova-core`) have separate
-//!   decoders so bit 29 is never dropped and contradictory identity fails closed.
+//! - `NV_PMC_BOOT_0` (`[28:20]` + bit 8 `ARCHITECTURE_1` as MSB = full 10-bit,
+//!   matching Linux `nova-core/gpu/regs.rs`) and `NV_PMC_BOOT_42` (`[29:24]`
+//!   arch + `[23:20]` impl = full 10-bit) have separate decoders so neither
+//!   bit 8 of `BOOT_0` nor bit 29 of `BOOT_42` is ever dropped and
+//!   contradictory identity fails closed.
 //! - Static descriptor data (`ChipDescriptor`) is separated from measured
 //!   runtime PF resources (`MeasuredPfResources`, e.g. negotiated BAR1 length).
 
@@ -51,12 +53,16 @@ pub enum RegReadState {
     Valid(u32),
 }
 
-/// Decoded legacy `NV_PMC_BOOT_0` (`0x0000`) fields.
+/// Decoded legacy `NV_PMC_BOOT_0` (`0x0000`) fields matching Linux `nova-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Boot0Decoded {
     pub raw: u32,
     /// Legacy 9-bit `PMC_BOOT_0[28:20]` arch/impl code (`0x172` on GA102).
     pub arch_impl_9b: u16,
+    /// Full 10-bit `PMC_BOOT_0` arch/impl code combining legacy `[28:20]` with
+    /// bit 8 (`ARCHITECTURE_1`) as the MSB:
+    /// `((raw >> 20) & 0x1ff) | (((raw >> 8) & 1) << 9)`.
+    pub arch_impl_10b: u16,
     /// Major silicon revision `PMC_BOOT_0[7:4]`.
     pub major_rev: u8,
     /// Minor silicon revision `PMC_BOOT_0[3:0]`.
@@ -90,15 +96,19 @@ pub const fn is_invalid_identity_reg(raw: u32) -> bool {
     raw == 0u32 || raw == u32::MAX || is_pri_error(raw)
 }
 
-/// Decode `NV_PMC_BOOT_0` (`0x0000`) into its 9-bit arch/impl and revision fields.
+/// Decode `NV_PMC_BOOT_0` (`0x0000`) into its legacy 9-bit, full 10-bit
+/// (with bit 8 `ARCHITECTURE_1` as MSB), and revision fields.
 #[must_use]
 pub const fn decode_pmc_boot_0(raw: u32) -> Boot0Decoded {
     let arch_impl_9b = ((raw >> PMC_BOOT_0_ARCH_IMPL_SHIFT) & PMC_BOOT_0_ARCH_IMPL_MASK) as u16;
+    let arch_1_msb = (((raw >> 8) & 1) << 9) as u16;
+    let arch_impl_10b = arch_impl_9b | arch_1_msb;
     let major_rev = ((raw >> 4) & 0xf) as u8;
     let minor_rev = (raw & 0xf) as u8;
     Boot0Decoded {
         raw,
         arch_impl_9b,
+        arch_impl_10b,
         major_rev,
         minor_rev,
     }
@@ -439,7 +449,8 @@ pub enum ChipDetectError {
 /// Fails closed on:
 /// - Any PCI ID outside the enabled candidate set (`10de:2204` in PR #5)
 /// - Any unread, failed, zero, all-ones, or PRI-sentinel identity register
-/// - Contradictory `BOOT_0[28:20]` vs full 10-bit `BOOT_42[29:20]` (including bit 29)
+/// - Contradictory full 10-bit `BOOT_0` (`[28:20]` + bit 8 MSB) vs full 10-bit
+///   `BOOT_42[29:20]` (including bit 8 of `BOOT_0` and bit 29 of `BOOT_42`)
 /// - Valid PCI ID paired with non-GA102 silicon (e.g. GB202, AD102, GA104, TU102)
 pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectError> {
     if !pci_is_supported_candidate(input.pci_vendor, input.pci_device) {
@@ -471,14 +482,14 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
     let b0 = decode_pmc_boot_0(raw_boot0);
     let b42 = decode_pmc_boot_42(raw_boot42);
 
-    // Contradictory identity evidence MUST fail closed (note: `b42.arch_impl_10b`
-    // includes bit 29, so a flipped bit 29 never aliases a 9-bit `b0.arch_impl_9b`).
-    if b42.arch_impl_10b != b0.arch_impl_9b {
+    // Contradictory identity evidence MUST fail closed using BOTH full 10-bit
+    // codes (`BOOT_0` bit 8 MSB + `[28:20]` vs `BOOT_42[29:20]`).
+    if b42.arch_impl_10b != b0.arch_impl_10b {
         return Err(ChipDetectError::ContradictoryIdentity);
     }
 
     let chip_id = chip_from_arch_impl(b42.arch_impl_10b);
-    if u32::from(b0.arch_impl_9b) != GA102_ARCH_IMPL || chip_id != ChipId::Ga102 {
+    if u32::from(b0.arch_impl_10b) != GA102_ARCH_IMPL || chip_id != ChipId::Ga102 {
         return Err(ChipDetectError::UnsupportedSilicon(chip_id));
     }
 
@@ -495,76 +506,6 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
     })
 }
 
-/// Abstract host probe operations used to test the exact early-admission
-/// ordering invariant in userspace (`pci_candidate` -> `power_lock`/`unbind` ->
-/// `rebar` -> `enable/map_bar0` -> `read BOOT_0/BOOT_42` -> `detect_chip` ->
-/// `clean_check` -> `set_master` -> `request_firmware`).
-pub trait ProbeLifecycleOps {
-    fn pci_vendor_device(&self) -> (u16, u16);
-    fn power_lock(&mut self);
-    fn release_bound_driver(&mut self);
-    fn try_rebar_bar1(&mut self);
-    fn enable_and_map_bar0(&mut self) -> bool;
-    fn read_bar0(&mut self, off: u32) -> RegReadState;
-    fn write_bar0(&mut self, off: u32, val: u32);
-    fn set_bus_master(&mut self);
-    fn request_firmware(&mut self, path: &'static str) -> bool;
-}
-
-/// Execute the PR #5 admission sequence against any [`ProbeLifecycleOps`].
-///
-/// Guarantees:
-/// - Unsupported PCI IDs return `Err(UnsupportedPciId)` with ZERO power locks,
-///   ZERO driver unbinds, ZERO BAR1 resizes, ZERO MMIO reads/writes, ZERO bus
-///   mastering, and ZERO firmware requests.
-/// - Valid PCI IDs with mismatched or contradictory silicon return an error
-///   with ZERO MMIO writes, ZERO bus mastering, and ZERO firmware requests.
-pub fn run_probe_admission<O: ProbeLifecycleOps>(
-    ops: &mut O,
-) -> Result<DetectedChip, ChipDetectError> {
-    let (vendor, device) = ops.pci_vendor_device();
-    if !pci_is_supported_candidate(vendor, device) {
-        return Err(ChipDetectError::UnsupportedPciId);
-    }
-
-    ops.power_lock();
-    ops.release_bound_driver();
-    ops.try_rebar_bar1();
-    if !ops.enable_and_map_bar0() {
-        return Err(ChipDetectError::InvalidRegisterRead);
-    }
-
-    let boot0 = ops.read_bar0(REG_PMC_BOOT_0);
-    let boot42 = ops.read_bar0(REG_PMC_BOOT_42);
-    let detected = detect_chip(&ChipProbeInput {
-        pci_vendor: vendor,
-        pci_device: device,
-        boot0,
-        boot42,
-    })?;
-
-    ops.set_bus_master();
-    let Some(fw) = firmware_manifest_for_id(detected.descriptor.fw_manifest as u32) else {
-        return Err(ChipDetectError::UnsupportedSilicon(
-            detected.descriptor.chip_id,
-        ));
-    };
-    if !ops.request_firmware(fw.gsp) || !ops.request_firmware(fw.bootloader) {
-        return Err(ChipDetectError::InvalidRegisterRead);
-    }
-    if let Some(load) = fw.booter_load {
-        if !ops.request_firmware(load) {
-            return Err(ChipDetectError::InvalidRegisterRead);
-        }
-    }
-    if let Some(unload) = fw.booter_unload {
-        if !ops.request_firmware(unload) {
-            return Err(ChipDetectError::InvalidRegisterRead);
-        }
-    }
-    Ok(detected)
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -575,12 +516,93 @@ pub fn run_probe_admission<O: ProbeLifecycleOps>(
 mod tests {
     use super::*;
 
+    /// Test-only probe lifecycle harness mirroring the exact production
+    /// ordering in `kmod/vgpu_rs_kmod.c`:
+    /// `pci_candidate` -> `power_lock` -> `release_bound_driver` ->
+    /// temporary BAR0 identity page (`begin_identity_probe` -> read `BOOT_0` &
+    /// `BOOT_42` -> `end_identity_probe`) -> `detect_chip` + manifest check ->
+    /// `try_rebar_bar1` -> `enable_and_map_bar0` -> `check_clean_board` ->
+    /// `set_bus_master` -> `request_firmware`.
+    trait ProbeLifecycleOps {
+        fn pci_vendor_device(&self) -> (u16, u16);
+        fn power_lock(&mut self);
+        fn release_bound_driver(&mut self);
+        fn begin_identity_probe(&mut self) -> bool;
+        fn read_id_bar0(&mut self, off: u32) -> RegReadState;
+        fn end_identity_probe(&mut self);
+        fn try_rebar_bar1(&mut self);
+        fn enable_and_map_bar0(&mut self, pramin_base: u32, pramin_size: u32) -> bool;
+        fn check_clean_board(&mut self) -> bool;
+        fn set_bus_master(&mut self);
+        fn request_firmware(&mut self, path: &'static str) -> bool;
+    }
+
+    fn run_probe_admission<O: ProbeLifecycleOps>(
+        ops: &mut O,
+    ) -> Result<DetectedChip, ChipDetectError> {
+        let (vendor, device) = ops.pci_vendor_device();
+        if !pci_is_supported_candidate(vendor, device) {
+            return Err(ChipDetectError::UnsupportedPciId);
+        }
+
+        ops.power_lock();
+        ops.release_bound_driver();
+
+        if !ops.begin_identity_probe() {
+            return Err(ChipDetectError::InvalidRegisterRead);
+        }
+        let boot0 = ops.read_id_bar0(REG_PMC_BOOT_0);
+        let boot42 = ops.read_id_bar0(REG_PMC_BOOT_42);
+        ops.end_identity_probe();
+
+        let detected = detect_chip(&ChipProbeInput {
+            pci_vendor: vendor,
+            pci_device: device,
+            boot0,
+            boot42,
+        })?;
+
+        let Some(fw) = firmware_manifest_for_id(detected.descriptor.fw_manifest as u32) else {
+            return Err(ChipDetectError::UnsupportedSilicon(
+                detected.descriptor.chip_id,
+            ));
+        };
+
+        // ReBAR runs ONLY after silicon identity and manifest validation pass.
+        if detected.caps.supports_rebar_bar1 {
+            ops.try_rebar_bar1();
+        }
+        if !ops.enable_and_map_bar0(detected.regs.pramin_base, detected.regs.pramin_size) {
+            return Err(ChipDetectError::InvalidRegisterRead);
+        }
+        if !ops.check_clean_board() {
+            return Err(ChipDetectError::InvalidRegisterRead);
+        }
+
+        ops.set_bus_master();
+        if !ops.request_firmware(fw.gsp) || !ops.request_firmware(fw.bootloader) {
+            return Err(ChipDetectError::InvalidRegisterRead);
+        }
+        if let Some(load) = fw.booter_load {
+            if !ops.request_firmware(load) {
+                return Err(ChipDetectError::InvalidRegisterRead);
+            }
+        }
+        if let Some(unload) = fw.booter_unload {
+            if !ops.request_firmware(unload) {
+                return Err(ChipDetectError::InvalidRegisterRead);
+            }
+        }
+        Ok(detected)
+    }
+
     #[test]
-    fn boot0_and_boot42_decoders_preserve_bit29_and_reject_contradictions() {
+    fn boot0_and_boot42_decoders_preserve_full_10bit_codes_and_reject_contradictions() {
         // Real GA102 RTX 3090 fixture.
         let b0 = decode_pmc_boot_0(GA102_PMC_BOOT_0);
         let b42 = decode_pmc_boot_42(GA102_PMC_BOOT_42);
         assert_eq!(b0.arch_impl_9b, 0x172);
+        assert_eq!(b0.arch_impl_10b, 0x172);
         assert_eq!(b0.major_rev, 0xa);
         assert_eq!(b0.minor_rev, 0x1);
         assert_eq!(b42.arch_6b, 0x17);
@@ -588,6 +610,22 @@ mod tests {
         assert_eq!(b42.arch_impl_10b, 0x172);
         assert_eq!(b42.major_rev, 0xa);
         assert_eq!(b42.minor_rev, 0x1);
+
+        // Two BOOT_0 values differing ONLY in bit 8 (ARCHITECTURE_1 MSB) MUST decode differently!
+        let b0_bit8 = decode_pmc_boot_0(GA102_PMC_BOOT_0 | (1u32 << 8));
+        assert_eq!(b0_bit8.arch_impl_9b, 0x172);
+        assert_eq!(b0_bit8.arch_impl_10b, 0x372);
+        assert_ne!(b0.arch_impl_10b, b0_bit8.arch_impl_10b);
+
+        // Passing the bit-8-flipped BOOT_0 alongside unchanged GA102 BOOT_42 MUST fail closed!
+        let err_b0_bit8 = detect_chip(&ChipProbeInput {
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: PCI_DEVICE_GA102,
+            boot0: RegReadState::Valid(GA102_PMC_BOOT_0 | (1u32 << 8)),
+            boot42: RegReadState::Valid(GA102_PMC_BOOT_42),
+        })
+        .unwrap_err();
+        assert_eq!(err_b0_bit8, ChipDetectError::ContradictoryIdentity);
 
         // Two BOOT_42 values differing ONLY in bit 29 MUST decode differently!
         let b42_bit29 = decode_pmc_boot_42(GA102_PMC_BOOT_42 | (1u32 << 29));
@@ -605,6 +643,17 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err, ChipDetectError::ContradictoryIdentity);
+
+        // Passing BOTH bit-8-flipped BOOT_0 and bit-29-flipped BOOT_42 agrees on 0x372 (Unknown)
+        // and MUST still fail closed as UnsupportedSilicon(Unknown).
+        let err_both = detect_chip(&ChipProbeInput {
+            pci_vendor: PCI_VENDOR_NVIDIA,
+            pci_device: PCI_DEVICE_GA102,
+            boot0: RegReadState::Valid(GA102_PMC_BOOT_0 | (1u32 << 8)),
+            boot42: RegReadState::Valid(GA102_PMC_BOOT_42 | (1u32 << 29)),
+        })
+        .unwrap_err();
+        assert_eq!(err_both, ChipDetectError::UnsupportedSilicon(ChipId::Unknown));
 
         // Blackwell GB202 (0x1b2) BOOT_42 decodes cleanly as diagnostic ChipId::Gb202
         // with series Blackwell50 and ZERO executable profile.
@@ -655,14 +704,21 @@ mod tests {
             device: u16,
             boot0: RegReadState,
             boot42: RegReadState,
+            clean_board: bool,
             power_locks: u32,
             unbinds: u32,
+            id_probe_begins: u32,
+            id_probe_ends: u32,
             resizes: u32,
-            bar0_enables: u32,
+            perm_bar0_enables: u32,
+            mapped_pramin_base: u32,
+            mapped_pramin_size: u32,
             mmio_reads: u32,
-            mmio_writes: u32,
+            clean_checks: u32,
             bus_master_enables: u32,
             fw_requests: u32,
+            seq: [u8; 16],
+            seq_len: usize,
         }
         impl FakeProbe {
             fn new(vendor: u16, device: u16, boot0: RegReadState, boot42: RegReadState) -> Self {
@@ -671,14 +727,27 @@ mod tests {
                     device,
                     boot0,
                     boot42,
+                    clean_board: true,
                     power_locks: 0,
                     unbinds: 0,
+                    id_probe_begins: 0,
+                    id_probe_ends: 0,
                     resizes: 0,
-                    bar0_enables: 0,
+                    perm_bar0_enables: 0,
+                    mapped_pramin_base: 0,
+                    mapped_pramin_size: 0,
                     mmio_reads: 0,
-                    mmio_writes: 0,
+                    clean_checks: 0,
                     bus_master_enables: 0,
                     fw_requests: 0,
+                    seq: [0; 16],
+                    seq_len: 0,
+                }
+            }
+            fn rec(&mut self, tag: u8) {
+                if self.seq_len < self.seq.len() {
+                    self.seq[self.seq_len] = tag;
+                    self.seq_len += 1;
                 }
             }
         }
@@ -688,18 +757,18 @@ mod tests {
             }
             fn power_lock(&mut self) {
                 self.power_locks += 1;
+                self.rec(1);
             }
             fn release_bound_driver(&mut self) {
                 self.unbinds += 1;
+                self.rec(2);
             }
-            fn try_rebar_bar1(&mut self) {
-                self.resizes += 1;
-            }
-            fn enable_and_map_bar0(&mut self) -> bool {
-                self.bar0_enables += 1;
+            fn begin_identity_probe(&mut self) -> bool {
+                self.id_probe_begins += 1;
+                self.rec(3);
                 true
             }
-            fn read_bar0(&mut self, off: u32) -> RegReadState {
+            fn read_id_bar0(&mut self, off: u32) -> RegReadState {
                 self.mmio_reads += 1;
                 match off {
                     REG_PMC_BOOT_0 => self.boot0,
@@ -707,14 +776,33 @@ mod tests {
                     _ => RegReadState::ReadFailed,
                 }
             }
-            fn write_bar0(&mut self, _off: u32, _val: u32) {
-                self.mmio_writes += 1;
+            fn end_identity_probe(&mut self) {
+                self.id_probe_ends += 1;
+                self.rec(4);
+            }
+            fn try_rebar_bar1(&mut self) {
+                self.resizes += 1;
+                self.rec(5);
+            }
+            fn enable_and_map_bar0(&mut self, pramin_base: u32, pramin_size: u32) -> bool {
+                self.perm_bar0_enables += 1;
+                self.mapped_pramin_base = pramin_base;
+                self.mapped_pramin_size = pramin_size;
+                self.rec(6);
+                true
+            }
+            fn check_clean_board(&mut self) -> bool {
+                self.clean_checks += 1;
+                self.rec(7);
+                self.clean_board
             }
             fn set_bus_master(&mut self) {
                 self.bus_master_enables += 1;
+                self.rec(8);
             }
             fn request_firmware(&mut self, _path: &'static str) -> bool {
                 self.fw_requests += 1;
+                self.rec(9);
                 true
             }
         }
@@ -738,19 +826,23 @@ mod tests {
             assert_eq!(run_probe_admission(&mut p), Err(ChipDetectError::UnsupportedPciId));
             assert_eq!(p.power_locks, 0);
             assert_eq!(p.unbinds, 0);
+            assert_eq!(p.id_probe_begins, 0);
+            assert_eq!(p.id_probe_ends, 0);
             assert_eq!(p.resizes, 0);
-            assert_eq!(p.bar0_enables, 0);
+            assert_eq!(p.perm_bar0_enables, 0);
             assert_eq!(p.mmio_reads, 0);
-            assert_eq!(p.mmio_writes, 0);
+            assert_eq!(p.clean_checks, 0);
             assert_eq!(p.bus_master_enables, 0);
             assert_eq!(p.fw_requests, 0);
         }
 
-        // 2. Valid PCI ID (10de:2204) with mismatched silicon (e.g. GB202 0x1b2 or GA104 0x174)
-        //    MUST fail closed BEFORE any MMIO write, bus-master enable, or firmware request!
+        // 2. Valid PCI ID (10de:2204) with mismatched or contradictory silicon
+        //    MUST fail closed BEFORE any BAR1 resize, permanent BAR0 map,
+        //    clean-board check, bus-master enable, or firmware request!
         for &(b0, b42, expect) in &[
             (0xbb20_00a1u32, 0x1b2a_1000u32, ChipDetectError::UnsupportedSilicon(ChipId::Gb202)),
             (0xb740_00a1u32, 0x174a_1000u32, ChipDetectError::UnsupportedSilicon(ChipId::Ga104)),
+            (GA102_PMC_BOOT_0 | (1u32 << 8), GA102_PMC_BOOT_42, ChipDetectError::ContradictoryIdentity),
             (GA102_PMC_BOOT_0, GA102_PMC_BOOT_42 | (1u32 << 29), ChipDetectError::ContradictoryIdentity),
         ] {
             let mut p = FakeProbe::new(
@@ -760,13 +852,35 @@ mod tests {
                 RegReadState::Valid(b42),
             );
             assert_eq!(run_probe_admission(&mut p), Err(expect));
+            assert_eq!(p.id_probe_begins, 1);
+            assert_eq!(p.id_probe_ends, 1);
             assert_eq!(p.mmio_reads, 2);
-            assert_eq!(p.mmio_writes, 0);
+            assert_eq!(p.resizes, 0);
+            assert_eq!(p.perm_bar0_enables, 0);
+            assert_eq!(p.clean_checks, 0);
             assert_eq!(p.bus_master_enables, 0);
             assert_eq!(p.fw_requests, 0);
         }
 
-        // 3. Valid GA102 RTX 3090 passes cleanly and requests all 4 pinned 570.144 firmware blobs.
+        // 3. Dirty board fails closed BEFORE bus mastering or firmware requests.
+        let mut dirty_p = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            PCI_DEVICE_GA102,
+            RegReadState::Valid(GA102_PMC_BOOT_0),
+            RegReadState::Valid(GA102_PMC_BOOT_42),
+        );
+        dirty_p.clean_board = false;
+        assert_eq!(
+            run_probe_admission(&mut dirty_p),
+            Err(ChipDetectError::InvalidRegisterRead)
+        );
+        assert_eq!(dirty_p.clean_checks, 1);
+        assert_eq!(dirty_p.bus_master_enables, 0);
+        assert_eq!(dirty_p.fw_requests, 0);
+
+        // 4. Valid GA102 RTX 3090 runs exact order:
+        //    power_lock -> unbind -> id_probe -> end_id_probe -> rebar ->
+        //    perm_map(descriptor geometry) -> clean_check -> bus_master -> 4x fw.
         let mut ok_p = FakeProbe::new(
             PCI_VENDOR_NVIDIA,
             PCI_DEVICE_GA102,
@@ -777,9 +891,16 @@ mod tests {
         assert_eq!(det.profile, SupportedProfile::Ga102Rtx3090);
         assert_eq!(det.regs, GA102_REG_MAP);
         assert_eq!(det.guest_id, GA102_GUEST_IDENTITY);
+        assert_eq!(ok_p.id_probe_begins, 1);
+        assert_eq!(ok_p.id_probe_ends, 1);
         assert_eq!(ok_p.mmio_reads, 2);
-        assert_eq!(ok_p.mmio_writes, 0);
+        assert_eq!(ok_p.resizes, 1);
+        assert_eq!(ok_p.perm_bar0_enables, 1);
+        assert_eq!(ok_p.mapped_pramin_base, GA102_REG_MAP.pramin_base);
+        assert_eq!(ok_p.mapped_pramin_size, GA102_REG_MAP.pramin_size);
+        assert_eq!(ok_p.clean_checks, 1);
         assert_eq!(ok_p.bus_master_enables, 1);
         assert_eq!(ok_p.fw_requests, 4);
+        assert_eq!(&ok_p.seq[..ok_p.seq_len], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9]);
     }
 }

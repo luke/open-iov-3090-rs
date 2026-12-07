@@ -642,11 +642,13 @@ fn handle_run_virt_launch<O: CeScanOps>(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     st: &mut CeBatchState,
     ops: &mut O,
     val: u32,
     lc: u64,
+    orig_src_gpa: u64,
     g_pa: u64,
     h_pa: u64,
     dst_span: u64,
@@ -676,8 +678,9 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
         let is_src_phys = (val & (1u32 << 12)) != 0;
 
         if !is_remap && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
-            let g_src_pa =
-                ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+            // Use the original guest IOVA captured BEFORE physical SRC relocation
+            // overwrote `st.regs.in_hi/in_lo` with the host DMA address (Astra PR #4 R4 #1).
+            let g_src_pa = orig_src_gpa;
             if g_src_pa.checked_add(dst_span).is_some()
                 && st.precopy_log.can_record(h_pa, dst_span)
                 && ops.stage_precopy_sys(g_src_pa, h_pa, len_usize)
@@ -1198,6 +1201,12 @@ fn ce_handle_one_method<O: CeScanOps>(
                 return false;
             }
 
+            // Capture the original guest SRC address BEFORE physical SRC relocation
+            // updates `st.regs.in_hi/in_lo` to the emitted host DMA words so SYS->VID
+            // pre-copy staging passes the guest IOVA to `vfio_dma_rw` (Astra PR #4 R4 #1).
+            let orig_src_gpa =
+                ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+
             // Physical SRC validation & relocation.
             if (val & (1u32 << 12)) != 0 {
                 let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
@@ -1271,7 +1280,16 @@ fn ce_handle_one_method<O: CeScanOps>(
                 *dirty = true;
                 st.batch_did_phys = true;
                 if st.regs.dst_pm == 0
-                    && !handle_phys_dst_precopy_and_dirty(st, ops, val, lc, g_pa, h_pa, dst_span)
+                    && !handle_phys_dst_precopy_and_dirty(
+                        st,
+                        ops,
+                        val,
+                        lc,
+                        orig_src_gpa,
+                        g_pa,
+                        h_pa,
+                        dst_span,
+                    )
                 {
                     return false;
                 }
@@ -1488,6 +1506,7 @@ mod tests {
     struct MockOps {
         fill_calls: usize,
         sys_calls: usize,
+        last_sys_src_gpa: u64,
         sys_bytes: [u8; 16],
         vram_zero: bool,
     }
@@ -1508,13 +1527,14 @@ mod tests {
         fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
             self.vram_zero
         }
-        fn stage_precopy_sys(&mut self, _g_src_pa: u64, _h_pa: u64, len: usize) -> bool {
+        fn stage_precopy_sys(&mut self, g_src_pa: u64, _h_pa: u64, len: usize) -> bool {
             let Some(slice) = self.sys_bytes.get(..len) else {
                 return false;
             };
             if !precopy_entries_all_valid(slice) {
                 return false;
             }
+            self.last_sys_src_gpa = g_src_pa;
             self.sys_calls = self.sys_calls.saturating_add(1);
             true
         }
@@ -2434,6 +2454,38 @@ mod tests {
             // Verify earlier OUT_HI/OUT_LO setters were NEVER rewritten in place!
             assert_eq!(pb_im[3], 0x0000_0000);
             assert_eq!(pb_im[4], 0x0010_0000);
+        }
+
+        // 16. SYS->VID physical pre-copy passes the ORIGINAL guest IOVA to `stage_precopy_sys`
+        //     while the emitted PB words AND sticky `st.regs.in_hi/in_lo` hold the non-identity
+        //     relocated host DMA address (`guest_iova + 0x2_0000_0000`) (Astra PR #4 R4 #1).
+        {
+            let mut ops16 = MockOps {
+                vram_zero: true,
+                ..Default::default()
+            };
+            ops16.sys_bytes[..8].copy_from_slice(&0x0000_0000_0000_1001u64.to_le_bytes());
+            let mut st16 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st16.is_shadowed = true;
+            let guest_iova: u64 = 0x0000_0000_1234_0000u64;
+            let expected_hdma: u64 = 0x0000_0002_1234_0000u64; // MockOps::pin_gpa adds 0x2_0000_0000
+            let mut pb16 = [
+                inc_hdr(4, 0x0260, 2), 1, 0, // SRC_PHYS_MODE=SYS_COH, DST_PHYS_MODE=VID
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0000, 0x1234_0000, // guest SYS IOVA
+                0x0000_0000, 0x0010_0000, // guest VID PT offset
+                8, 8, 8, 1,
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 12) | (1u32 << 13) | (1u32 << 7) | (1u32 << 8) | 2u32,
+            ];
+            let r16 = ce_scan_pb_v1(&mut st16, &mut ops16, &mut pb16);
+            assert!(r16.ok && r16.dirty);
+            assert_eq!(ops16.sys_calls, 1);
+            assert_eq!(ops16.last_sys_src_gpa, guest_iova, "pre-copy MUST read guest IOVA, not host DMA!");
+            let emitted_in = (u64::from(pb16[4]) << 32) | u64::from(pb16[5]);
+            assert_eq!(emitted_in, expected_hdma, "emitted PB OFFSET_IN MUST contain host DMA!");
+            assert_eq!(st16.regs.in_hi, pb16[4]);
+            assert_eq!(st16.regs.in_lo, pb16[5]);
         }
     }
 }

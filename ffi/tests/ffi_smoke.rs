@@ -27,13 +27,14 @@ use vgpu_ffi::{
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
     VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_OK,
     VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
-    VGPU_VOL_FORCE1, VgpuAllowlistDecision, VgpuCeGuard, VgpuCeHit, VgpuClockOps, VgpuHostBoot,
-    VgpuMmioOps, VgpuPhysCePlan, VgpuQueueOps, VgpuWprLayout, vgpu_allowlist_decide,
-    vgpu_boot_booter_load, vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init,
-    vgpu_boot_preboot_rpcs, vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done,
-    vgpu_boot_wpr_layout, vgpu_ce_guard_init, vgpu_ce_guard_step, vgpu_phys_ce_plan, vgpu_range_ok,
-    vgpu_sanitize_kind, vgpu_slice_ok, vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice,
-    vgpu_window_in_host_va_hole,
+    VGPU_VOL_FORCE1, VgpuAllowlistDecision, VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard,
+    VgpuCeHit, VgpuCeScanOpsC, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan,
+    VgpuQueueOps, VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load,
+    vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs,
+    vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
+    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_guard_init, vgpu_ce_guard_step,
+    vgpu_ce_scan_pb_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
+    vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
 };
 use vgpu_hw::ga102::{
     FALCON_CPUCTL_HALTED, FALCON_CPUCTL_STARTCPU, FALCON_HWCFG2_RISCV_PRESENT,
@@ -468,4 +469,242 @@ fn host_boot_ffi_full_lifecycle_via_c_callbacks() {
             VGPU_ERR_DIRTY_BOARD
         );
     }
+}
+
+#[test]
+fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
+    unsafe extern "C" fn pin_cb(_ctx: *mut c_void, gpa: u64, out: *mut u64) -> i32 {
+        unsafe { *out = 0x2_0000_0000u64 + gpa };
+        VGPU_OK
+    }
+    unsafe extern "C" fn acq_cb(_ctx: *mut c_void, _sva: u64, _want: u32) -> u32 {
+        1
+    }
+    unsafe extern "C" fn walk_cb(
+        _ctx: *mut c_void,
+        _va: u64,
+        _out_pa: *mut u64,
+        _out_sys: *mut u32,
+    ) -> i32 {
+        -2 // -ENOENT
+    }
+    unsafe extern "C" fn bloom_cb(_ctx: *mut c_void, _gpa: u64) -> u32 {
+        0
+    }
+    unsafe extern "C" fn zero_cb(_ctx: *mut c_void, _hpa: u64, _len: usize) -> u32 {
+        0
+    }
+    unsafe extern "C" fn stage_sys_cb(_ctx: *mut c_void, _g: u64, _h: u64, _l: usize) -> u32 {
+        0
+    }
+    unsafe extern "C" fn stage_va_cb(_ctx: *mut c_void, _v: u64, _h: u64, _l: usize) -> u32 {
+        0
+    }
+    unsafe extern "C" fn stage_fill_cb(
+        _ctx: *mut c_void,
+        _k: u8,
+        _ca: u32,
+        _cb: u32,
+        _h: u64,
+        _l: usize,
+    ) -> u32 {
+        0
+    }
+
+    let inc_hdr = |subch: u32, meth: u32, cnt: u32| -> u32 {
+        (1u32 << 29) | (cnt << 16) | (subch << 13) | ((meth >> 2) & 0xfff)
+    };
+    let ops = VgpuCeScanOpsC {
+        ctx: ptr::null_mut(),
+        pin_gpa: Some(pin_cb),
+        wait_acquire_sem: Some(acq_cb),
+        walk_chan_va: Some(walk_cb),
+        test_bloom: Some(bloom_cb),
+        is_host_vram_zero: Some(zero_cb),
+        stage_precopy_sys: Some(stage_sys_cb),
+        stage_precopy_va: Some(stage_va_cb),
+        stage_precopy_fill: Some(stage_fill_cb),
+    };
+
+    let mut storage = [0u64; 1024];
+    let mut init_regs = VgpuCeChanRegsC {
+        carry_non_ce_skip: 0,
+        subch_mask: 1 << 4,
+        addr_domain_flags: 0,
+        pad: [0; 2],
+        src_pm: 1,
+        dst_pm: 0,
+        in_hi: 0,
+        in_lo: 0,
+        out_hi: 0,
+        out_lo: 0,
+        pitch_in: 0,
+        pitch_out: 0,
+        line_len: 0,
+        line_cnt: 1,
+        remap_ca: 0,
+        remap_cb: 0,
+        remap_comp: 0,
+        ce_sem_hi: 0,
+        ce_sem_lo: 0,
+        ce_sem_pay: 0,
+        host_sem_hi: 0,
+        host_sem_lo: 0,
+        host_sem_pay: 0,
+        host_sem_pay_hi: 0,
+        host_sem_hi2: 0,
+        host_sem_lo2: 0,
+        host_sem_pay2: 0,
+        dst_blk_size: 0,
+        dst_width: 0,
+        dst_height: 0,
+        dst_depth: 0,
+        dst_layer: 0,
+        dst_origin: 0,
+        src_blk_size: 0,
+        src_width: 0,
+        src_height: 0,
+        src_depth: 0,
+        src_layer: 0,
+        src_origin: 0,
+    };
+    let slice_base = 0x0620_0000u64;
+    let slice_size = 0x8000_0000u64;
+    let mut dirty = 0u32;
+    let mut sum1: VgpuCeBatchSummaryC = unsafe { core::mem::zeroed() };
+    let mut pb1 = [
+        inc_hdr(4, 0x0264, 1),
+        0, // DST_PHYS_MODE = VID
+        inc_hdr(4, 0x0400, 8),
+        0x0000_0001,
+        0x0000_0000,
+        0x0000_0000,
+        0x0010_0000,
+        64,
+        64,
+        64,
+        1,
+        inc_hdr(4, 0x0300, 1),
+        (1u32 << 13) | (1u32 << 7) | (1u32 << 8) | 2u32,
+    ];
+    unsafe {
+        assert_eq!(
+            vgpu_ce_batch_init_v1(
+                storage.as_mut_ptr().cast(),
+                &raw const init_regs,
+                3, // is_ce_chan | is_shadowed
+                0,
+                slice_base,
+                slice_size,
+                ptr::null(),
+                0,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(
+                storage.as_mut_ptr().cast(),
+                &raw const ops,
+                pb1.as_mut_ptr(),
+                pb1.len() as u32,
+                &raw mut dirty,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(
+                storage.as_mut_ptr().cast(),
+                &raw mut sum1,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            ),
+            VGPU_OK
+        );
+    }
+    // Batch 1 relocated OFFSET_OUT -> domain flags MUST be persisted in sum1.regs!
+    assert_ne!(sum1.regs.addr_domain_flags & 0x0cu8, 0);
+    init_regs = sum1.regs;
+
+    // Batch 2a (separately initialized via FFI with persisted regs): virtual DST launch
+    // refreshing ONLY OUT_LO MUST REJECT!
+    let mut pb2_bad = [
+        inc_hdr(4, 0x040c, 1),
+        0x0000_2000,
+        inc_hdr(4, 0x0300, 1),
+        (1u32 << 7) | (1u32 << 8) | 2u32,
+    ];
+    unsafe {
+        assert_eq!(
+            vgpu_ce_batch_init_v1(
+                storage.as_mut_ptr().cast(),
+                &raw const init_regs,
+                3,
+                0,
+                slice_base,
+                slice_size,
+                ptr::null(),
+                0,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(
+                storage.as_mut_ptr().cast(),
+                &raw const ops,
+                pb2_bad.as_mut_ptr(),
+                pb2_bad.len() as u32,
+                &raw mut dirty,
+            ),
+            VGPU_ERR_DENIED
+        );
+    }
+
+    // Batch 2b: refreshing BOTH OUT_HI and OUT_LO clears domain flags and SUCCEEDS!
+    let mut pb2_ok = [
+        inc_hdr(4, 0x0408, 2),
+        0x0000_0002,
+        0x0000_2000,
+        inc_hdr(4, 0x0300, 1),
+        (1u32 << 7) | (1u32 << 8) | 2u32,
+    ];
+    let mut sum2: VgpuCeBatchSummaryC = unsafe { core::mem::zeroed() };
+    unsafe {
+        assert_eq!(
+            vgpu_ce_batch_init_v1(
+                storage.as_mut_ptr().cast(),
+                &raw const init_regs,
+                3,
+                0,
+                slice_base,
+                slice_size,
+                ptr::null(),
+                0,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(
+                storage.as_mut_ptr().cast(),
+                &raw const ops,
+                pb2_ok.as_mut_ptr(),
+                pb2_ok.len() as u32,
+                &raw mut dirty,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(
+                storage.as_mut_ptr().cast(),
+                &raw mut sum2,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+            ),
+            VGPU_OK
+        );
+    }
+    assert_eq!(sum2.regs.addr_domain_flags, 0);
 }

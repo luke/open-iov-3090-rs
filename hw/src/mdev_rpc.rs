@@ -887,7 +887,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         if shadow_hdl != 0 {
                             ops.alloc_chan_abort_shadow(shadow_hdl, true);
                         }
-                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                         return;
                     };
                     if shadow_hdl != 0 && k < 4 {
@@ -942,14 +942,14 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         };
                         if !ok_desc {
                             ops.alloc_chan_abort_shadow(shadow_hdl, true);
-                            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                             return;
                         }
                     } else if !translate_mem_desc(cfg, ops, dp) {
                         if shadow_hdl != 0 {
                             ops.alloc_chan_abort_shadow(shadow_hdl, true);
                         }
-                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                         return;
                     }
                     k = k.saturating_add(1);
@@ -1346,11 +1346,11 @@ fn handle_rm_control<O: RpcMedOps>(
         }
         saved_vas_cnt = num_u;
         let Some(lvl_slice) = lvls.get_mut(..num_u) else {
-            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         };
         if !ops.ctrl_vas_copy_reserved_pdes(va_lo, lvl_slice) {
-            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
         k = 0;
@@ -3332,6 +3332,7 @@ mod tests {
             let mut ops6 = ShOps::base();
             mdev_handle_rpc_v1(&cfg, &mut ops6, &mut insts, RPC_FN_GSP_RM_ALLOC, 6, &bad_req, &mut tx, &mut rsp);
             assert_eq!(ops6.replied_res, NV_ERR_GENERIC, "over-capacity desc @{desc_off} sz={bad_sz} must reject");
+            assert_eq!(rd_u32(&rsp, 16), Some(NV_ERR_GENERIC), "inner status must also be stamped on desc reject");
             assert_eq!(ops6.raw_calls, 0, "over-capacity desc @{desc_off} must issue ZERO firmware calls");
             assert_eq!(ops6.abort_calls, 1);
             assert!(ops6.last_abort_def_rej);
@@ -3356,6 +3357,7 @@ mod tests {
             let mut ops7 = ShOps::base();
             mdev_handle_rpc_v1(&cfg, &mut ops7, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &ctrl_req, &mut tx, &mut rsp);
             assert_eq!(ops7.replied_res, NV_ERR_GENERIC, "0x90f1_0106 [{va_lo:#x}..{va_hi:#x}] must reject");
+            assert_eq!(rd_u32(&rsp, 12), Some(NV_ERR_GENERIC), "inner CONTROL status must be stamped");
             assert_eq!(ops7.raw_calls, 0);
         }
     }

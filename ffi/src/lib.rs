@@ -74,6 +74,8 @@ pub const VGPU_ERR_STALE_OWNER: i32 = -116;
 pub const VGPU_ERR_DENIED: i32 = -13;
 /// Unconfirmed teardown; board/slice must be quarantined (`-ENOTRECOVERABLE`).
 pub const VGPU_ERR_QUARANTINE: i32 = -131;
+/// Temporary resource exhaustion; caller should wait for retirement and retry (`-EAGAIN`).
+pub const VGPU_ERR_AGAIN: i32 = -11;
 
 // ---------------------------------------------------------------------------
 // Enum discriminants for the C ABI

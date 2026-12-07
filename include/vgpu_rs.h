@@ -36,6 +36,7 @@ extern "C" {
 #define VGPU_ERR_STALE_OWNER    (-116) /* -ESTALE */
 #define VGPU_ERR_DENIED         (-13)  /* -EACCES */
 #define VGPU_ERR_QUARANTINE     (-131) /* -ENOTRECOVERABLE */
+#define VGPU_ERR_AGAIN          (-11)  /* -EAGAIN */
 
 /* -------------------------------------------------------------------------
  * Policy & enum constants
@@ -1208,6 +1209,50 @@ int32_t  vgpu_rpc_validate_root_handle_v1(uint32_t hc, uint32_t handle_prefix, u
 int32_t  vgpu_rpc_remap_chan_upg_v1(uint32_t cflags, uint32_t vm_id, uint32_t *out_host_cflags);
 int32_t  vgpu_rpc_remap_chan_chid_v1(uint32_t chid, uint32_t vm_id, uint32_t *out_host_chid);
 int32_t  vgpu_rpc_validate_fb_buf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpa, uint64_t esz, uint32_t check_inst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_hfb);
+uint32_t vgpu_rpc_chan_requests_phys_ce_v1(uint32_t guest_flags, uint32_t eng_type);
+int32_t  vgpu_rpc_enforce_chan_flags_v1(uint32_t guest_flags, uint32_t is_shadowed, uint32_t *out_host_flags, uint32_t *out_phys_ce_allowed);
+
+/* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
+#define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u
+#define VGPU_CE_SHADOW_MAX_LEASES     64u
+
+struct vgpu_ce_shadow_reservation {
+    uint32_t pb_start_dw;
+    uint32_t pb_len_dw;
+    uint32_t pb_consumed_dw;
+    uint32_t gpe_start;
+    uint32_t gpe_cnt;
+    uint32_t guest_put_after;
+};
+
+struct vgpu_ce_shadow_retire {
+    uint32_t retired_count;
+    uint32_t new_guest_gp_get;
+    uint32_t remaining_leases;
+    uint32_t pad;
+};
+
+struct vgpu_ce_shadow_stats {
+    uint32_t pb_used_dw;
+    uint32_t gpe_used;
+    uint32_t lease_count;
+    uint32_t peak_pb_used_dw;
+    uint32_t peak_gpe_used;
+    uint32_t guest_gp_get;
+    uint64_t total_stalls;
+    uint64_t total_copied_bytes;
+};
+
+size_t   vgpu_ce_shadow_size_v1(void);
+size_t   vgpu_ce_shadow_align_v1(void);
+int32_t  vgpu_ce_shadow_init_v1(void *storage, uint32_t pb_cap_dw, uint32_t gpe_cap, uint32_t guest_gpe_cap);
+int32_t  vgpu_ce_shadow_reserve_v1(void *storage, uint32_t need_dw, uint32_t need_gpes, uint32_t guest_put_after, struct vgpu_ce_shadow_reservation *out_res);
+int32_t  vgpu_ce_shadow_seal_v1(void *storage);
+int32_t  vgpu_ce_shadow_abort_unpublished_v1(void *storage);
+int32_t  vgpu_ce_shadow_publish_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t submit_seq, uint32_t *out_hw_put);
+int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t completed_seq, struct vgpu_ce_shadow_retire *out_summary);
+int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
+int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
 
 #ifdef __cplusplus
 }

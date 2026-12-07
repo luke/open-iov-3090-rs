@@ -8,8 +8,9 @@ use core::ptr;
 use core::slice;
 
 use vgpu_core::rpc_med::{
-    compute_guest_work_token, patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid,
-    remap_chan_upg, validate_guest_root_alloc_handle, validate_rpc_fb_buf,
+    chan_requests_phys_ce, compute_guest_work_token, enforce_chan_alloc_flags,
+    patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid, remap_chan_upg,
+    validate_guest_root_alloc_handle, validate_rpc_fb_buf,
 };
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_rpc::{
@@ -903,4 +904,40 @@ pub unsafe extern "C" fn vgpu_rpc_validate_fb_buf_v1(
         unsafe { ptr::write(out_hfb, 0) };
         VGPU_ERR_DENIED
     }
+}
+
+/// Verus-proved physical-CE capability request predicate (`NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE`).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_rpc_chan_requests_phys_ce_v1(guest_flags: u32, eng_type: u32) -> u32 {
+    u32::from(chan_requests_phys_ce(guest_flags, eng_type))
+}
+
+/// Verus-proved host channel privilege enforcement (`DENY_PHYSICAL_MODE_CE` + `DENY_AUTH_LEVEL_PRIV`).
+///
+/// # Safety
+/// `out_host_flags` and `out_phys_ce_allowed` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_rpc_enforce_chan_flags_v1(
+    guest_flags: u32,
+    is_shadowed: u32,
+    out_host_flags: *mut u32,
+    out_phys_ce_allowed: *mut u32,
+) -> i32 {
+    if out_host_flags.is_null()
+        || !out_host_flags.is_aligned()
+        || out_phys_ce_allowed.is_null()
+        || !out_phys_ce_allowed.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    let dec = enforce_chan_alloc_flags(guest_flags, is_shadowed != 0);
+    // SAFETY: `out_host_flags` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_host_flags, dec.host_flags);
+    }
+    // SAFETY: `out_phys_ce_allowed` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_phys_ce_allowed, u32::from(dec.phys_ce_allowed));
+    }
+    VGPU_OK
 }

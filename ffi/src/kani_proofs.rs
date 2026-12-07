@@ -14,17 +14,22 @@
 use core::ptr;
 
 use super::ce_ffi::{
-    VgpuCeBatchSummaryC, VgpuCeChanRegsC, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1,
-    vgpu_ce_batch_size_v1, vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1,
+    VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeShadowReservationC, VgpuCeShadowRetireC,
+    VgpuCeShadowStatsC, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1,
+    vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1,
     vgpu_ce_precopy_monotonic_valid_v1, vgpu_ce_precopy_remap_kind_v1,
+    vgpu_ce_shadow_abort_unpublished_v1, vgpu_ce_shadow_init_v1, vgpu_ce_shadow_publish_v1,
+    vgpu_ce_shadow_reserve_v1, vgpu_ce_shadow_reset_isolated_v1, vgpu_ce_shadow_retire_v1,
+    vgpu_ce_shadow_seal_v1, vgpu_ce_shadow_size_v1, vgpu_ce_shadow_stats_v1,
 };
 use super::mmu_ffi::{
     vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
     vgpu_translate_vas_leaf_v1,
 };
 use super::rpc_ffi::{
-    vgpu_rpc_patch_pci_bar1_v1, vgpu_rpc_patch_static_info_v1, vgpu_rpc_remap_chan_chid_v1,
-    vgpu_rpc_remap_chan_upg_v1, vgpu_rpc_validate_fb_buf_v1, vgpu_rpc_validate_root_handle_v1,
+    vgpu_rpc_enforce_chan_flags_v1, vgpu_rpc_patch_pci_bar1_v1, vgpu_rpc_patch_static_info_v1,
+    vgpu_rpc_remap_chan_chid_v1, vgpu_rpc_remap_chan_upg_v1, vgpu_rpc_validate_fb_buf_v1,
+    vgpu_rpc_validate_root_handle_v1,
 };
 use super::tcb_ffi::{
     VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_FENCE_UNKNOWN,
@@ -42,8 +47,8 @@ use super::tcb_ffi::{
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_INVALID, VGPU_CE_VERDICT_BAD_HEADER,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND,
-    VGPU_ERR_QUARANTINE, VGPU_OK,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED,
+    VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND, VGPU_ERR_QUARANTINE, VGPU_OK,
     VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
     VGPU_VOL_FORCE0, VGPU_VOL_FORCE1, VGPU_VOL_GUEST, VgpuAllowlistDecision, VgpuCeGuard,
     VgpuCeHit, VgpuHostBoot, VgpuPhysCePlan, VgpuTokenMap, VgpuWprLayout, vgpu_allowlist_decide,
@@ -1566,5 +1571,159 @@ fn prove_ce_batch_finish_ffi_contract() {
             assert_eq!(miss_out[1], 0x0040_0000);
         }
         assert_eq!(s.batch_dirty_full, u32::from(dcap < 2 || mcap < 2));
+    }
+}
+
+#[kani::proof]
+fn prove_ce_shadow_zero_max_wrap_and_abort_unpublished() {
+    let mut storage = [0u64; 512];
+    let mut res = VgpuCeShadowReservationC {
+        pb_start_dw: 0,
+        pb_len_dw: 0,
+        pb_consumed_dw: 0,
+        gpe_start: 0,
+        gpe_cnt: 0,
+        guest_put_after: 0,
+    };
+    let mut hw_put = 0u32;
+    let mut stats = VgpuCeShadowStatsC {
+        pb_used_dw: 0,
+        gpe_used: 0,
+        lease_count: 0,
+        peak_pb_used_dw: 0,
+        peak_gpe_used: 0,
+        guest_gp_get: 0,
+        total_stalls: 0,
+        total_copied_bytes: 0,
+    };
+
+    unsafe {
+        assert!(vgpu_ce_shadow_size_v1() <= core::mem::size_of_val(&storage));
+        let st = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        assert_eq!(vgpu_ce_shadow_init_v1(ptr::null_mut(), 64, 8, 8), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_init_v1(st, 0, 8, 8), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_init_v1(st, 64, 1, 8), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_init_v1(st, 64, 8, 8), VGPU_OK);
+
+        // Zero and over-capacity batches rejected deterministically with BUF_TOO_SMALL.
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 0, 1, 1, &mut res), VGPU_ERR_BUF_TOO_SMALL);
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 65, 1, 1, &mut res), VGPU_ERR_BUF_TOO_SMALL);
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 4, 8, 1, &mut res), VGPU_ERR_BUF_TOO_SMALL);
+
+        // Reserve -> seal -> abort_unpublished (e.g. final GPE failure) leaves entire batch unpublished.
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 40, 2, 3, &mut res), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_seal_v1(st), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_abort_unpublished_v1(st), VGPU_OK);
+        // No second abort when Idle.
+        assert_eq!(vgpu_ce_shadow_abort_unpublished_v1(st), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_stats_v1(st, &mut stats), VGPU_OK);
+        assert_eq!(stats.lease_count, 0);
+        assert_eq!(stats.pb_used_dw, 0);
+        assert_eq!(stats.gpe_used, 0);
+
+        // Publish batch 1 (40 dw at 0..40), then batch 2 (30 dw wraps to 0 -> RetryFull because 24+30 > 24 free).
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 40, 2, 1, &mut res), VGPU_OK);
+        assert_eq!(res.pb_start_dw, 0);
+        assert_eq!(vgpu_ce_shadow_seal_v1(st), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_publish_v1(st, 1, 1, 1, &mut hw_put), VGPU_OK);
+        // Post-publication abort is impossible.
+        assert_eq!(vgpu_ce_shadow_abort_unpublished_v1(st), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 30, 2, 2, &mut res), VGPU_ERR_AGAIN);
+        assert_eq!(vgpu_ce_shadow_stats_v1(st, &mut stats), VGPU_OK);
+        assert_eq!(stats.lease_count, 1);
+        assert_eq!(stats.total_stalls, 1);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn prove_ce_shadow_stale_duplicate_and_isolation_reset() {
+    let mut storage = [0u64; 512];
+    let mut res = VgpuCeShadowReservationC {
+        pb_start_dw: 0,
+        pb_len_dw: 0,
+        pb_consumed_dw: 0,
+        gpe_start: 0,
+        gpe_cnt: 0,
+        guest_put_after: 0,
+    };
+    let mut ret = VgpuCeShadowRetireC {
+        retired_count: 0,
+        new_guest_gp_get: 0,
+        remaining_leases: 0,
+        pad: 0,
+    };
+    let mut hw_put = 0u32;
+
+    unsafe {
+        let st = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        assert_eq!(vgpu_ce_shadow_init_v1(st, 64, 8, 8), VGPU_OK);
+
+        // Publish 2 leases: seq=10 (pb 0..32) and seq=20 (pb 32..56).
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 32, 2, 2, &mut res), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_seal_v1(st), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_publish_v1(st, 7, 3, 10, &mut hw_put), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 24, 2, 5, &mut res), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_seal_v1(st), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_publish_v1(st, 7, 3, 20, &mut hw_put), VGPU_OK);
+
+        // Wrong vm_gen / wrong chan_inc / stale seq retire 0 leases.
+        assert_eq!(vgpu_ce_shadow_retire_v1(st, 8, 3, 20, &mut ret), VGPU_OK);
+        assert_eq!(ret.retired_count, 0);
+        assert_eq!(ret.remaining_leases, 2);
+        assert_eq!(vgpu_ce_shadow_retire_v1(st, 7, 4, 20, &mut ret), VGPU_OK);
+        assert_eq!(ret.retired_count, 0);
+        assert_eq!(vgpu_ce_shadow_retire_v1(st, 7, 3, 9, &mut ret), VGPU_OK);
+        assert_eq!(ret.retired_count, 0);
+
+        // Unconfirmed isolation refuses reset; live leases stay protected.
+        assert_eq!(vgpu_ce_shadow_reset_isolated_v1(st, 0), VGPU_ERR_DENIED);
+
+        // Retire seq=10 cleanly, then duplicate completion retires 0.
+        assert_eq!(vgpu_ce_shadow_retire_v1(st, 7, 3, 10, &mut ret), VGPU_OK);
+        assert_eq!(ret.retired_count, 1);
+        assert_eq!(ret.new_guest_gp_get, 2);
+        assert_eq!(ret.remaining_leases, 1);
+        assert_eq!(vgpu_ce_shadow_retire_v1(st, 7, 3, 10, &mut ret), VGPU_OK);
+        assert_eq!(ret.retired_count, 0);
+
+        // Wrap-around reservation (20 dw > 8 tail_rem, 8+20 <= 40 avail) lands contiguously at 0..20!
+        assert_eq!(vgpu_ce_shadow_reserve_v1(st, 20, 2, 7, &mut res), VGPU_OK);
+        assert_eq!(res.pb_start_dw, 0);
+        assert_eq!(res.pb_consumed_dw, 28);
+        assert_eq!(vgpu_ce_shadow_seal_v1(st), VGPU_OK);
+        // Sequence exhaustion (u64::MAX) rejected fail-closed!
+        assert_eq!(vgpu_ce_shadow_publish_v1(st, 7, 3, u64::MAX, &mut hw_put), VGPU_ERR_DENIED);
+        assert_eq!(vgpu_ce_shadow_publish_v1(st, 7, 3, 30, &mut hw_put), VGPU_OK);
+
+        // Confirmed hardware isolation reclaims all remaining leases cleanly.
+        assert_eq!(vgpu_ce_shadow_reset_isolated_v1(st, 1), VGPU_OK);
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_enforce_chan_flags_v1_denies_unshadowed_phys_ce() {
+    let gflags: u32 = kani::any();
+    let shadowed: u32 = kani::any();
+    let mut hflags: u32 = 0;
+    let mut allow: u32 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_rpc_enforce_chan_flags_v1(gflags, shadowed, ptr::null_mut(), &mut allow),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_rpc_enforce_chan_flags_v1(gflags, shadowed, &mut hflags, &mut allow),
+            VGPU_OK
+        );
+        assert_ne!(hflags & (1u32 << 22), 0); // DENY_AUTH_LEVEL_PRIV always set
+        if shadowed == 0 {
+            assert_eq!(allow, 0);
+            assert_ne!(hflags & (1u32 << 7), 0); // DENY_PHYSICAL_MODE_CE forced on every unshadowed channel!
+        } else {
+            assert_eq!(hflags & 0x003f_ff00u32, 0); // USERD index/page cleared for host hw_userd
+            assert_eq!(allow, u32::from((gflags & (1u32 << 7)) == 0));
+        }
     }
 }

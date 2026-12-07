@@ -513,4 +513,103 @@ pub proof fn lemma_upg_banks_disjoint(vm1: u32, u1: u32, vm2: u32, u2: u32)
 {
 }
 
+/// Official NVIDIA 570.144 `NV_CHANNEL_ALLOC_PARAMS.flags` bit 7:
+/// `NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE`.
+pub const NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE: u32 = 1u32 << 7u32;
+
+/// Official NVIDIA 570.144 `NV_CHANNEL_ALLOC_PARAMS.flags` bit 22:
+/// `NVOS04_FLAGS_CHANNEL_DENY_AUTH_LEVEL_PRIV`.
+pub const NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV: u32 = 1u32 << 22u32;
+
+/// Official NVIDIA 570.144 `NV_CHANNEL_ALLOC_PARAMS.flags` bit 23:
+/// `NVOS04_FLAGS_CHANNEL_SKIP_SCRUBBER` (NOT physical CE capability).
+pub const NVOS04_FLAGS_SKIP_SCRUBBER: u32 = 1u32 << 23u32;
+
+/// Bitmask for `NVOS04_FLAGS_CHANNEL_USERD_INDEX_*` & `USERD_INDEX_PAGE_*`
+/// (bits `11:8` and `21:12`), cleared on host-shadowed channels whose hardware
+/// USERD is a dedicated 4 KiB page at index 0.
+pub const NVOS04_FLAGS_USERD_INDEX_MASK: u32 = 0x003f_ff00u32;
+
+/// Result of host-enforced channel privilege policy (`enforce_chan_alloc_flags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChanPrivDecision {
+    /// Outgoing `NV_CHANNEL_ALLOC_PARAMS.flags` sent to host GSP-RM.
+    pub host_flags: u32,
+    /// True iff this channel is permitted physical-mode CE (requires host shadowing).
+    pub phys_ce_allowed: bool,
+}
+
+/// Determine whether a guest channel allocation requests physical-mode CE
+/// capability (bit 7 `DENY_PHYSICAL_MODE_CE` is 0, and the engine type is a CE
+/// or untyped/host-copy engine that may bind CE).
+///
+/// Note: Bit 23 (`SKIP_SCRUBBER`) is intentionally NOT trusted as the security
+/// boundary (PR #4 Astra scoping).
+pub fn chan_requests_phys_ce(guest_flags: u32, eng_type: u32) -> (req: bool)
+    ensures
+        (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32 ==> !req,
+{
+    if (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32 {
+        return false;
+    }
+    // Engine type 0 (untyped / legacy), COPY0..COPY9 (`0x09..=0x12`), or
+    // kernel-internal channels that did not deny physical CE.
+    eng_type == 0u32 || (eng_type >= 0x09u32 && eng_type <= 0x12u32)
+}
+
+/// Enforce host channel privilege policy on outgoing `NV_CHANNEL_ALLOC_PARAMS.flags`:
+/// - On EVERY unshadowed channel (`!is_shadowed`), unconditionally sets
+///   `NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE` (bit 7) AND
+///   `NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV` (bit 22), proving hardware denies
+///   physical-mode CE on every unshadowed route.
+/// - On a host-shadowed channel (`is_shadowed`), clears guest `USERD_INDEX_*` /
+///   `USERD_INDEX_PAGE_*` bits so hardware uses the host-owned 4 KiB `hw_userd`
+///   at index 0, and still forces `DENY_AUTH_LEVEL_PRIV` (bit 22).
+pub fn enforce_chan_alloc_flags(
+    guest_flags: u32,
+    is_shadowed: bool,
+) -> (d: ChanPrivDecision)
+    ensures
+        !is_shadowed ==> (
+            !d.phys_ce_allowed
+            && (d.host_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32
+            && (d.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV) != 0u32
+        ),
+        is_shadowed ==> (
+            (d.host_flags & NVOS04_FLAGS_USERD_INDEX_MASK) == 0u32
+            && (d.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV) != 0u32
+            && d.phys_ce_allowed == ((guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) == 0u32)
+        ),
+{
+    if is_shadowed {
+        let out = (guest_flags & !NVOS04_FLAGS_USERD_INDEX_MASK)
+            | NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV;
+        let allow = (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) == 0u32;
+        proof {
+            assert((((guest_flags & !0x003f_ff00u32) | (1u32 << 22u32)) & 0x003f_ff00u32) == 0u32)
+                by (bit_vector);
+            assert((((guest_flags & !0x003f_ff00u32) | (1u32 << 22u32)) & (1u32 << 22u32)) != 0u32)
+                by (bit_vector);
+        }
+        ChanPrivDecision {
+            host_flags: out,
+            phys_ce_allowed: allow,
+        }
+    } else {
+        let out = guest_flags
+            | NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE
+            | NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV;
+        proof {
+            assert(((guest_flags | (1u32 << 7u32) | (1u32 << 22u32)) & (1u32 << 7u32)) != 0u32)
+                by (bit_vector);
+            assert(((guest_flags | (1u32 << 7u32) | (1u32 << 22u32)) & (1u32 << 22u32)) != 0u32)
+                by (bit_vector);
+        }
+        ChanPrivDecision {
+            host_flags: out,
+            phys_ce_allowed: false,
+        }
+    }
+}
+
 } // verus!

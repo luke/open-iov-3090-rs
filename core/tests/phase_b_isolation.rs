@@ -753,3 +753,70 @@ fn rebar_bar1_multi_pd0_partition_and_fallback() {
     assert_eq!(rebar_slot_pd0_location(l256, 0), None);
     assert_eq!(rebar_slot_pt_pool_offsets(l256, 0), None);
 }
+
+#[test]
+fn ce_shadow_ring_and_channel_priv_policy() {
+    use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus, ShadowPhase};
+    use vgpu_core::rpc_med::{
+        NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE,
+        NVOS04_FLAGS_SKIP_SCRUBBER, NVOS04_FLAGS_USERD_INDEX_MASK, chan_requests_phys_ce,
+        enforce_chan_alloc_flags,
+    };
+
+    // Unshadowed channels ALWAYS force DENY_PHYSICAL_MODE_CE + DENY_AUTH_LEVEL_PRIV
+    // regardless of bit 23 (SKIP_SCRUBBER) or guest-cleared bit 7.
+    let d_unsh = enforce_chan_alloc_flags(NVOS04_FLAGS_SKIP_SCRUBBER, false);
+    assert!(!d_unsh.phys_ce_allowed);
+    assert_ne!(d_unsh.host_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0);
+    assert_ne!(d_unsh.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, 0);
+
+    // Shadowed channel clears guest USERD index/page bits and allows phys CE iff bit 7 == 0.
+    let d_sh = enforce_chan_alloc_flags(NVOS04_FLAGS_USERD_INDEX_MASK, true);
+    assert!(d_sh.phys_ce_allowed);
+    assert_eq!(d_sh.host_flags & NVOS04_FLAGS_USERD_INDEX_MASK, 0);
+    assert_ne!(d_sh.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, 0);
+
+    assert!(chan_requests_phys_ce(0, 0x09));
+    assert!(!chan_requests_phys_ce(NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0x09));
+    assert!(!chan_requests_phys_ce(0, 0x01)); // GR0 is not CE
+
+    // CeShadowRing wrap, backpressure, stale/duplicate rejection, and isolation reset.
+    let mut ring = CeShadowRing::init(128, 16, 16).unwrap();
+    assert_eq!(ring.reserve(0, 1, 1).0, ReserveStatus::TooLarge);
+    assert_eq!(ring.reserve(129, 1, 1).0, ReserveStatus::TooLarge);
+
+    // Batch 1: 80 dw at [0..80), 3 gpes -> publish seq=1.
+    let (st1, r1) = ring.reserve(80, 3, 2);
+    assert_eq!(st1, ReserveStatus::Ok);
+    assert_eq!(r1.pb_start_dw, 0);
+    assert_eq!(ring.phase, ShadowPhase::Reserved);
+    assert!(ring.seal());
+    let hw1 = ring.publish(1, 2, 1).unwrap();
+    assert_eq!(hw1, 3);
+    assert!(!ring.abort_unpublished()); // no post-publication abort!
+
+    // Batch 2: 60 dw needs wrap (tail_rem=48 < 60; total 48+60=108 > 48 avail) -> RetryFull.
+    assert_eq!(ring.reserve(60, 2, 4).0, ReserveStatus::RetryFull);
+    assert_eq!(ring.total_stalls, 1);
+
+    // Wrong vm_gen/chan_inc/stale seq retire nothing.
+    assert_eq!(ring.retire_up_to(9, 2, 1).retired_count, 0);
+    assert_eq!(ring.retire_up_to(1, 9, 1).retired_count, 0);
+    assert_eq!(ring.retire_up_to(1, 2, 0).retired_count, 0);
+    assert!(!ring.reset_after_confirmed_isolation(false));
+
+    // Retire seq=1 -> frees 80 dw; now 60 dw wraps to 0..60 cleanly (consumed = 48 + 60 = 108).
+    let ret1 = ring.retire_up_to(1, 2, 1);
+    assert_eq!(ret1.retired_count, 1);
+    assert_eq!(ret1.new_guest_gp_get, 2);
+    assert_eq!(ret1.remaining_leases, 0);
+    let (st2, r2) = ring.reserve(60, 2, 5);
+    assert_eq!(st2, ReserveStatus::Ok);
+    assert_eq!(r2.pb_start_dw, 0);
+    assert_eq!(r2.pb_consumed_dw, 108);
+    assert!(ring.seal());
+    assert!(ring.publish(1, 2, u64::MAX).is_none()); // sequence exhaustion fail-closed
+    assert_eq!(ring.publish(1, 2, 2), Some(5));
+    assert!(ring.reset_after_confirmed_isolation(true));
+    assert_eq!(ring.in_flight_count(), 0);
+}

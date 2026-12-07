@@ -220,6 +220,13 @@ struct vgpu_rs_mdev {
 	bool teardown_quarantined;
 	struct vgpu_release_fsm *rel_fsm;
 	struct vgpu_fence_queue *fence_q;
+	u64 fence_overlay_seq[16]; /* exact overlay owner_seq per fence_q slot (Astra R6 #8) */
+	bool rpc_rec_alloc_pins;   /* single-threaded GSP proxy: capture all 6 chan desc sysmem ranges */
+	u64 rpc_alloc_pin_lo[16];
+	u64 rpc_alloc_pin_hi[16];
+	u32 rpc_alloc_pin_cnt;
+	bool rpc_alloc_pin_ovf;
+	u64 rpc_alloc_dma_gen;
 	struct vgpu_bar1_scratch *bar1_scratch;
 	struct vgpu_vas_scratch *vas_scratch;
 	struct vgpu_ce_batch_state *ce_batch_state;
@@ -307,6 +314,7 @@ struct vgpu_rs_mdev {
 		u8 ce_dirty_state; /* 0=idle, 1=in-flight CE PT write waiting completion */
 		u32 ce_dirty_put;
 		u64 ce_dirty_seq;
+		u64 ce_dirty_overlay_seq; /* exact overlay owner_seq bound to ce_dirty_state (Astra R6 #8) */
 		u64 pending_submit_seq;
 		bool pending_submit_canceled; /* set by dma_unmap; owner retains lock until rollback (Astra R4 #10) */
 		bool ce_ever_rung;
@@ -322,9 +330,18 @@ struct vgpu_rs_mdev {
 		bool inst_protected;
 		bool is_golden_emul;
 		struct vgpu_chan_submit_state submit;
-		u64 phys_sys_iovas[64]; /* tracked physical-SYS DMA pages pinned by this channel (Astra R5 #10) */
+		struct {
+			u64 lo;
+			u64 hi;
+		} phys_sys_ranges[64]; /* coalesced physical-SYS DMA ranges pinned by this channel (Astra R6 #10) */
 		u32 phys_sys_cnt;
 		bool phys_sys_overflow;
+		struct {
+			u64 lo;
+			u64 hi;
+		} ctrl_sys_ranges[16]; /* actual multi-page sysmem descriptor ranges from alloc_chan (Astra R6 #10) */
+		u32 ctrl_sys_cnt;
+		bool ctrl_sys_overflow;
 		u8 guest_pdb[8];
 		u64 mirror_pd3_dma;
 		u64 pd3_cache[4];
@@ -579,9 +596,11 @@ static bool mdev_push_pending_fence(struct vgpu_rs_mdev *m, u32 chan_idx,
 				    bool userd_sys, u32 entries, u32 put_target,
 				    bool sem_valid, u64 sem_pa, bool sem_sys,
 				    u32 sem_val, bool dirty_full,
-				    const u64 *pages, u32 page_cnt)
+				    const u64 *pages, u32 page_cnt,
+				    u64 overlay_seq)
 {
 	struct vgpu_pending_fence pf;
+	uint32_t slot = 0u;
 	u32 k;
 
 	lockdep_assert_held(&m->chan_lock);
@@ -608,12 +627,18 @@ static bool mdev_push_pending_fence(struct vgpu_rs_mdev *m, u32 chan_idx,
 		for (k = 0; k < page_cnt; k++)
 			pf.dirty_pages[k] = pages[k];
 	}
-	if (vgpu_fence_queue_push(m->fence_q, &pf, NULL) == VGPU_OK)
+	if (vgpu_fence_queue_push(m->fence_q, &pf, &slot) == VGPU_OK) {
+		if (slot < ARRAY_SIZE(m->fence_overlay_seq))
+			m->fence_overlay_seq[slot] = overlay_seq;
 		return true;
+	}
 	/* Queue full: try retiring completed entries first, then retry once (Astra #9). */
 	if (mdev_retire_completed_fences_locked(m) &&
-	    vgpu_fence_queue_push(m->fence_q, &pf, NULL) == VGPU_OK)
+	    vgpu_fence_queue_push(m->fence_q, &pf, &slot) == VGPU_OK) {
+		if (slot < ARRAY_SIZE(m->fence_overlay_seq))
+			m->fence_overlay_seq[slot] = overlay_seq;
 		return true;
+	}
 	return false;
 }
 
@@ -866,6 +891,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		memset(m->set_pd3, 0, sizeof(m->set_pd3));
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
+		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 		m->mmu_flush_pending = false;
 	}
 
@@ -1899,6 +1925,7 @@ static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *c
 			       u64 va, u64 *out_pa, bool *out_sys);
 static int mdev_ce_rw_va(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			 u64 va, void *buf, size_t len, bool write);
+static void mdev_detach_ce_pre_overlays(struct vgpu_rs_mdev *m, u64 owner_seq);
 static void mdev_detach_ce_pre_overlays_chan(struct vgpu_rs_mdev *m, u32 chan_idx,
 					     u64 chan_incarnation);
 
@@ -2025,12 +2052,16 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 								      uaddr, ch->userd_is_sys, ch->gp_entries,
 								      ch->ce_dirty_put, sem_ok, sem_pa, sem_sys,
 								      ch->ce_sem_val, ch->ce_dirty_full,
-								      ch->ce_dirty_pages, ch->ce_dirty_cnt);
+								      ch->ce_dirty_pages, ch->ce_dirty_cnt,
+								      ch->ce_dirty_overlay_seq);
 				if (!pushed) {
 					/* Fence queue full even after retiring completed slots: keep channel
 					 * dirty armed so the live submission is never forgotten (Astra #9). */
 					ch->ce_dirty_full = true;
 					keep_dirty = true;
+				} else {
+					/* Overlay ownership transferred to pending fence slot (Astra R6 #8). */
+					ch->ce_dirty_overlay_seq = 0ULL;
 				}
 			}
 		}
@@ -2040,10 +2071,12 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 		}
 
 		if (!keep_dirty) {
-			/* Detach any pending host-RAM PT overlays once the channel submission
-			 * actually completed (never detach on timeout, Astra R5 #8). */
-			if (done)
-				mdev_detach_ce_pre_overlays_chan(m, i, ch->submit.incarnation);
+			/* Detach ONLY this exact submission's overlay on confirmed completion
+			 * (never touch another submission's overlay, Astra R6 #8). */
+			if (done && ch->ce_dirty_overlay_seq) {
+				mdev_detach_ce_pre_overlays(m, ch->ce_dirty_overlay_seq);
+				ch->ce_dirty_overlay_seq = 0ULL;
+			}
 			ch->ce_dirty_state = 0u;
 			ch->ce_sem_valid = false;
 			ch->ce_dirty_bar = false;
@@ -2077,6 +2110,8 @@ static bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m)
 		    !m->chans[pf.chan_idx].active ||
 		    m->chans[pf.chan_idx].submit.incarnation != pf.chan_incarnation) {
 			mdev_detach_ce_pre_overlays_chan(m, pf.chan_idx, pf.chan_incarnation);
+			if (fi < ARRAY_SIZE(m->fence_overlay_seq))
+				m->fence_overlay_seq[fi] = 0ULL;
 			mdev_mark_pt_full_resync(m);
 			(void)vgpu_fence_queue_retire(m->fence_q, fi);
 			retired_any = true;
@@ -2103,7 +2138,12 @@ static bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m)
 				mdev_mark_pt_page_dirty(m, pf.dirty_pages[j]);
 		}
 		if (prog == VGPU_FENCE_COMPLETED) {
-			mdev_detach_ce_pre_overlays_chan(m, pf.chan_idx, pf.chan_incarnation);
+			/* Detach ONLY this fence slot's exact owner_seq so retiring an older
+			 * timed-out fence can NEVER drop a newer submission's overlay (Astra R6 #8). */
+			if (fi < ARRAY_SIZE(m->fence_overlay_seq) && m->fence_overlay_seq[fi]) {
+				mdev_detach_ce_pre_overlays(m, m->fence_overlay_seq[fi]);
+				m->fence_overlay_seq[fi] = 0ULL;
+			}
 			(void)vgpu_fence_queue_retire(m->fence_q, fi);
 			retired_any = true;
 		}
@@ -2297,21 +2337,42 @@ static int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *c
 		}
 	}
 	{
-		u32 gen = (u32)atomic_read(&m->va_tlb_gen);
 		u32 idx = (u32)((va >> 47) & 3ULL);
-		if (!pdb_sys && ch->pd3_cache_gen == gen && ch->pd3_cache[idx]) {
-			pd3e = ch->pd3_cache[idx];
-		} else {
-			u64 g_pd3[4] = { 0, 0, 0, 0 };
-			int rrc = mdev_guest_mem_rw(m, pdb_pa, pdb_sys, g_pd3, sizeof(g_pd3), false);
-			if (rrc)
-				return (rrc < 0 && rrc != -ENOENT) ? rrc : -EIO;
-			if (!pdb_sys) {
-				memcpy(ch->pd3_cache, g_pd3, sizeof(g_pd3));
-				ch->pd3_cache_gen = gen;
+		u32 attempt;
+		bool pd3_resolved = false;
+
+		for (attempt = 0; attempt < 4u; attempt++) {
+			u32 gen = (u32)atomic_read(&m->va_tlb_gen);
+			if (!pdb_sys && ch->pd3_cache_gen == gen && ch->pd3_cache[idx]) {
+				pd3e = ch->pd3_cache[idx];
+				pd3_resolved = true;
+				break;
 			}
-			pd3e = g_pd3[idx];
+			{
+				u64 g_pd3[4] = { 0, 0, 0, 0 };
+				int rrc;
+				if (!pdb_sys) {
+					set_bit((unsigned long)((pdb_pa >> 12) & 0xffffULL), m->pt_page_bloom);
+					smp_mb();
+				}
+				rrc = mdev_guest_mem_rw(m, pdb_pa, pdb_sys, g_pd3, sizeof(g_pd3), false);
+				if (rrc)
+					return (rrc < 0 && rrc != -ENOENT) ? rrc : -EIO;
+				if (!pdb_sys) {
+					if ((u32)atomic_read(&m->va_tlb_gen) != gen)
+						continue;
+					memcpy(ch->pd3_cache, g_pd3, sizeof(g_pd3));
+					ch->pd3_cache_gen = gen;
+				}
+				pd3e = g_pd3[idx];
+				if (!pd3e && (u32)atomic_read(&m->va_tlb_gen) != gen)
+					continue;
+				pd3_resolved = true;
+				break;
+			}
 		}
+		if (!pd3_resolved)
+			return -EAGAIN;
 	}
 	if (!pd3e) {
 		pr_info_ratelimited("vgpu_rs[vm%u]:   chan_gmmu inst=0x%llx pdb_lo=0x%08x pdb_hi=0x%08x pd3e=0 va=0x%llx\n",
@@ -2478,54 +2539,117 @@ static void mdev_detach_ce_pre_overlays_chan(struct vgpu_rs_mdev *m, u32 chan_id
 
 static void mdev_chan_note_phys_sys_iova(struct vgpu_guest_chan *ch, u64 gpa)
 {
-	u64 pg = gpa & ~0xfffULL;
+	u64 pg_lo = gpa & ~0xfffULL;
+	u64 pg_hi = pg_lo + 0x1000ULL;
 	u32 k;
 
-	if (!ch || ch->phys_sys_overflow)
+	if (!ch || pg_hi <= pg_lo || ch->phys_sys_overflow)
 		return;
+	/* Coalesce contiguous or overlapping pages into one interval so large
+	 * contiguous DMA buffers use a single slot rather than overflowing at 65 pages
+	 * (Astra R6 #10). */
 	for (k = 0; k < ch->phys_sys_cnt; k++) {
-		if (ch->phys_sys_iovas[k] == pg)
+		if (pg_lo <= ch->phys_sys_ranges[k].hi && pg_hi >= ch->phys_sys_ranges[k].lo) {
+			if (pg_lo < ch->phys_sys_ranges[k].lo)
+				ch->phys_sys_ranges[k].lo = pg_lo;
+			if (pg_hi > ch->phys_sys_ranges[k].hi)
+				ch->phys_sys_ranges[k].hi = pg_hi;
 			return;
+		}
 	}
-	if (ch->phys_sys_cnt < ARRAY_SIZE(ch->phys_sys_iovas))
-		ch->phys_sys_iovas[ch->phys_sys_cnt++] = pg;
-	else
+	if (ch->phys_sys_cnt < ARRAY_SIZE(ch->phys_sys_ranges)) {
+		ch->phys_sys_ranges[ch->phys_sys_cnt].lo = pg_lo;
+		ch->phys_sys_ranges[ch->phys_sys_cnt].hi = pg_hi;
+		ch->phys_sys_cnt++;
+	} else {
 		ch->phys_sys_overflow = true;
+	}
 }
 
-static bool mdev_range_overlaps_page(u64 pg_base, u64 pg_len, u64 iova, u64 end)
+static void mdev_rpc_note_alloc_sys_range(struct vgpu_rs_mdev *m, u64 gpa, u64 len)
 {
-	u64 p_lo = pg_base & ~0xfffULL;
-	u64 p_hi = PAGE_ALIGN(pg_base + pg_len);
+	u64 lo = gpa & ~0xfffULL;
+	u64 hi;
+	u32 k;
 
-	if (!pg_base || p_hi <= p_lo)
-		return false;
-	return (p_lo < end && p_hi > iova);
+	if (!m || !m->rpc_rec_alloc_pins || !len || m->rpc_alloc_pin_ovf)
+		return;
+	if (gpa + len < gpa) {
+		m->rpc_alloc_pin_ovf = true;
+		return;
+	}
+	hi = PAGE_ALIGN(gpa + len);
+	if (hi <= lo) {
+		m->rpc_alloc_pin_ovf = true;
+		return;
+	}
+	for (k = 0; k < m->rpc_alloc_pin_cnt; k++) {
+		if (lo <= m->rpc_alloc_pin_hi[k] && hi >= m->rpc_alloc_pin_lo[k]) {
+			if (lo < m->rpc_alloc_pin_lo[k])
+				m->rpc_alloc_pin_lo[k] = lo;
+			if (hi > m->rpc_alloc_pin_hi[k])
+				m->rpc_alloc_pin_hi[k] = hi;
+			return;
+		}
+	}
+	if (m->rpc_alloc_pin_cnt < ARRAY_SIZE(m->rpc_alloc_pin_lo)) {
+		m->rpc_alloc_pin_lo[m->rpc_alloc_pin_cnt] = lo;
+		m->rpc_alloc_pin_hi[m->rpc_alloc_pin_cnt] = hi;
+		m->rpc_alloc_pin_cnt++;
+	} else {
+		m->rpc_alloc_pin_ovf = true;
+	}
 }
 
-/* Return true iff `ch` has any tracked physical-SYS DMA pin or sysmem control
- * buffer overlapping `[iova .. end)` (Astra R5 #10: never destroy unrelated channels). */
-static bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 iova, u64 end)
+/* Interval overlap helper that properly supports page base 0 (Astra R6 #10). */
+static bool mdev_interval_overlaps(u64 lo, u64 hi, u64 u_lo, u64 u_hi)
+{
+	if (hi <= lo || u_hi <= u_lo)
+		return false;
+	return (lo < u_hi && hi > u_lo);
+}
+
+static bool mdev_page_range_overlaps(u64 base, u64 len, u64 u_lo, u64 u_hi)
+{
+	u64 p_lo = base & ~0xfffULL;
+	u64 p_hi;
+
+	if (!len || base + len < base)
+		return false;
+	p_hi = PAGE_ALIGN(base + len);
+	return mdev_interval_overlaps(p_lo, p_hi, u_lo, u_hi);
+}
+
+/* Return true iff `ch` has any tracked physical-SYS DMA pin or multi-page sysmem
+ * channel descriptor overlapping `[u_lo .. u_hi)` (which already expands across
+ * every coalesced 2 MiB run being released, Astra R6 #10). */
+static bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_hi)
 {
 	u32 k;
 
 	if (!ch || !ch->active)
 		return false;
-	if (ch->phys_sys_overflow)
+	if (ch->phys_sys_overflow || ch->ctrl_sys_overflow)
 		return true;
 	for (k = 0; k < ch->phys_sys_cnt; k++) {
-		if (mdev_range_overlaps_page(ch->phys_sys_iovas[k], 0x1000ULL, iova, end))
+		if (mdev_interval_overlaps(ch->phys_sys_ranges[k].lo,
+					   ch->phys_sys_ranges[k].hi, u_lo, u_hi))
 			return true;
 	}
-	if (ch->inst_is_sys && mdev_range_overlaps_page(ch->inst_base, 0x1000ULL, iova, end))
+	for (k = 0; k < ch->ctrl_sys_cnt; k++) {
+		if (mdev_interval_overlaps(ch->ctrl_sys_ranges[k].lo,
+					   ch->ctrl_sys_ranges[k].hi, u_lo, u_hi))
+			return true;
+	}
+	if (ch->inst_is_sys && mdev_page_range_overlaps(ch->inst_base, 0x1000ULL, u_lo, u_hi))
 		return true;
 	if (ch->userd_is_sys) {
-		if (mdev_range_overlaps_page(ch->userd_base, 0x1000ULL, iova, end))
+		if (mdev_page_range_overlaps(ch->userd_base, 0x1000ULL, u_lo, u_hi))
 			return true;
-		if (ch->userd_alt && mdev_range_overlaps_page(ch->userd_alt, 0x1000ULL, iova, end))
+		if (ch->userd_alt && mdev_page_range_overlaps(ch->userd_alt, 0x1000ULL, u_lo, u_hi))
 			return true;
 	}
-	if (ch->errn_is_sys && mdev_range_overlaps_page(ch->errn_base, 0x1000ULL, iova, end))
+	if (ch->errn_is_sys && mdev_page_range_overlaps(ch->errn_base, 0x1000ULL, u_lo, u_hi))
 		return true;
 	return false;
 }
@@ -3216,16 +3340,14 @@ static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stop
 }
 
 /* Unified checked drain & teardown sequence shared by reset, implicit driver
- * reload, VFIO close, and final mdev remove (Astra Round-2 #4):
- * - Serializes ReleaseMachine & admission checks under chan_lock (matching the
- *   doorbell lock).
- * - Resumes cleanly from SysUnpinned (e.g. remove after close) without repeating
- *   earlier transitions or quarantining a healthy slot.
- * - Uses verified same-owner restart predicate (`SysUnpinned -> Active`) ONLY
- *   for reset/reload/re-open (never cross-VM reuse, which requires `Scrubbed`). */
-static void mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
+ * reload, VFIO close, and final mdev remove (Astra Round-2 #4 & R6 #4):
+ * Returns true iff admission closed, active hw ops drained, root clients freed,
+ * and unpin completed cleanly without quarantine; returns false on drain timeout
+ * or quarantine so callers (reset/reload) do NOT perform destructive cleanup. */
+static bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 {
 	bool freed_ok = true;
+	bool clean_ok = false;
 	u32 st;
 
 	mutex_lock(&m->chan_lock);
@@ -3235,7 +3357,7 @@ static void mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 			m->teardown_quarantined = true;
 			mutex_unlock(&m->chan_lock);
-			return;
+			return false;
 		}
 		if (st == VGPU_REL_STATE_SYS_UNPINNED) {
 			if (restart_session &&
@@ -3244,7 +3366,7 @@ static void mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 							m->slice.base, m->slice.size);
 			}
 			mutex_unlock(&m->chan_lock);
-			return;
+			return true;
 		}
 		if (st == VGPU_REL_STATE_ACTIVE) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CLOSE_ADMISSION, 1u) != VGPU_OK) {
@@ -3258,9 +3380,9 @@ static void mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 	}
 	mutex_unlock(&m->chan_lock);
 
-	/* Drain any doorbell or MMU-invalidate op that entered before admission closed;
-	 * on timeout, quarantine and RETURN IMMEDIATELY with NO destructive root FREE,
-	 * channel clearing, or pin release while the admitted op is active (Astra R5 #4). */
+	/* Drain any doorbell or MMU-invalidate/BAR1 op that entered before admission closed;
+	 * on timeout, quarantine and RETURN false IMMEDIATELY with NO destructive root FREE,
+	 * channel clearing, BAR1 revocation, or pin release (Astra R5 #4 & R6 #4). */
 	if (wait_event_timeout(m->doorbell_wq, READ_ONCE(m->active_doorbells) == 0u,
 			       msecs_to_jiffies(5000)) == 0) {
 		bool still_active = false;
@@ -3275,7 +3397,7 @@ static void mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 		}
 		mutex_unlock(&m->chan_lock);
 		if (still_active)
-			return;
+			return false;
 	}
 
 	/* Drop chan_lock while GSP-RM frees host root clients (admission is already
@@ -3305,7 +3427,10 @@ static void mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 		(void)vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
 					m->slice.base, m->slice.size);
 	}
+	clean_ok = !m->teardown_quarantined &&
+		   (!m->rel_fsm || vgpu_release_is_quarantined(m->rel_fsm) == 0u);
 	mutex_unlock(&m->chan_lock);
+	return clean_ok;
 }
 
 static bool guest_has_root_slot(const struct vgpu_rs_mdev *m)
@@ -3703,20 +3828,24 @@ static uint32_t mdev_rpc_is_internal_cb(void *vctx, uint32_t gh)
 
 static int32_t mdev_rpc_pin_gpa_cb(void *vctx, uint64_t gpa, uint64_t *out_hdma)
 {
+	struct vgpu_rs_mdev *m = vctx;
 	u64 hdma = 0;
 
-	if (mdev_pin_gpa((struct vgpu_rs_mdev *)vctx, gpa, &hdma))
+	if (mdev_pin_gpa(m, gpa, &hdma))
 		return -EIO;
+	mdev_rpc_note_alloc_sys_range(m, gpa, 0x1000ULL);
 	*out_hdma = hdma;
 	return 0;
 }
 
 static int32_t mdev_rpc_pin_contig_cb(void *vctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma)
 {
+	struct vgpu_rs_mdev *m = vctx;
 	u64 hdma = 0;
 
-	if (mdev_pin_contig_or_dma((struct vgpu_rs_mdev *)vctx, gpa, sz, "rpc", &hdma))
+	if (mdev_pin_contig_or_dma(m, gpa, sz, "rpc", &hdma))
 		return -EIO;
+	mdev_rpc_note_alloc_sys_range(m, gpa, sz);
 	*out_hdma = hdma;
 	return 0;
 }
@@ -3764,6 +3893,7 @@ static void mdev_rpc_unload_guest_cb(void *vctx)
 	memset(m->tsgs, 0, sizeof(m->tsgs));
 	if (m->fence_q)
 		(void)vgpu_fence_queue_reset(m->fence_q);
+	memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 	mutex_unlock(&m->chan_lock);
 	(void)guest_free_all_root_clients(m);
 }
@@ -3821,6 +3951,15 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 	u32 k;
 
 	mutex_lock(&m->chan_lock);
+	if (m->dma_unmap_gen != m->rpc_alloc_dma_gen && m->rpc_alloc_pin_cnt > 0u) {
+		int frc = vgpu_rs_host_free_object(m->parent, info->host_hc, info->hp, info->ho);
+		if (frc != 0)
+			m->teardown_quarantined = true;
+		pr_warn("vgpu_rs[vm%u]: concurrent dma_unmap during chan alloc ho=0x%x — freed host chan (rc=%d)\n",
+			m->vm_id, info->ho, frc);
+		mutex_unlock(&m->chan_lock);
+		return;
+	}
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 		if (!m->chans[k].active &&
 		    m->chans[k].submit.lifecycle != VGPU_CHAN_LC_QUARANTINED) {
@@ -3863,6 +4002,16 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->userd_alt = (info->userd_base & ~0xfffULL) +
 					((u64)upg << 12) + ((u64)uidx * 0x200ULL);
 			ch->userd_is_sys = (info->userd_is_sys != 0u);
+			{
+				u32 ri;
+				ch->ctrl_sys_cnt = min_t(u32, m->rpc_alloc_pin_cnt,
+							 ARRAY_SIZE(ch->ctrl_sys_ranges));
+				for (ri = 0; ri < ch->ctrl_sys_cnt; ri++) {
+					ch->ctrl_sys_ranges[ri].lo = m->rpc_alloc_pin_lo[ri];
+					ch->ctrl_sys_ranges[ri].hi = m->rpc_alloc_pin_hi[ri];
+				}
+				ch->ctrl_sys_overflow = m->rpc_alloc_pin_ovf;
+			}
 			if (ch->is_phys_ce || (info->eng_type >= 0x09u && info->eng_type <= 0x12u)) {
 				ch->is_ce_chan = true;
 				ch->ce_subch_mask = BIT(4) | BIT(0);
@@ -4718,10 +4867,17 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 		return;
 	}
+	if (fn == RPC_FN_GSP_RM_ALLOC) {
+		m->rpc_alloc_pin_cnt = 0u;
+		m->rpc_alloc_pin_ovf = false;
+		m->rpc_alloc_dma_gen = READ_ONCE(m->dma_unmap_gen);
+		m->rpc_rec_alloc_pins = true;
+	}
 	(void)vgpu_mdev_handle_rpc_v1(&cfg, &ops, m->rpc_inst_snap, fn, rpc_seq,
 				      payload, payload_len,
 				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
+	m->rpc_rec_alloc_pins = false;
 }
 
 static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
@@ -4916,7 +5072,13 @@ static int vgpu_rs_gsp_thread(void *data)
 	pr_info("vgpu_rs[vm%u]: GSP proxy kthread started\n", m->vm_id);
 	while (!kthread_should_stop()) {
 		if (atomic_xchg(&m->reset_pending, 0)) {
-			mdev_quiesce_and_unpin(m, true);
+			/* Propagate drain failure: if quiesce/drain timed out or quarantined,
+			 * do NOT revoke BAR1 or clear TSG/queue state while an admitted op
+			 * may still be active (Astra R6 #4). */
+			if (!mdev_quiesce_and_unpin(m, true)) {
+				complete_all(&m->reset_done);
+				continue;
+			}
 			m->emul_golden_hc = 0;
 			m->emul_golden_ho = 0;
 			m->split_rem = 0;
@@ -4941,8 +5103,10 @@ static int vgpu_rs_gsp_thread(void *data)
 			if (gpa) {
 				if (READ_ONCE(m->queue_linked)) {
 					/* Guest reloaded driver without an explicit Booter Unload;
-					 * run full checked quiesce/drain/unpin before re-linking (Astra #4). */
-					mdev_quiesce_and_unpin(m, true);
+					 * run full checked quiesce/drain/unpin and abort reload on
+					 * drain timeout/quarantine (Astra #4 & R6 #4). */
+					if (!mdev_quiesce_and_unpin(m, true))
+						continue;
 					WRITE_ONCE(m->queue_linked, false);
 					kfree(m->q_ptes);
 					m->q_ptes = NULL;
@@ -5386,17 +5550,15 @@ static int mdev_gmmu_v2_walk(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
 		if (wctx.read_err != 0)
 			return wctx.read_err;
 		if (!wres.found) {
-			/* Recheck generation BEFORE accepting a negative -ENOENT result so a
-			 * concurrent PT update cannot turn a raced walk into a false absence
-			 * (Astra R5 #3). */
-			if (wres.all_pt_vid) {
-				bool gen_same;
-				spin_lock_irqsave(&m->va_tlb_lock, tflags);
-				gen_same = ((u32)atomic_read(gen_ptr) == gen);
-				spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
-				if (!gen_same)
-					continue;
-			}
+			/* Unconditionally recheck generation BEFORE accepting a negative -ENOENT
+			 * result (`WalkResult::empty()` leaves `all_pt_vid == false`, Astra R6 #3);
+			 * retry on generation change and return -EAGAIN on exhaustion. */
+			bool gen_same;
+			spin_lock_irqsave(&m->va_tlb_lock, tflags);
+			gen_same = ((u32)atomic_read(gen_ptr) == gen);
+			spin_unlock_irqrestore(&m->va_tlb_lock, tflags);
+			if (!gen_same)
+				continue;
 			return -ENOENT;
 		}
 
@@ -5560,12 +5722,42 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 	if (count == 4 && off == 0x00001704u) {
 		u32 bval = get_unaligned_le32(src);
 		if (bval & 0x80000000u) {
-			mdev_bar1_mark_dirty(m);
-			mdev_sync_bar1_hw(m);
+			bool admitted;
+			mutex_lock(&m->chan_lock);
+			admitted = !m->teardown_quarantined &&
+				   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+			if (admitted)
+				m->active_doorbells++;
+			mutex_unlock(&m->chan_lock);
+			if (admitted) {
+				mdev_bar1_mark_dirty(m);
+				(void)mdev_sync_bar1_hw(m);
+				mutex_lock(&m->chan_lock);
+				if (m->active_doorbells > 0u)
+					m->active_doorbells--;
+				if (m->active_doorbells == 0u)
+					wake_up_all(&m->doorbell_wq);
+				mutex_unlock(&m->chan_lock);
+			}
 		}
 	}
 	if (count == 4 && (off == 0x00100cb0u || off == 0x00100cb8u)) {
-		mdev_sync_bar1_hw(m);
+		bool admitted;
+		mutex_lock(&m->chan_lock);
+		admitted = !m->teardown_quarantined &&
+			   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+		if (admitted)
+			m->active_doorbells++;
+		mutex_unlock(&m->chan_lock);
+		if (admitted) {
+			(void)mdev_sync_bar1_hw(m);
+			mutex_lock(&m->chan_lock);
+			if (m->active_doorbells > 0u)
+				m->active_doorbells--;
+			if (m->active_doorbells == 0u)
+				wake_up_all(&m->doorbell_wq);
+			mutex_unlock(&m->chan_lock);
+		}
 	}
 	/* 4. Pure-Rust GA102 GuestBar0Model */
 	if (count == 4 && (off & 3u) == 0) {
@@ -5999,6 +6191,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 				if (need_pre_sync) {
 					int pre_rc;
 					bool pre_committed = false;
+					bool hold_pending_for_evict = false;
 
 					if (!list_empty(&staged_pres)) {
 						struct vgpu_ce_staged_pre *sp, *sp_tmp;
@@ -6092,8 +6285,16 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 									pch->host_sem_lo2 = ce_orig_regs.host_sem_lo2;
 									pch->host_sem_pay2 = ce_orig_regs.host_sem_pay2;
 								}
-								pch->pending_submit_seq = 0ULL;
-								pch->pending_submit_canceled = false;
+								/* If speculative pre-sync overlays were published, keep
+								 * pending_submit_seq held across eviction & reconciliation
+								 * so admission stays blocked on this channel until the
+								 * overlay is evicted or the VM is quarantined (Astra R6 #8). */
+								if (overlay_seq) {
+									hold_pending_for_evict = true;
+								} else {
+									pch->pending_submit_seq = 0ULL;
+									pch->pending_submit_canceled = false;
+								}
 							}
 							pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED deferred DOORBELL tok=0x%x (pre_rc=%d inc=%llu/%llu lc=%u)\n",
 									    m->vm_id, host_tok, pre_rc,
@@ -6111,17 +6312,26 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 						mdev_detach_ce_pre_overlays(m, overlay_seq);
 						overlay_seq = 0ULL;
 						/* Re-sync from real guest VRAM to evict speculative overlay entries;
-						 * quarantine if eviction or MMU flush fails (Astra R5 #8). */
+						 * quarantine if eviction or MMU flush fails (Astra R5/R6 #8). */
 						ev_rc = mdev_sync_all_vas(m);
+						mutex_lock(&m->chan_lock);
 						if (ev_rc != 0) {
-							mutex_lock(&m->chan_lock);
 							if (m->rel_fsm)
 								(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 							m->teardown_quarantined = true;
-							mutex_unlock(&m->chan_lock);
 							pr_err("vgpu_rs[vm%u]: failed to evict aborted CE PT overlay rc=%d — quarantining\n",
 							       m->vm_id, ev_rc);
 						}
+						if (hold_pending_for_evict && pre_sync_ci < ARRAY_SIZE(m->chans)) {
+							struct vgpu_guest_chan *pch = &m->chans[pre_sync_ci];
+							if (pch->active &&
+							    pch->submit.incarnation == pre_ticket.incarnation &&
+							    pch->pending_submit_seq == pre_ticket.seq) {
+								pch->pending_submit_seq = 0ULL;
+								pch->pending_submit_canceled = false;
+							}
+						}
+						mutex_unlock(&m->chan_lock);
 					}
 				} else {
 					mdev_free_staged_pbs(&staged_pbs);
@@ -6163,6 +6373,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 					{
 						u32 j;
 						bool fully_done = (gp_done && sem_done);
+						bool overlay_transferred = false;
 						/* Wait for async CE DMA writes to flush to VRAM when no WFI semaphore
 						 * verified completion (prevents premature PRAMIN readback of stale zero PTEs). */
 						if (fully_done && (!wait_sem_valid || tries <= 2u))
@@ -6196,9 +6407,12 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 													    wait_sem_valid, wait_sem_pa,
 													    wait_sem_sys, wait_sem_val,
 													    ch->ce_dirty_full,
-													    ch->ce_dirty_pages, ch->ce_dirty_cnt)) {
+													    ch->ce_dirty_pages, ch->ce_dirty_cnt,
+													    overlay_seq)) {
 										ch->ce_dirty_full = true;
 										keep_dirty = true;
+									} else if (overlay_seq) {
+										overlay_transferred = true;
 									}
 								}
 							}
@@ -6206,7 +6420,13 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 								atomic_inc(&m->bar_tlb_gen);
 								mdev_bar1_mark_dirty(m);
 							}
-							if (!keep_dirty) {
+							if (keep_dirty) {
+								if (overlay_seq) {
+									ch->ce_dirty_overlay_seq = overlay_seq;
+									overlay_transferred = true;
+								}
+							} else {
+								ch->ce_dirty_overlay_seq = 0ULL;
 								ch->ce_dirty_state = 0u;
 								ch->ce_sem_valid = false;
 								ch->ce_dirty_bar = false;
@@ -6215,9 +6435,9 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 							}
 						}
 						mutex_unlock(&m->chan_lock);
-						/* On CE timeout (!fully_done), transfer overlay lifetime to the
-						 * pending fence / retained dirty channel rather than detaching
-						 * early while CE may still depend on the mapping (Astra R5 #8). */
+						/* On CE timeout (!fully_done), transfer exact owner_seq overlay
+						 * lifetime to the pending fence / retained dirty channel rather
+						 * than detaching early while CE may still depend on it (Astra R6 #8). */
 						if (fully_done) {
 							if (overlay_seq) {
 								mdev_detach_ce_pre_overlays(m, overlay_seq);
@@ -6235,7 +6455,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 									       m->vm_id, rec_rc);
 								}
 							}
-						} else {
+						} else if (overlay_transferred) {
 							/* Overlay now owned by pending fence/dirty channel until retirement. */
 							overlay_seq = 0ULL;
 						}
@@ -6348,6 +6568,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		mutex_lock(&m->chan_lock);
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
+		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
 		m->mmu_flush_pending = false;
 		mutex_unlock(&m->chan_lock);
 		spin_lock_irqsave(&m->bar0_lock, flags);
@@ -7402,18 +7623,24 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 		m->pending_rmargs_gpa = 0;
 		atomic_set(&m->reset_pending, 1);
 		wake_up_interruptible(&m->gsp_wq);
-		/* Complete reset synchronously and propagate quarantine failure (Astra #13 & R3 #4). */
-		if (m->gsp_thread) {
-			if (!wait_for_completion_timeout(&m->reset_done, msecs_to_jiffies(5000)))
-				return -ETIMEDOUT;
-		}
+		/* Complete reset synchronously with timeout exceeding the 5 s quiesce
+		 * drain window, and always prioritize quarantined -EIO over -ETIMEDOUT
+		 * (Astra #13, R3 #4, R6 #4). */
 		{
+			bool timed_out = false;
 			bool reset_ok;
+
+			if (m->gsp_thread) {
+				if (!wait_for_completion_timeout(&m->reset_done, msecs_to_jiffies(7000)))
+					timed_out = true;
+			}
 			mutex_lock(&m->chan_lock);
 			reset_ok = !m->teardown_quarantined &&
 				   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
 			mutex_unlock(&m->chan_lock);
-			return reset_ok ? 0 : -EIO;
+			if (!reset_ok)
+				return -EIO;
+			return timed_out ? -ETIMEDOUT : 0;
 		}
 	}
 	if (cmd == VFIO_DEVICE_GET_REGION_INFO) {
@@ -7466,32 +7693,45 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	struct vgpu_pin_entry *pe, *pe_tmp;
 	struct vgpu_run_entry *re, *re_tmp;
 	struct vgpu_pt_node *pt;
-	u64 end;
+	u64 end, rel_lo, rel_hi;
 	bool has_overlap = false;
 
 	if (!length || iova + length < iova)
 		return;
 	end = iova + length;
+	rel_lo = iova;
+	rel_hi = end;
 
 	/* Hold chan_lock -> pt_lock -> pin_lock across overlap check, physical-CE
 	 * drain, revocation, physical MMU flush, and DMA unmap/unpin so neither
 	 * mdev_sync_all_vas nor an in-flight physical CE DMA can access unpinned
-	 * pages (Astra T3 #9, #10). */
+	 * pages (Astra T3 #9, #10).
+	 *
+	 * Compute the FULL contiguous release envelope [rel_lo .. rel_hi) covering
+	 * every single page AND every coalesced 2 MiB run_list entry that overlaps
+	 * [iova .. end) BEFORE selecting channels to preempt/free so a channel
+	 * referencing another page of a released 2 MiB run can never survive with
+	 * stale physical DMA addresses (Astra R6 #10). */
 	mutex_lock(&m->chan_lock);
 	mutex_lock(&m->pin_lock);
 	list_for_each_entry(pe, &m->pin_list, lnode) {
 		if (pe->iova >= iova && pe->iova < end) {
+			u64 p_end = pe->iova + PAGE_SIZE;
 			has_overlap = true;
-			break;
+			if (pe->iova < rel_lo)
+				rel_lo = pe->iova;
+			if (p_end > rel_hi)
+				rel_hi = p_end;
 		}
 	}
-	if (!has_overlap) {
-		list_for_each_entry(re, &m->run_list, lnode) {
-			u64 r_end = re->iova + ((u64)re->npages << 12);
-			if (re->iova < end && r_end > iova) {
-				has_overlap = true;
-				break;
-			}
+	list_for_each_entry(re, &m->run_list, lnode) {
+		u64 r_end = re->iova + ((u64)re->npages << 12);
+		if (re->iova < end && r_end > iova) {
+			has_overlap = true;
+			if (re->iova < rel_lo)
+				rel_lo = re->iova;
+			if (r_end > rel_hi)
+				rel_hi = r_end;
 		}
 	}
 	mutex_unlock(&m->pin_lock);
@@ -7501,47 +7741,62 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	}
 	{
 		u32 ci;
-		bool pending_ce;
+		bool pending_overlap_ce = false;
 
 		/* Bump dma_unmap_gen and mark in-flight deferred CE tickets canceled
 		 * WITHOUT clearing pending_submit_seq so the canceled submitter retains
 		 * exclusive channel ownership until its rollback finishes under chan_lock
 		 * (Astra R3 #10 & R4 #10). */
-		m->dma_unmap_gen++;
+		WRITE_ONCE(m->dma_unmap_gen, m->dma_unmap_gen + 1ULL);
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].pending_submit_seq != 0ULL)
 				m->chans[ci].pending_submit_canceled = true;
 		}
 
-		pending_ce = mdev_drain_inflight_ce_pt(m);
-
-		if (m->fence_q) {
+		(void)mdev_drain_inflight_ce_pt(m);
+		if (m->fence_q)
 			(void)mdev_retire_completed_fences_locked(m);
-			if (vgpu_fence_queue_has_pending(m->fence_q))
-				pending_ce = true;
+
+		/* Scope unretired-CE quarantine strictly to channels whose tracked
+		 * physical-SYS DMA pins or sysmem control buffers overlap the actual
+		 * released envelope [rel_lo .. rel_hi) (Astra R6 #10). */
+		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+			if (m->chans[ci].active && m->chans[ci].ce_dirty_state != 0u &&
+			    mdev_chan_overlaps_unmap(&m->chans[ci], rel_lo, rel_hi)) {
+				pending_overlap_ce = true;
+				break;
+			}
 		}
-		if (pending_ce) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap has unretired CE fences — quarantining pins\n",
-					    m->vm_id);
+		if (!pending_overlap_ce && m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) {
+			u32 fi, cap = vgpu_fence_queue_capacity();
+			for (fi = 0; fi < cap; fi++) {
+				struct vgpu_pending_fence pf;
+				if (vgpu_fence_queue_get(m->fence_q, fi, &pf) == 1 &&
+				    pf.chan_idx < ARRAY_SIZE(m->chans) &&
+				    mdev_chan_overlaps_unmap(&m->chans[pf.chan_idx], rel_lo, rel_hi)) {
+					pending_overlap_ce = true;
+					break;
+				}
+			}
+		}
+		if (pending_overlap_ce) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) has unretired overlapping CE fences — quarantining pins\n",
+					    m->vm_id, rel_lo, rel_hi);
 			m->teardown_quarantined = true;
 		}
 		/* Never accept guest-memory GP_GET as proof physical DMA finished:
-		 * require host-owned GSP-RM synchronous TSG preemption for every active
-		 * CE channel that has ever rung, else quarantine pins (Astra Round-2 #10). */
+		 * require host-owned GSP-RM synchronous TSG preemption + permanent free
+		 * for EVERY active channel (CE or non-CE) referencing [rel_lo..rel_hi),
+		 * else quarantine pins (Astra R2/R4/R6 #10). */
 		for (ci = 0; ci < ARRAY_SIZE(m->chans) && !m->teardown_quarantined; ci++) {
 			struct vgpu_guest_chan *ch = &m->chans[ci];
 			u32 host_hc = 0, host_cls = 0, ti;
 			bool is_tsg = false;
 			bool preempt_ok = false;
 
-			if (!ch->active || (!ch->is_ce_chan && !ch->is_phys_ce))
+			if (!ch->active)
 				continue;
-			if (!ch->ce_ever_rung && ch->last_gp_put == 0u && !ch->is_phys_ce)
-				continue;
-			/* Scope preemption & destruction strictly to channels whose tracked
-			 * physical-SYS DMA pins or sysmem control buffers overlap [iova..end)
-			 * so unrelated live channels remain untouched (Astra R5 #10). */
-			if (!mdev_chan_overlaps_unmap(ch, iova, end))
+			if (!mdev_chan_overlaps_unmap(ch, rel_lo, rel_hi))
 				continue;
 			mutex_lock(&m->map_lock);
 			if (m->hmap &&
@@ -7586,14 +7841,15 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				    get_unaligned_le32(rsp + 12) == 0u) {
 					/* Preemption alone only suspends the TSG; permanently free
 					 * the channel in GSP-RM and deactivate it locally so a
-					 * preempted physical-CE context can NEVER resume against
-					 * released host pins (zero trust in guest USERD, Astra R4 #10). */
+					 * preempted context can NEVER resume against released host
+					 * pins (zero trust in guest USERD, Astra R4 #10). */
 					int frc = vgpu_rs_host_free_object(d, host_hc, ch->hp, ch->ho);
 					if (frc == 0) {
 						unsigned long pflags;
 						u64 errn_base = ch->errn_base;
 						bool errn_sys = ch->errn_is_sys;
 						u32 lost_ho = ch->ho;
+						bool rc_notified = false;
 
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 						mutex_lock(&m->map_lock);
@@ -7611,15 +7867,28 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						ch->inst_base = 0;
 						spin_unlock_irqrestore(&m->pdb_lock, pflags);
 						/* Surface explicit recoverable channel-loss notification via
-						 * RC error notifier (if not in unmapped range) + guest IRQ (Astra R5 #10). */
+						 * exact NVIDIA 570.144 NvNotification layout (nvgputypes.h:41-58):
+						 *   [0..7]:  timeStamp (0)
+						 *   [8..11]: info32 = 31 (RC_FIFO_ERROR_MMU_ERR_FLT)
+						 *   [12..13]: info16 = 0
+						 *   [14..15]: status = 0xffff (published LAST after wmb(), Astra R6 #10) */
 						if (errn_base &&
-						    (!errn_sys || !mdev_range_overlaps_page(errn_base, 0x1000ULL, iova, end))) {
-							u8 rc_note[16];
-							memset(rc_note, 0, sizeof(rc_note));
-							put_unaligned_le32(31u, rc_note + 8);   /* RC_FIFO_ERROR_MMU_ERR_FLT */
-							put_unaligned_le16(0xffffu, rc_note + 12); /* status = error */
-							(void)mdev_guest_mem_rw(m, errn_base, errn_sys,
-										rc_note, sizeof(rc_note), true);
+						    (!errn_sys || !mdev_page_range_overlaps(errn_base, 0x1000ULL, rel_lo, rel_hi))) {
+							u8 rc_hdr[14];
+							__le16 rc_status = cpu_to_le16(0xffffu);
+							int w1, w2;
+
+							memset(rc_hdr, 0, sizeof(rc_hdr));
+							put_unaligned_le32(31u, rc_hdr + 8);
+							w1 = mdev_guest_mem_rw(m, errn_base, errn_sys,
+									       rc_hdr, sizeof(rc_hdr), true);
+							wmb();
+							w2 = (w1 == 0) ? mdev_guest_mem_rw(m, errn_base + 14ULL, errn_sys,
+											   &rc_status, sizeof(rc_status), true) : w1;
+							rc_notified = (w1 == 0 && w2 == 0);
+							if (!rc_notified)
+								pr_warn_ratelimited("vgpu_rs[vm%u]: RC error notifier write failed for ho=0x%x (w1=%d w2=%d)\n",
+										    m->vm_id, lost_ho, w1, w2);
 						}
 						if (m->bar0_model) {
 							unsigned long bflags;
@@ -7630,17 +7899,17 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 							if (inj == 1)
 								mdev_inject_irq(m, 0);
 						}
-						pr_warn("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) overlapped CE ho=0x%x — preempted, freed, and notified guest RC error\n",
-							m->vm_id, iova, end, lost_ho);
+						pr_warn("vgpu_rs[vm%u]: dma_unmap [0x%llx..0x%llx) overlapped chan ho=0x%x — preempted and freed (rc_notified=%d)\n",
+							m->vm_id, rel_lo, rel_hi, lost_ho, rc_notified ? 1 : 0);
 						preempt_ok = true;
 					} else {
-						pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap CE ho=0x%x host free FAILED rc=%d — quarantining pins\n",
+						pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap chan ho=0x%x host free FAILED rc=%d — quarantining pins\n",
 								    m->vm_id, ch->ho, frc);
 					}
 				}
 			}
 			if (!preempt_ok) {
-				pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap active CE ho=0x%x unpreempted (tsg=%d) — quarantining pins\n",
+				pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap active chan ho=0x%x unpreempted (tsg=%d) — quarantining pins\n",
 						    m->vm_id, ch->ho, is_tsg);
 				m->teardown_quarantined = true;
 			}
@@ -7684,8 +7953,31 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	}
 	mdev_mark_pt_full_resync(m);
 
+	/* Re-verify under pin_lock that no newly added run/page overlapping
+	 * [iova..end) extends outside the [rel_lo..rel_hi) envelope we quiesced
+	 * channels against (Astra R6 #10). */
+	list_for_each_entry(pe, &m->pin_list, lnode) {
+		if (pe->iova >= iova && pe->iova < end) {
+			u64 p_end = pe->iova + PAGE_SIZE;
+			if (pe->iova < rel_lo || p_end > rel_hi) {
+				m->teardown_quarantined = true;
+				break;
+			}
+		}
+	}
+	if (!m->teardown_quarantined) {
+		list_for_each_entry(re, &m->run_list, lnode) {
+			u64 r_end = re->iova + ((u64)re->npages << 12);
+			if (re->iova < end && r_end > iova &&
+			    (re->iova < rel_lo || r_end > rel_hi)) {
+				m->teardown_quarantined = true;
+				break;
+			}
+		}
+	}
+
 	if (m->teardown_quarantined) {
-		pr_err("vgpu_rs[vm%u]: dma_unmap quarantined (TLB flush failed) — retaining pins\n",
+		pr_err("vgpu_rs[vm%u]: dma_unmap quarantined (TLB flush or envelope check failed) — retaining pins\n",
 		       m->vm_id);
 		mutex_unlock(&m->pin_lock);
 		mutex_unlock(&m->pt_lock);

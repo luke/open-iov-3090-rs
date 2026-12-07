@@ -485,7 +485,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     g_pa: u64,
     h_pa: u64,
     dst_span: u64,
-) {
+) -> bool {
     let small_phys_dst = dst_span <= 0x4_0000u64;
     let mut this_pre_copied = false;
     let mut can_pre_copy = !st.batch_unsat_acq;
@@ -525,13 +525,19 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
             let src_va =
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
             if src_va != 0 {
-                if let CeWalkResult::Found(_, true) = ops.walk_chan_va(src_va) {
-                    if st.precopy_log.can_record(h_pa, dst_span)
-                        && ops.stage_precopy_va(src_va, h_pa, len_usize)
-                        && st.precopy_log.check_and_record(h_pa, dst_span)
-                    {
-                        this_pre_copied = true;
-                        st.batch_pre_copied = true;
+                match ops.walk_chan_va(src_va) {
+                    CeWalkResult::Found(_, true) => {
+                        if st.precopy_log.can_record(h_pa, dst_span)
+                            && ops.stage_precopy_va(src_va, h_pa, len_usize)
+                            && st.precopy_log.check_and_record(h_pa, dst_span)
+                        {
+                            this_pre_copied = true;
+                            st.batch_pre_copied = true;
+                        }
+                    }
+                    CeWalkResult::Found(_, false) | CeWalkResult::Absent => {}
+                    CeWalkResult::Error => {
+                        return st.fail(CeFailReason::WalkFailed, src_va, dst_span);
                     }
                 }
             }
@@ -589,6 +595,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
             pg = pg.saturating_add(0x1000u64);
         }
     }
+    true
 }
 
 /// Scan and validate one pushbuffer `pb` in place, rewriting physical SRC/DST
@@ -959,10 +966,12 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                                 }
                                 dirty = true;
                                 st.batch_did_phys = true;
-                                if st.regs.dst_pm == 0 {
-                                    handle_phys_dst_precopy_and_dirty(
+                                if st.regs.dst_pm == 0
+                                    && !handle_phys_dst_precopy_and_dirty(
                                         st, ops, val, lc, g_pa, h_pa, dst_span,
-                                    );
+                                    )
+                                {
+                                    return CePbScanResult { ok: false, dirty };
                                 }
                             } else if (val & 3u32) != 0
                                 && !handle_run_virt_launch(st, ops, dst_span)
@@ -1420,6 +1429,26 @@ mod tests {
             let res = ce_scan_pb_v1(&mut st_err, &mut WalkErrOps, &mut pb_err);
             assert!(!res.ok, "walk error must fail-closed instead of treating as VA miss");
             assert_eq!(st_err.fail_reason, CeFailReason::WalkFailed);
+
+            // Also verify virtual-source pre-copy probe fails closed on CeWalkResult::Error (Astra R6 #3).
+            let mut st_src_err =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_src_err = [
+                inc_hdr(4, 0x0400, 2),
+                0,
+                0x0010_0000, // virtual SRC VA
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0002_0000, // physical VID DST
+                inc_hdr(4, 0x0418, 2),
+                0x1000,
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 13) | (1 << 8) | 2, // DST_PHYS, SRC_VIRT
+            ];
+            let res_src = ce_scan_pb_v1(&mut st_src_err, &mut WalkErrOps, &mut pb_src_err);
+            assert!(!res_src.ok, "virtual-source walk error must fail-closed");
+            assert_eq!(st_src_err.fail_reason, CeFailReason::WalkFailed);
         }
     }
 }

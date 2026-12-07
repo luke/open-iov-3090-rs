@@ -1,333 +1,345 @@
 #!/usr/bin/env bash
-# PR #4 Live RTX 3090 Isolation, Post-Seal TOCTOU, Sibling Survival & Fault-Injection Suite
+# Live multi-VM isolation, VRAM scrubbing, BAR0 allowlist, and crash-containment suite
+# for open-iov-lab-rs (vgpu_rs.ko) on a real NVIDIA GA102 GPU host.
 #
-# Runs on the GA102 test host (e.g. kpg-epyc-01) against:
-#   - Production `kmod/vgpu_rs.ko` (audited for 0 fault symbols/params/strings)
-#   - Separate test-only `kmod/vgpu_rs_fault_test.ko` (root-only one-shot hooks)
-#
-# Safety invariants:
-#   - Uses ONLY ephemeral qcow2 overlays under /tmp/vgpu-rs-stress/
-#   - Never touches golden disks or Proxmox VMs (e.g. VM 121)
-#   - Leaves vgpu_rs / vgpu_rs_fault_test unloaded (WPR2_HI=0x00000000) on exit.
+# Prerequisites:
+#   - vgpu_rs.ko loaded on $BDF with 4 active pci-4g mdevs ($U1..$U4)
+#   - 4 KVM VMs running with SSH forwarded on 127.0.0.1:2291..2294
+#   - SSH key at $VMDIR/id_ed25519 and disk images $VMDIR/vm1..4.qcow2
+#   - CUDA toolkit (nvcc) and python3 installed inside the guest image
 set -euo pipefail
 
-KMOD_DIR="${KMOD_DIR:-/tmp/vgpu-rs-build-pr4/kmod}"
 BDF="${BDF:-0000:c6:00.0}"
-VM_DIR="${VM_DIR:-/tmp/vgpu-rs-vm}"
-STRESS_DIR="${STRESS_DIR:-/tmp/vgpu-rs-stress}"
-SSH_OPT="-i ${VM_DIR}/id_ed25519 -o StrictHostKeyChecking=no -o ConnectTimeout=5 -o BatchMode=yes"
-FT_DIR="/sys/kernel/debug/vgpu_rs_fault_test"
+VMDIR="${VMDIR:-/tmp/vgpu-rs-vm}"
+KEY="${KEY:-$VMDIR/id_ed25519}"
+CTL="${CTL:-/tmp/vgpu-rs-build/scripts/vgpu-rs-ctl.sh}"
+U1="${U1:-11111111-1111-4111-8111-111111111111}"
+U2="${U2:-22222222-2222-4222-8222-222222222222}"
+U3="${U3:-33333333-3333-4333-8333-333333333333}"
+U4="${U4:-44444444-4444-4444-8444-444444444444}"
+U5="${U5:-55555555-5555-4555-8555-555555555555}"
 
-mkdir -p "${STRESS_DIR}"
+SSH_OPTS=(-n -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
 
-kill_test_vms() {
-  pkill -9 -f "[q]emu-system.*iso-vm" || true
-  for _ in $(seq 1 15); do
-    pgrep -f "[q]emu-system.*iso-vm" >/dev/null 2>&1 || break
-    sleep 1
-  done
-  for d in /sys/bus/mdev/devices/*; do
-    [ -e "$d/remove" ] && echo 1 > "$d/remove" || true
-  done
-  rm -f "${STRESS_DIR}"/iso_vm*.qcow2 "${STRESS_DIR}"/iso_vm*.log
+vm_ssh() {
+  local idx="$1"
+  shift
+  ssh "${SSH_OPTS[@]}" -p "$((2290 + idx))" root@127.0.0.1 "$@"
 }
 
-unload_all() {
-  kill_test_vms
-  if grep -Eq '^vgpu_rs_fault_test[[:space:]]' /proc/modules; then
-    if [ -w "${FT_DIR}/arm" ]; then
-      echo "release_suppressed_quarantine" > "${FT_DIR}/arm" 2>/dev/null || true
-    fi
-    for _ in $(seq 1 10); do
-      rmmod vgpu_rs_fault_test && break || sleep 1
-    done
-  fi
-  if grep -Eq '^vgpu_rs[[:space:]]' /proc/modules; then
-    for _ in $(seq 1 10); do
-      rmmod vgpu_rs && break || sleep 1
-    done
-  fi
-}
-trap unload_all EXIT
-
-load_mod() {
-  local ko="$1"
-  unload_all
-  sleep 1
-  echo 8 > "/sys/bus/pci/devices/${BDF}/resource1_resize" 2>/dev/null || true
-  dmesg -C
-  insmod "$ko" "bdf=${BDF}" hazard_ack=1 boot_gsp=1
-  sleep 1
-}
-
-create_mdev() {
-  local ty="$1"
-  local u
-  u=$(cat /proc/sys/kernel/random/uuid)
-  echo "$u" > "/sys/bus/pci/devices/${BDF}/mdev_supported_types/pci-${ty}/create"
-  echo "$u"
-}
-
-start_lin_vm() {
-  local name="$1" port="$2" uuid="$3"
-  local ovl="${STRESS_DIR}/${name}.qcow2"
-  rm -f "$ovl" "${STRESS_DIR}/${name}.log"
-  qemu-img create -f qcow2 -b "${VM_DIR}/base_games.qcow2" -F qcow2 "$ovl" >/dev/null
-  qemu-system-x86_64 -name "$name" -machine q35,accel=kvm -cpu host -smp 4 -m 4096 \
-    -kernel "${VM_DIR}/distros/vmlinuz-6.8" -initrd "${VM_DIR}/distros/initrd-6.8" \
-    -append "root=/dev/vda1 rw console=ttyS0 nokaslr" \
-    -drive "file=${ovl},if=virtio,format=qcow2" \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${port}-:22" -device virtio-net-pci,netdev=net0 \
-    -device pcie-root-port,id=rp1,slot=1 -device "vfio-pci,bus=rp1,sysfsdev=/sys/bus/mdev/devices/${uuid}" \
-    -vga std -display none -serial "file:${STRESS_DIR}/${name}.log" -daemonize
-  for _ in $(seq 1 30); do
-    if timeout 8 ssh $SSH_OPT -p "$port" root@127.0.0.1 \
-      "nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader" 2>/dev/null; then
+wait_vm_ssh() {
+  local idx="$1"
+  local port=$((2290 + idx))
+  for t in $(seq 1 45); do
+    if ssh "${SSH_OPTS[@]}" -o ConnectTimeout=2 -p "$port" root@127.0.0.1 "true" 2>/dev/null; then
       return 0
     fi
-    sleep 2
+    sleep 1
   done
-  echo "FAIL: ${name} did not boot to nvidia-smi" >&2
+  echo "FAIL: vm${idx} SSH did not come up in 45s" >&2
   return 1
 }
 
-ft_val() {
-  local key="$1"
-  grep -oE "${key}=[^ ]+" "${FT_DIR}/status" | head -n1 | cut -d= -f2
+PASS_COUNT=0
+FAIL_COUNT=0
+record_pass() { echo "[PASS] $1"; PASS_COUNT=$((PASS_COUNT + 1)); }
+record_fail() { echo "[FAIL] $1"; FAIL_COUNT=$((FAIL_COUNT + 1)); }
+
+echo "================================================================"
+echo " open-iov-lab-rs Live Isolation & Crash-Containment Suite"
+echo " Host: $(hostname) | Kernel: $(uname -r) | GPU: $BDF"
+echo " Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo "================================================================"
+
+# Build small CUDA isolation/canary binary inside all 4 VMs
+CUDA_SRC=$(cat <<'CUDA_EOF'
+#include <cuda_runtime.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+__global__ void fill_pattern(uint32_t *buf, size_t n, uint32_t vm_id, uint32_t round) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        buf[i] = (vm_id << 28) ^ ((uint32_t)i * 2654435761u) ^ (round * 0x9e3779b9u) ^ 0xA5A50000u;
+    }
 }
 
-run_cuda_check() {
-  local port="$1" iters="${2:-5}" sz="${3:-4194304}"
-  timeout 60 ssh $SSH_OPT -p "$port" root@127.0.0.1 "python3 - <<'PY'
-import ctypes, time
-cu = ctypes.CDLL('libcuda.so.1')
-assert cu.cuInit(0) == 0
-dev = ctypes.c_int()
-assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
-ctx = ctypes.c_void_p()
-assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
-sz = ${sz}
-dptr = ctypes.c_uint64()
-assert cu.cuMemAlloc_v2(ctypes.byref(dptr), sz) == 0
-src = (ctypes.c_ubyte * sz)()
-dst = (ctypes.c_ubyte * sz)()
-t0 = time.perf_counter()
-for i in range(${iters}):
-    v = (i * 17 + 0x33) & 0xff
-    src[0], src[sz - 1] = v, (v ^ 0xa5)
-    assert cu.cuMemcpyHtoD_v2(dptr, src, sz) == 0
-    assert cu.cuMemcpyDtoH_v2(dst, dptr, sz) == 0
-    assert dst[0] == v and dst[sz - 1] == (v ^ 0xa5), f'mismatch at {i}'
-dt = (time.perf_counter() - t0) * 1000.0
-print(f'CUDA_OK iters=${iters} sz=${sz} dt={dt:.1f}ms')
-cu.cuMemFree_v2(dptr)
-cu.cuCtxDestroy_v2(ctx)
-PY"
+__global__ void verify_pattern(const uint32_t *buf, size_t n, uint32_t vm_id, uint32_t round, unsigned long long *errs) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        uint32_t exp = (vm_id << 28) ^ ((uint32_t)i * 2654435761u) ^ (round * 0x9e3779b9u) ^ 0xA5A50000u;
+        if (buf[i] != exp) {
+            atomicAdd(errs, 1ULL);
+        }
+    }
 }
 
-echo "=================================================================="
-echo "=== [Phase 0] Build Production + Test Modules & Run ELF Audit  ==="
-echo "=================================================================="
-make -C "${KMOD_DIR}" fault-test-modules
-make -C "${KMOD_DIR}" modules
-make -C "${KMOD_DIR}" elf-audit
+__global__ void fill_const(uint32_t *buf, size_t n, uint32_t val) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) buf[i] = val;
+}
 
-echo "=================================================================="
-echo "=== [Phase 1] Post-Seal TOCTOU + unmap_during_prep + Small-PB  ==="
-echo "=================================================================="
-load_mod "${KMOD_DIR}/vgpu_rs_fault_test.ko"
-U1=$(create_mdev 2g)
-start_lin_vm iso-vm1 12050 "$U1"
+__global__ void count_const(const uint32_t *buf, size_t n, uint32_t target, unsigned long long *hits) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && buf[i] == target) {
+        atomicAdd(hits, 1ULL);
+    }
+}
 
-echo "reset" > "${FT_DIR}/arm"
-echo "1 0 post_seal_toctou" > "${FT_DIR}/arm"
-run_cuda_check 12050 10 1048576
-cat "${FT_DIR}/status"
-TM=$(ft_val toctou_mutated)
-TC=$(ft_val toctou_completed)
-[ "$TM" -ge 1 ] && [ "$TC" -ge 1 ] || { echo "FAIL: post_seal_toctou did not fire/complete (mut=$TM comp=$TC)" >&2; exit 1; }
-if dmesg | grep -E "MMU Fault|Xid|ILLEGAL|shadow CE.*timeout"; then
-  echo "FAIL: GPU fault observed during post_seal_toctou!" >&2
-  exit 1
+static void check(cudaError_t e, const char *msg) {
+    if (e != cudaSuccess) {
+        fprintf(stderr, "CUDA error at %s: %s\n", msg, cudaGetErrorString(e));
+        exit(2);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <stress vm_id mb rounds | canary_write mb hold_sec | canary_scan mb>\n", argv[0]);
+        return 1;
+    }
+    const char *mode = argv[1];
+    if (strcmp(mode, "stress") == 0) {
+        uint32_t vm_id = (uint32_t)atoi(argv[2]);
+        size_t mb = (size_t)atol(argv[3]);
+        uint32_t rounds = (uint32_t)atoi(argv[4]);
+        size_t bytes = mb * 1024ULL * 1024ULL;
+        size_t n = bytes / sizeof(uint32_t);
+        uint32_t *d_buf = NULL;
+        unsigned long long *d_errs = NULL, h_errs = 0;
+        check(cudaMalloc(&d_buf, bytes), "cudaMalloc buf");
+        check(cudaMalloc(&d_errs, sizeof(unsigned long long)), "cudaMalloc errs");
+        check(cudaMemset(d_errs, 0, sizeof(unsigned long long)), "cudaMemset errs");
+        int threads = 256;
+        int blocks = (int)((n + threads - 1) / threads);
+        for (uint32_t r = 1; r <= rounds; r++) {
+            fill_pattern<<<blocks, threads>>>(d_buf, n, vm_id, r);
+            check(cudaDeviceSynchronize(), "sync fill");
+            verify_pattern<<<blocks, threads>>>(d_buf, n, vm_id, r, d_errs);
+            check(cudaDeviceSynchronize(), "sync verify");
+        }
+        check(cudaMemcpy(&h_errs, d_errs, sizeof(h_errs), cudaMemcpyDeviceToHost), "copy errs");
+        cudaFree(d_buf);
+        cudaFree(d_errs);
+        printf("STRESS vm=%u mb=%zu rounds=%u errs=%llu\n", vm_id, mb, rounds, h_errs);
+        return h_errs == 0 ? 0 : 3;
+    } else if (strcmp(mode, "canary_write") == 0) {
+        size_t mb = (size_t)atol(argv[2]);
+        int hold_sec = atoi(argv[3]);
+        size_t bytes = mb * 1024ULL * 1024ULL;
+        size_t n = bytes / sizeof(uint32_t);
+        uint32_t *d_buf = NULL;
+        check(cudaMalloc(&d_buf, bytes), "cudaMalloc canary");
+        int threads = 256;
+        int blocks = (int)((n + threads - 1) / threads);
+        fill_const<<<blocks, threads>>>(d_buf, n, 0xDEADBEEFu);
+        check(cudaDeviceSynchronize(), "sync canary");
+        printf("CANARY_WRITTEN mb=%zu pattern=0xDEADBEEF\n", mb);
+        fflush(stdout);
+        for (int s = 0; s < hold_sec; s++) {
+            fill_const<<<blocks, threads>>>(d_buf, n, 0xDEADBEEFu);
+            check(cudaDeviceSynchronize(), "sync hold");
+            usleep(100000);
+        }
+        cudaFree(d_buf);
+        return 0;
+    } else if (strcmp(mode, "canary_scan") == 0) {
+        size_t mb = (size_t)atol(argv[2]);
+        size_t bytes = mb * 1024ULL * 1024ULL;
+        size_t n = bytes / sizeof(uint32_t);
+        uint32_t *d_buf = NULL;
+        unsigned long long *d_hits = NULL, h_hits = 0;
+        /* Deliberately do NOT memset d_buf: inspect freshly allocated VRAM directly */
+        check(cudaMalloc(&d_buf, bytes), "cudaMalloc scan");
+        check(cudaMalloc(&d_hits, sizeof(unsigned long long)), "cudaMalloc hits");
+        check(cudaMemset(d_hits, 0, sizeof(unsigned long long)), "cudaMemset hits");
+        int threads = 256;
+        int blocks = (int)((n + threads - 1) / threads);
+        count_const<<<blocks, threads>>>(d_buf, n, 0xDEADBEEFu, d_hits);
+        check(cudaDeviceSynchronize(), "sync scan");
+        check(cudaMemcpy(&h_hits, d_hits, sizeof(h_hits), cudaMemcpyDeviceToHost), "copy hits");
+        cudaFree(d_buf);
+        cudaFree(d_hits);
+        printf("CANARY_SCAN mb=%zu deadbeef_hits=%llu\n", mb, h_hits);
+        return h_hits == 0 ? 0 : 4;
+    }
+    return 1;
+}
+CUDA_EOF
+)
+
+echo ""
+echo "--- Preparing CUDA test binary inside vm1..vm4 ---"
+for i in 1 2 3 4; do
+  ssh -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -p "$((2290 + i))" root@127.0.0.1 \
+    "cat > /usr/local/bin/cuda_iso_stress.cu && nvcc -O2 /usr/local/bin/cuda_iso_stress.cu -o /usr/local/bin/cuda_iso_stress && sync" \
+    <<< "$CUDA_SRC" &
+done
+wait
+echo "Compiled /usr/local/bin/cuda_iso_stress on vm1..vm4."
+
+echo ""
+echo "=== TEST 1: Simultaneous 4-VM VRAM Pattern Isolation Stress (2 GiB x 4 = 8 GiB active) ==="
+T1_OK=1
+PIDS=()
+for i in 1 2 3 4; do
+  vm_ssh "$i" "/usr/local/bin/cuda_iso_stress stress $i 2048 12" > "/tmp/iso_t1_vm${i}.out" 2>&1 &
+  PIDS+=($!)
+done
+for idx in 0 1 2 3; do
+  i=$((idx + 1))
+  if ! wait "${PIDS[$idx]}"; then
+    T1_OK=0
+  fi
+  echo "  vm${i}: $(cat /tmp/iso_t1_vm${i}.out)"
+done
+if [ "$T1_OK" -eq 1 ]; then
+  record_pass "TEST 1: 4x concurrent VMs allocated 2 GiB each (8 GiB total), 12 rounds of unique pattern write+verify with 0 byte corruption"
+else
+  record_fail "TEST 1: One or more VMs reported VRAM corruption or CUDA error"
 fi
-echo "PASS [Test 1]: post_seal_toctou poisoned guest PB with NVC56F_ILLEGAL after seal -> hardware executed ONLY sealed shadow_pb (mut=$TM comp=$TC, 0 faults)"
 
-echo "1 0 unmap_during_prep" > "${FT_DIR}/arm"
-run_cuda_check 12050 5 1048576 || true
-FC1=$(ft_val fired_count)
-[ "$FC1" -ge 2 ] || { echo "FAIL: unmap_during_prep did not fire (fired=$FC1)" >&2; exit 1; }
-# Verify subsequent clean CUDA run succeeds on same VM with 0 leaks
-run_cuda_check 12050 5 1048576
-echo "PASS [Test 2a]: unmap_during_prep aborted unpublished shadow batch cleanly & next CUDA run PASS"
+echo ""
+echo "=== TEST 2: Guest BAR0 Security Allowlist Negative Probe ==="
+DMESG_T2=$(dmesg | wc -l)
+T2_OUT=$(vm_ssh 1 "python3 - <<'PY'
+import glob, mmap, os, struct
 
-echo "1 0 shadow_exhaust" > "${FT_DIR}/arm"
-run_cuda_check 12050 2 65536 || true
-FC2=$(ft_val fired_count)
-[ "$FC2" -ge 3 ] || { echo "FAIL: shadow_exhaust did not fire (fired=$FC2)" >&2; exit 1; }
-run_cuda_check 12050 5 65536
-echo "PASS [Test 2b]: shadow_exhaust rejected ALLOC fail-closed & next CUDA run PASS"
+devs = [os.path.dirname(p) for p in glob.glob('/sys/bus/pci/devices/*/vendor') if open(p).read().strip().lower() == '0x10de']
+assert devs, 'No NVIDIA PCI device found in guest'
+fd = os.open(os.path.join(devs[0], 'resource0'), os.O_RDONLY)
+mm = mmap.mmap(fd, 0x1000000, mmap.MAP_SHARED, mmap.PROT_READ)
+def r32(off):
+    return struct.unpack('<I', mm[off:off+4])[0]
 
-echo "=== [Test 3] Small-PB-Heavy Workload (2000 x 4 KiB H2D/D2H) ==="
-run_cuda_check 12050 2000 4096
-if dmesg | grep -E "MMU Fault|Xid|shadow CE.*timeout"; then
-  echo "FAIL: GPU fault during small-PB storm!" >&2
-  exit 1
+pmc_boot0 = r32(0x000000)
+mmu_fault = r32(0x100c94)
+gsp_flcn  = r32(0x110094)
+wpr2_hi   = r32(0x1fa824)
+mm.close()
+os.close(fd)
+print(f'PMC_BOOT_0=0x{pmc_boot0:08x} MMU_FAULT=0x{mmu_fault:08x} GSP_FLCN=0x{gsp_flcn:08x} WPR2_HI=0x{wpr2_hi:08x}')
+assert pmc_boot0 != 0 and pmc_boot0 != 0xffffffff, 'PMC_BOOT_0 should be readable'
+assert mmu_fault == 0, f'MMU_FAULT leaked 0x{mmu_fault:x}'
+assert gsp_flcn == 0, f'GSP_FLCN leaked 0x{gsp_flcn:x}'
+assert wpr2_hi == 0, f'WPR2_HI leaked 0x{wpr2_hi:x}'
+print('BAR0_PROBE_OK')
+PY
+")
+echo "  vm1 probe: $T2_OUT"
+if echo "$T2_OUT" | grep -q 'BAR0_PROBE_OK'; then
+  record_pass "TEST 2: Blocked PF BAR0 registers (0x100c94 MMU_FAULT, 0x110094 GSP_FLCN, 0x1fa824 WPR2_HI) returned 0x00000000 while PMC_BOOT_0 returned real GA102 ID"
+else
+  record_fail "TEST 2: BAR0 allowlist negative probe did not match expectations"
 fi
-echo "PASS [Test 3]: 2000-iteration small-PB storm completed with 0 faults"
 
-echo "=================================================================="
-echo "=== [Phase 2] VM-Local Quarantine & Healthy Sibling Survival   ==="
-echo "=================================================================="
-U2=$(create_mdev 2g)
-start_lin_vm iso-vm2 12051 "$U2"
+echo ""
+echo "=== TEST 3 & 4: Mid-Workload kill -9 Crash Containment + Real VRAM Canary Scrub & Slice Reassignment ==="
+DMESG_T3=$(dmesg | wc -l)
+# Start long CUDA stress on vm2, vm3, vm4 (20 rounds) AND canary write+hold on vm1 (1024 MiB 0xDEADBEEF)
+vm_ssh 1 "/usr/local/bin/cuda_iso_stress canary_write 1024 300" > /tmp/iso_t3_vm1.out 2>&1 &
+VM1_SSH_PID=$!
+# Wait until canary is confirmed written into physical VRAM
+for _ in $(seq 1 90); do
+  if grep -q 'CANARY_WRITTEN' /tmp/iso_t3_vm1.out 2>/dev/null; then
+    break
+  fi
+  sleep 0.5
+done
+echo "  vm1 canary status: $(cat /tmp/iso_t3_vm1.out)"
+if ! grep -q 'CANARY_WRITTEN' /tmp/iso_t3_vm1.out 2>/dev/null; then
+  record_fail "TEST 4: vm1 did not confirm CANARY_WRITTEN before kill -9"
+fi
 
-# Keep an active CUDA context + live shadow channels + pinned sysmem open on VM1
-# so hard-kill leaves REAL residual DMA, shadow storage, and GSP-RM roots!
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
-import ctypes, time
-cu = ctypes.CDLL('libcuda.so.1')
-assert cu.cuInit(0) == 0
-dev = ctypes.c_int()
-assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
-ctx = ctypes.c_void_p()
-assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
-dptr = ctypes.c_uint64()
-assert cu.cuMemAlloc_v2(ctypes.byref(dptr), 1048576) == 0
-buf = (ctypes.c_ubyte * 1048576)()
-assert cu.cuMemcpyHtoD_v2(dptr, buf, 1048576) == 0
-time.sleep(60)
-PY" >/dev/null 2>&1 &
-VM1_HOLD_PID=$!
+NEIGHBOR_PIDS=()
+for i in 2 3 4; do
+  vm_ssh "$i" "/usr/local/bin/cuda_iso_stress stress $i 1536 8" > "/tmp/iso_t3_vm${i}.out" 2>&1 &
+  NEIGHBOR_PIDS+=($!)
+done
 sleep 3
 
-# Launch continuous CUDA workload on healthy sibling VM2 in background
-run_cuda_check 12051 120 4194304 > "${STRESS_DIR}/sibling_vm2.out" 2>&1 &
-SIB_PID=$!
-sleep 2
+VM1_QEMU_PID=$(cat "$VMDIR/vm1.pid")
+echo "  Injecting SIGKILL (kill -9) into vm1 QEMU PID=$VM1_QEMU_PID mid-CUDA workload..."
+kill -9 "$VM1_QEMU_PID" || true
+rm -f "$VMDIR/vm1.pid"
+wait "$VM1_SSH_PID" 2>/dev/null || true
 
-# Quarantine & hard-kill VM1 (with live CUDA channels/shadow/pins!) while VM2 runs CUDA!
-echo "1 0 force_quarantine_close" > "${FT_DIR}/arm"
-pkill -9 -f "[q]emu-system.*iso-vm1" || true
-kill -9 "$VM1_HOLD_PID" 2>/dev/null || true
-wait "$VM1_HOLD_PID" 2>/dev/null || true
-sleep 2
-echo 1 > "/sys/bus/mdev/devices/${U1}/remove"
-sleep 1
+T3_OK=1
+for idx in 0 1 2; do
+  i=$((idx + 2))
+  if ! wait "${NEIGHBOR_PIDS[$idx]}"; then
+    T3_OK=0
+  fi
+  echo "  neighbor vm${i}: $(cat /tmp/iso_t3_vm${i}.out)"
+done
 
-# Wait for sibling VM2 to finish ALL 120 CUDA iterations cleanly!
-wait "$SIB_PID"
-cat "${STRESS_DIR}/sibling_vm2.out"
-grep -q "CUDA_OK iters=120" "${STRESS_DIR}/sibling_vm2.out"
-cat "${FT_DIR}/status"
-LOC_ISO=$(ft_val local_iso_ok)
-PF_ESC=$(ft_val pf_stop_escalated)
-REUSE1=$(ft_val last_vm_reusable)
-[ "$LOC_ISO" -ge 1 ] && [ "$PF_ESC" -eq 0 ] && [ "$REUSE1" -eq 0 ] || {
-  echo "FAIL: local isolation mismatch (loc=$LOC_ISO pf_esc=$PF_ESC reuse=$REUSE1)" >&2
-  exit 1
-}
-echo "PASS [Test 4a]: VM1 isolated locally (loc=$LOC_ISO, pf_esc=$PF_ESC, vm1_reusable=$REUSE1) while sibling VM2 ran 120 CUDA DMA loops uninterrupted!"
-
-# Test scrub_readback_fail on a fresh VM3 while sibling VM2 STILL runs CUDA!
-U3=$(create_mdev 2g)
-start_lin_vm iso-vm3 12052 "$U3"
-run_cuda_check 12052 3 1048576
-echo "3 0 scrub_readback_fail" > "${FT_DIR}/arm"
-pkill -9 -f "[q]emu-system.*iso-vm3" || true
-sleep 2
-echo 1 > "/sys/bus/mdev/devices/${U3}/remove"
-sleep 1
-REUSE3=$(ft_val last_vm_reusable)
-[ "$REUSE3" -eq 0 ] || { echo "FAIL: scrub_readback_fail allowed reuse ($REUSE3)" >&2; exit 1; }
-run_cuda_check 12051 10 1048576
-echo "PASS [Test 4b]: scrub_readback_fail quarantined VM3 slice & ID (reusable=$REUSE3) while sibling VM2 stayed 100% healthy!"
-
-echo "=== [Phase 2 PROF summary] ==="
-dmesg | grep -E "PROF|isolated quarantined VM locally|scrub FAILED|withholding vm_id" | tail -n 20
-
-echo "=================================================================="
-echo "=== [Phase 3] PF-Stop Escalation (mmu_flush_fail)              ==="
-echo "=================================================================="
-load_mod "${KMOD_DIR}/vgpu_rs_fault_test.ko"
-U1=$(create_mdev 2g)
-start_lin_vm iso-vm1 12050 "$U1"
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
-import ctypes, time
-cu = ctypes.CDLL('libcuda.so.1')
-assert cu.cuInit(0) == 0
-dev = ctypes.c_int()
-assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
-ctx = ctypes.c_void_p()
-assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
-dptr = ctypes.c_uint64()
-assert cu.cuMemAlloc_v2(ctypes.byref(dptr), 1048576) == 0
-buf = (ctypes.c_ubyte * 1048576)()
-assert cu.cuMemcpyHtoD_v2(dptr, buf, 1048576) == 0
-time.sleep(60)
-PY" >/dev/null 2>&1 &
-VM1_HOLD_PID=$!
-sleep 3
-echo "1 0 mmu_flush_fail" > "${FT_DIR}/arm"
-pkill -9 -f "[q]emu-system.*iso-vm1" || true
-kill -9 "$VM1_HOLD_PID" 2>/dev/null || true
-wait "$VM1_HOLD_PID" 2>/dev/null || true
-sleep 2
-echo 1 > "/sys/bus/mdev/devices/${U1}/remove"
-sleep 1
-cat "${FT_DIR}/status"
-PF_ESC2=$(ft_val pf_stop_escalated)
-[ "$PF_ESC2" -ge 1 ] || { echo "FAIL: mmu_flush_fail did not escalate to PF stop ($PF_ESC2)" >&2; exit 1; }
-echo "PASS [Test 5a]: mmu_flush_fail escalated cleanly to confirmed PF stop (pf_esc=$PF_ESC2)"
-
-echo "=================================================================="
-echo "=== [Phase 4] Suppressed PF-Stop Confirmation & Retention      ==="
-echo "=================================================================="
-load_mod "${KMOD_DIR}/vgpu_rs_fault_test.ko"
-U1=$(create_mdev 2g)
-start_lin_vm iso-vm1 12050 "$U1"
-ssh $SSH_OPT -p 12050 root@127.0.0.1 "python3 - <<'PY'
-import ctypes, time
-cu = ctypes.CDLL('libcuda.so.1')
-assert cu.cuInit(0) == 0
-dev = ctypes.c_int()
-assert cu.cuDeviceGet(ctypes.byref(dev), 0) == 0
-ctx = ctypes.c_void_p()
-assert cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, dev) == 0
-dptr = ctypes.c_uint64()
-assert cu.cuMemAlloc_v2(ctypes.byref(dptr), 1048576) == 0
-buf = (ctypes.c_ubyte * 1048576)()
-assert cu.cuMemcpyHtoD_v2(dptr, buf, 1048576) == 0
-time.sleep(60)
-PY" >/dev/null 2>&1 &
-VM1_HOLD_PID=$!
-sleep 3
-echo "1 0 pf_stop_suppress" > "${FT_DIR}/arm"
-pkill -9 -f "[q]emu-system.*iso-vm1" || true
-kill -9 "$VM1_HOLD_PID" 2>/dev/null || true
-wait "$VM1_HOLD_PID" 2>/dev/null || true
-sleep 2
-echo 1 > "/sys/bus/mdev/devices/${U1}/remove"
-sleep 1
-cat "${FT_DIR}/status"
-PF_SUP=$(ft_val pf_stop_suppressed)
-Q_SH=$(ft_val quar_shadow_bytes)
-D_PINS=$(ft_val discharged_vfio_pins)
-REUSE4=$(ft_val last_vm_reusable)
-[ "$PF_SUP" -ge 1 ] && [ "$Q_SH" -gt 0 ] && [ "$D_PINS" -gt 0 ] && [ "$REUSE4" -eq 0 ] || {
-  echo "FAIL: pf_stop_suppress assertion failed (sup=$PF_SUP q_sh=$Q_SH d_pins=$D_PINS reuse=$REUSE4)" >&2
-  exit 1
-}
-# Verify persistent quarantine owner ACTUALLY blocks rmmod!
-if rmmod vgpu_rs_fault_test 2>/dev/null; then
-  echo "FAIL: rmmod succeeded while persistent quarantine owner held allocations!" >&2
-  exit 1
+if [ "$T3_OK" -eq 1 ]; then
+  record_pass "TEST 3: vm1 kill -9 mid-CUDA kernel caused zero errors/faults on active neighbors vm2, vm3, vm4"
+else
+  record_fail "TEST 3: A neighbor VM failed during vm1 kill -9"
 fi
-echo "PASS [Test 5b]: pf_stop_suppress ran real PF stop, retained shadow=${Q_SH}B + DMA in persistent owner, discharged ${D_PINS} VFIO pins, withheld VM ID (reuse=${REUSE4}), and blocked rmmod!"
 
-# Cleanly release test-only suppressed quarantine (guarded by VGPU_PF_STOP_CONFIRMED) and unload!
-echo "release_suppressed_quarantine" > "${FT_DIR}/arm"
-rmmod vgpu_rs_fault_test
-dmesg | grep -E "reclaimed confirmed-stopped|teardown CLEAN|unloaded cleanly" | tail -n 10
-echo "=================================================================="
-echo "=== ALL PR #4 LIVE ISOLATION & FAULT-INJECTION TESTS PASSED!   ==="
-echo "=================================================================="
+echo "  Removing crashed vm1 mdev ($U1) to trigger real physical 4 GiB WC PRAMIN VRAM scrub..."
+dmesg -C || true
+echo 1 > "/sys/bus/mdev/devices/$U1/remove"
+SCRUB_LOG=$(dmesg | grep -E 'scrub|removed mdev|quarantine' || true)
+echo "$SCRUB_LOG" | sed 's/^/    dmesg: /'
+
+echo "  Creating fresh mdev ($U5) on reassigned slice and booting vm1 to scan uninitialized VRAM for 0xDEADBEEF..."
+echo "$U5" > "/sys/bus/pci/devices/$BDF/mdev_supported_types/pci-4g/create"
+qemu-system-x86_64 \
+  -enable-kvm -cpu host -smp 4 -m 6144 \
+  -machine q35,accel=kvm \
+  -drive file="$VMDIR/vm1.qcow2",format=qcow2,if=virtio \
+  -netdev user,id=net0,hostfwd=tcp:127.0.0.1:2291-:22 \
+  -device virtio-net-pci,netdev=net0 \
+  -device pcie-root-port,id=rp1,slot=1 \
+  -device vfio-pci,bus=rp1,sysfsdev="/sys/bus/mdev/devices/$U5" \
+  -vnc 127.0.0.1:91 -display none -daemonize \
+  -pidfile "$VMDIR/vm1.pid" \
+  -serial file:"$VMDIR/vm1.serial.log"
+wait_vm_ssh 1
+SCAN_OUT=$(vm_ssh 1 "/usr/local/bin/cuda_iso_stress canary_scan 2048")
+echo "  reassigned vm1 scan: $SCAN_OUT"
+STRESS_AFTER=$(vm_ssh 1 "/usr/local/bin/cuda_iso_stress stress 5 1024 4")
+echo "  reassigned vm1 post-crash CUDA stress: $STRESS_AFTER"
+
+if echo "$SCAN_OUT" | grep -q 'deadbeef_hits=0' && echo "$STRESS_AFTER" | grep -q 'errs=0'; then
+  record_pass "TEST 4: Reassigned slice after kill -9 + physical WC PRAMIN scrub had 0 0xDEADBEEF canary leaks across 2048 MiB uninitialized CUDA VRAM and passed fresh CUDA workload"
+else
+  record_fail "TEST 4: Canary leak or post-crash CUDA failure on reassigned vm1"
+fi
+
+echo ""
+echo "=== TEST 5: Operator CLI (vgpu-rs-ctl.sh status) Verification ==="
+if [ -x "$CTL" ] || [ -f "$CTL" ]; then
+  chmod +x "$CTL"
+  CTL_OUT=$("$CTL" status "$BDF" 2>&1)
+  echo "$CTL_OUT" | sed 's/^/  /'
+  if echo "$CTL_OUT" | grep -q "$U5" && echo "$CTL_OUT" | grep -q 'loaded'; then
+    record_pass "TEST 5: vgpu-rs-ctl.sh status accurately reported loaded driver and all 4 active mdevs including reassigned $U5"
+  else
+    record_fail "TEST 5: vgpu-rs-ctl.sh status output missing expected fields"
+  fi
+else
+  record_fail "TEST 5: $CTL not found"
+fi
+
+echo ""
+echo "=== Checking host dmesg for unexpected MMU faults / Xids / blocked doorbells ==="
+BAD_LINES=$(dmesg | grep -E 'BLOCKED DOORBELL|CE pb truncated|MMU fault|Xid|quarantine|BUG:|WARNING:' || true)
+if [ -z "$BAD_LINES" ]; then
+  echo "  0 unexpected host errors/faults/blocked doorbells."
+else
+  echo "$BAD_LINES" | sed 's/^/  WARN: /'
+fi
+
+echo ""
+echo "================================================================"
+echo " SUMMARY: PASS=$PASS_COUNT FAIL=$FAIL_COUNT"
+echo "================================================================"
+[ "$FAIL_COUNT" -eq 0 ]

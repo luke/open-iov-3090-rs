@@ -48,9 +48,22 @@ pub struct VgpuCeChanRegsC {
     pub host_sem_hi: u32,
     pub host_sem_lo: u32,
     pub host_sem_pay: u32,
+    pub host_sem_pay_hi: u32,
     pub host_sem_hi2: u32,
     pub host_sem_lo2: u32,
     pub host_sem_pay2: u32,
+    pub dst_blk_size: u32,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub dst_depth: u32,
+    pub dst_layer: u32,
+    pub dst_origin: u32,
+    pub src_blk_size: u32,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_depth: u32,
+    pub src_layer: u32,
+    pub src_origin: u32,
 }
 
 impl From<VgpuCeChanRegsC> for CeChanRegs {
@@ -77,9 +90,22 @@ impl From<VgpuCeChanRegsC> for CeChanRegs {
             host_sem_hi: c.host_sem_hi,
             host_sem_lo: c.host_sem_lo,
             host_sem_pay: c.host_sem_pay,
+            host_sem_pay_hi: c.host_sem_pay_hi,
             host_sem_hi2: c.host_sem_hi2,
             host_sem_lo2: c.host_sem_lo2,
             host_sem_pay2: c.host_sem_pay2,
+            dst_blk_size: c.dst_blk_size,
+            dst_width: c.dst_width,
+            dst_height: c.dst_height,
+            dst_depth: c.dst_depth,
+            dst_layer: c.dst_layer,
+            dst_origin: c.dst_origin,
+            src_blk_size: c.src_blk_size,
+            src_width: c.src_width,
+            src_height: c.src_height,
+            src_depth: c.src_depth,
+            src_layer: c.src_layer,
+            src_origin: c.src_origin,
         }
     }
 }
@@ -109,9 +135,22 @@ impl From<CeChanRegs> for VgpuCeChanRegsC {
             host_sem_hi: r.host_sem_hi,
             host_sem_lo: r.host_sem_lo,
             host_sem_pay: r.host_sem_pay,
+            host_sem_pay_hi: r.host_sem_pay_hi,
             host_sem_hi2: r.host_sem_hi2,
             host_sem_lo2: r.host_sem_lo2,
             host_sem_pay2: r.host_sem_pay2,
+            dst_blk_size: r.dst_blk_size,
+            dst_width: r.dst_width,
+            dst_height: r.dst_height,
+            dst_depth: r.dst_depth,
+            dst_layer: r.dst_layer,
+            dst_origin: r.dst_origin,
+            src_blk_size: r.src_blk_size,
+            src_width: r.src_width,
+            src_height: r.src_height,
+            src_depth: r.src_depth,
+            src_layer: r.src_layer,
+            src_origin: r.src_origin,
         }
     }
 }
@@ -922,7 +961,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
 }
 
 /// Validate a guest GPFIFO entry and rebuild a host GPE pointing strictly to
-/// `(host_pb_va, host_dw)` inside the host-owned shadow PB ring.
+/// the reservation-relative shadow PB span `(pb_off_dw, host_dw)` inside
+/// `[SHADOW_PB_VA, SHADOW_PB_VA + pb_cap_dw * 4)`.
 ///
 /// # Safety
 /// `out_gpe0` and `out_gpe1` must be non-null and aligned.
@@ -930,7 +970,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
 pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
     guest_gpe0: u32,
     guest_gpe1: u32,
-    host_pb_va: u64,
+    pb_off_dw: u32,
+    pb_cap_dw: u32,
     host_dw: u32,
     out_gpe0: *mut u32,
     out_gpe1: *mut u32,
@@ -942,7 +983,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
     {
         return VGPU_ERR_INVAL;
     }
-    let Some((g0, g1)) = ce_validate_and_rebuild_gpe(guest_gpe0, guest_gpe1, host_pb_va, host_dw)
+    let Some((g0, g1)) =
+        ce_validate_and_rebuild_gpe(guest_gpe0, guest_gpe1, pb_off_dw, pb_cap_dw, host_dw)
     else {
         return VGPU_ERR_DENIED;
     };
@@ -954,19 +996,21 @@ pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
 }
 
 /// Emit the 14-dword host-generated `NVC56F` completion PB (`SYS_MEMBAR` +
-/// 64-bit WFI semaphore release + guest sticky `host_sem` restore) into `out_pb`.
+/// 64-bit WFI semaphore release to canonical `SHADOW_COMP_VA` + full guest
+/// sticky `host_sem` LO/HI restore) into `out_pb`.
 ///
 /// # Safety
 /// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
     out_pb: *mut u32,
     out_cap_dw: u32,
-    comp_va: u64,
     submit_seq: u64,
     restore_sem_lo: u32,
     restore_sem_hi: u32,
-    restore_sem_pay: u32,
+    restore_sem_pay_lo: u32,
+    restore_sem_pay_hi: u32,
     out_written_dw: *mut u32,
 ) -> i32 {
     let Ok(cap) = usize::try_from(out_cap_dw) else {
@@ -984,11 +1028,11 @@ pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
     let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
     let Some(n) = ce_build_completion_pb(
         buf,
-        comp_va,
         submit_seq,
         restore_sem_lo,
         restore_sem_hi,
-        restore_sem_pay,
+        restore_sem_pay_lo,
+        restore_sem_pay_hi,
     ) else {
         return VGPU_ERR_DENIED;
     };

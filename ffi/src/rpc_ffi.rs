@@ -52,8 +52,12 @@ pub struct VgpuChanShadowPrepC {
     pub gp_entries: u32,
     pub pad: u32,
     pub userd_dma: u64,
+    pub userd_size: u64,
     pub mthdbuf_dma: u64,
+    pub mthdbuf_size: u64,
     pub inst_dma: u64,
+    pub inst_size: u64,
+    pub gpfifo_bytes: u64,
 }
 
 #[repr(C)]
@@ -401,8 +405,12 @@ impl RpcMedOps for CRpcOps {
                 gp_offset: out.gp_offset,
                 gp_entries: out.gp_entries,
                 userd_dma: out.userd_dma,
+                userd_size: out.userd_size,
                 mthdbuf_dma: out.mthdbuf_dma,
+                mthdbuf_size: out.mthdbuf_size,
                 inst_dma: out.inst_dma,
+                inst_size: out.inst_size,
+                gpfifo_bytes: out.gpfifo_bytes,
             })
         } else {
             None

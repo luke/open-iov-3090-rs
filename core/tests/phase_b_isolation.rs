@@ -806,18 +806,36 @@ fn ce_shadow_ring_and_channel_priv_policy() {
     assert_eq!(ring.retire_up_to(1, 2, 0).retired_count, 0);
     assert!(!ring.reset_after_confirmed_isolation(false));
 
-    // Retire seq=1 -> frees 80 dw; now 60 dw wraps to 0..60 cleanly (consumed = 48 + 60 = 108).
+    // Retire seq=1 -> ring becomes empty so PB cursor normalizes to 0 (no wasted tail padding!).
     let ret1 = ring.retire_up_to(1, 2, 1);
     assert_eq!(ret1.retired_count, 1);
     assert_eq!(ret1.new_guest_gp_get, 2);
     assert_eq!(ret1.remaining_leases, 0);
-    let (st2, r2) = ring.reserve(60, 2, 5);
-    assert_eq!(st2, ReserveStatus::Ok);
-    assert_eq!(r2.pb_start_dw, 0);
-    assert_eq!(r2.pb_consumed_dw, 108);
+    // Full-capacity reservation fits immediately on empty ring even after nonzero previous tail!
+    let (st_full, r_full) = ring.reserve(128, 2, 3);
+    assert_eq!(st_full, ReserveStatus::Ok);
+    assert_eq!(r_full.pb_start_dw, 0);
+    assert_eq!(r_full.pb_consumed_dw, 128);
+    assert!(ring.abort_unpublished());
+
+    // Non-empty wrap accounting: publish 80 dw (tail=80), publish 20 dw (tail=100), retire first 80 dw
+    // (head=80, tail=100, used=20, tail_rem=28), then reserve 40 dw -> wraps to 0 (consumed = 28 + 40 = 68)!
+    let (st2a, _) = ring.reserve(80, 2, 4);
+    assert_eq!(st2a, ReserveStatus::Ok);
+    assert!(ring.seal());
+    assert_eq!(ring.publish(1, 2, 2), Some(5));
+    let (st2b, _) = ring.reserve(20, 2, 6);
+    assert_eq!(st2b, ReserveStatus::Ok);
+    assert!(ring.seal());
+    assert_eq!(ring.publish(1, 2, 3), Some(7));
+    assert_eq!(ring.retire_up_to(1, 2, 2).retired_count, 1);
+    let (st2c, r2c) = ring.reserve(40, 2, 8);
+    assert_eq!(st2c, ReserveStatus::Ok);
+    assert_eq!(r2c.pb_start_dw, 0);
+    assert_eq!(r2c.pb_consumed_dw, 68);
     assert!(ring.seal());
     assert!(ring.publish(1, 2, u64::MAX).is_none()); // sequence exhaustion fail-closed
-    assert_eq!(ring.publish(1, 2, 2), Some(5));
+    assert_eq!(ring.publish(1, 2, 4), Some(9));
     assert!(ring.reset_after_confirmed_isolation(true));
     assert_eq!(ring.in_flight_count(), 0);
 }

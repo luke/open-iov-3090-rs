@@ -1034,9 +1034,22 @@ struct vgpu_ce_chan_regs {
     uint32_t host_sem_hi;
     uint32_t host_sem_lo;
     uint32_t host_sem_pay;
+    uint32_t host_sem_pay_hi;
     uint32_t host_sem_hi2;
     uint32_t host_sem_lo2;
     uint32_t host_sem_pay2;
+    uint32_t dst_blk_size;
+    uint32_t dst_width;
+    uint32_t dst_height;
+    uint32_t dst_depth;
+    uint32_t dst_layer;
+    uint32_t dst_origin;
+    uint32_t src_blk_size;
+    uint32_t src_width;
+    uint32_t src_height;
+    uint32_t src_depth;
+    uint32_t src_layer;
+    uint32_t src_origin;
 };
 
 typedef int32_t  (*vgpu_ce_pin_gpa_fn)(void *ctx, uint64_t gpa, uint64_t *out_hdma);
@@ -1126,8 +1139,12 @@ struct vgpu_chan_shadow_prep {
     uint32_t gp_entries;
     uint32_t pad;
     uint64_t userd_dma;
+    uint64_t userd_size;
     uint64_t mthdbuf_dma;
+    uint64_t mthdbuf_size;
     uint64_t inst_dma;
+    uint64_t inst_size;
+    uint64_t gpfifo_bytes;
 };
 
 struct vgpu_chan_alloc_commit {
@@ -1275,8 +1292,8 @@ int32_t  vgpu_ce_shadow_publish_v1(void *storage, uint64_t vm_gen, uint64_t chan
 int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t completed_seq, struct vgpu_ce_shadow_retire *out_summary);
 int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
 int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
-int32_t  vgpu_ce_shadow_rebuild_gpe_v1(uint32_t guest_gpe0, uint32_t guest_gpe1, uint64_t host_pb_va, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
-int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t comp_va, uint64_t submit_seq, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay, uint32_t *out_written_dw);
+int32_t  vgpu_ce_shadow_rebuild_gpe_v1(uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t pb_off_dw, uint32_t pb_cap_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
+int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
 
 #ifdef __cplusplus
 }

@@ -26,8 +26,8 @@ use vgpu_core::rpc_med::{
     AllocClassKind, CtrlLocalAction, STATIC_INFO_MIN_LEN, chan_requests_phys_ce,
     classify_alloc_class, classify_ctrl_local, compute_guest_work_token, enforce_chan_alloc_flags,
     patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid, remap_chan_upg,
-    validate_alloc_mem_bounds, validate_guest_root_alloc_handle, validate_promote_bounds,
-    validate_rpc_fb_buf,
+    shadow_chan_child_allowed, validate_alloc_mem_bounds, validate_guest_root_alloc_handle,
+    validate_promote_bounds, validate_rpc_fb_buf,
 };
 use vgpu_core::types::VramSlice;
 
@@ -94,8 +94,12 @@ pub struct ChanShadowPrep {
     pub gp_offset: u64,
     pub gp_entries: u32,
     pub userd_dma: u64,
+    pub userd_size: u64,
     pub mthdbuf_dma: u64,
+    pub mthdbuf_size: u64,
     pub inst_dma: u64,
+    pub inst_size: u64,
+    pub gpfifo_bytes: u64,
 }
 
 /// Decoded channel allocation metadata passed to [`RpcMedOps::alloc_chan_commit`].
@@ -760,9 +764,20 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         g_inst_is_sys,
                         g_mthd_sz,
                     ) {
-                        if p.shadow_hdl != 0 && p.gp_offset != 0 && p.gp_entries != 0 && p.userd_dma != 0 {
+                        let gp_need_bytes = u64::from(p.gp_entries).saturating_mul(8u64);
+                        if p.shadow_hdl != 0
+                            && p.gp_offset != 0
+                            && p.gp_entries != 0
+                            && p.gpfifo_bytes >= gp_need_bytes
+                            && p.userd_dma != 0
+                            && p.userd_size >= 0x200u64
+                            && p.inst_dma != 0
+                            && p.inst_size >= 0x1000u64
+                        {
                             prep = p;
                             shadow_hdl = p.shadow_hdl;
+                        } else if p.shadow_hdl != 0 {
+                            ops.alloc_chan_abort_shadow(p.shadow_hdl, true);
                         }
                     }
                     if shadow_hdl == 0 {
@@ -798,12 +813,19 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
                         return;
                     };
-                    let substituted = if shadow_hdl != 0 {
-                        match k {
-                            0 | 2 if prep.inst_dma != 0 => {
-                                let orig_sz = rd_u64(dp, 8).unwrap_or(0);
-                                if orig_sz != 0 {
+                    if shadow_hdl != 0 && k < 4 {
+                        // On shadowed channels, EVERY fetch/control descriptor (instanceMem=0,
+                        // userdMem=1, ramfcMem=2, methodBuf=3) MUST be strictly bounded by its
+                        // host-owned allocation capacity and NEVER fall back to guest translation!
+                        let orig_base = rd_u64(dp, 0).unwrap_or(0);
+                        let orig_sz = rd_u64(dp, 8).unwrap_or(0);
+                        let ok_desc = match k {
+                            0 | 2 => {
+                                if orig_sz == 0 && orig_base == 0 {
+                                    true
+                                } else if orig_sz > 0 && orig_sz <= prep.inst_size && prep.inst_dma != 0 {
                                     let _ = wr_u64(dp, 0, prep.inst_dma);
+                                    let _ = wr_u64(dp, 8, orig_sz);
                                     let _ = wr_u32(dp, 16, 1); // ADDR_SYSMEM
                                     let _ = wr_u32(dp, 20, 0); // NV_MEMORY_CACHED
                                     true
@@ -812,18 +834,26 @@ fn handle_rm_alloc<O: RpcMedOps>(
                                 }
                             }
                             1 => {
-                                let orig_sz = rd_u64(dp, 8).unwrap_or(0);
-                                let sz = if orig_sz != 0 { orig_sz } else { 0x200u64 };
-                                let _ = wr_u64(dp, 0, prep.userd_dma);
-                                let _ = wr_u64(dp, 8, sz);
-                                let _ = wr_u32(dp, 16, 1); // ADDR_SYSMEM
-                                let _ = wr_u32(dp, 20, 0); // NV_MEMORY_CACHED
-                                true
+                                let eff_sz = if orig_sz != 0 { orig_sz } else { 0x200u64 };
+                                if eff_sz <= prep.userd_size && prep.userd_dma != 0 {
+                                    let _ = wr_u64(dp, 0, prep.userd_dma);
+                                    let _ = wr_u64(dp, 8, eff_sz);
+                                    let _ = wr_u32(dp, 16, 1); // ADDR_SYSMEM
+                                    let _ = wr_u32(dp, 20, 0); // NV_MEMORY_CACHED
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                            3 if prep.mthdbuf_dma != 0 => {
-                                let orig_sz = rd_u64(dp, 8).unwrap_or(0);
-                                if orig_sz != 0 {
+                            3 => {
+                                if orig_sz == 0 && orig_base == 0 {
+                                    true
+                                } else if orig_sz > 0
+                                    && orig_sz <= prep.mthdbuf_size
+                                    && prep.mthdbuf_dma != 0
+                                {
                                     let _ = wr_u64(dp, 0, prep.mthdbuf_dma);
+                                    let _ = wr_u64(dp, 8, orig_sz);
                                     let _ = wr_u32(dp, 16, 1); // ADDR_SYSMEM
                                     let _ = wr_u32(dp, 20, 0); // NV_MEMORY_CACHED
                                     true
@@ -832,11 +862,13 @@ fn handle_rm_alloc<O: RpcMedOps>(
                                 }
                             }
                             _ => false,
+                        };
+                        if !ok_desc {
+                            ops.alloc_chan_abort_shadow(shadow_hdl, true);
+                            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                            return;
                         }
-                    } else {
-                        false
-                    };
-                    if !substituted && !translate_mem_desc(cfg, ops, dp) {
+                    } else if !translate_mem_desc(cfg, ops, dp) {
                         if shadow_hdl != 0 {
                             ops.alloc_chan_abort_shadow(shadow_hdl, true);
                         }
@@ -846,12 +878,9 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     k = k.saturating_add(1);
                 }
             }
-            AllocClassKind::EngineGr
-            | AllocClassKind::EngineNvdec
-            | AllocClassKind::EngineNvenc
-                if ops.is_shadowed_chan(hc, hp) =>
-            {
-                // Reject binding a non-CE engine onto a shadowed physical-CE channel.
+            _ if ops.is_shadowed_chan(hc, hp) && !shadow_chan_child_allowed(hcls) => {
+                // Default-deny policy on shadowed physical-CE channels: allow ONLY
+                // Copy Engine classes and explicitly enumerated Event classes.
                 ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             }
@@ -3001,14 +3030,19 @@ mod tests {
             fn alloc_root_has_slot(&mut self) -> bool { true }
             fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
             fn alloc_chan_has_slot(&mut self) -> bool { true }
-            fn alloc_chan_prep_shadow(&mut self, _: u32, _: u64, _: bool, _: u64) -> Option<ChanShadowPrep> {
+            fn alloc_chan_prep_shadow(&mut self, _: u32, _: u64, _: bool, mthd_sz: u64) -> Option<ChanShadowPrep> {
+                let has_mthd = mthd_sz > 0 && mthd_sz <= 256 * 1024;
                 Some(ChanShadowPrep {
                     shadow_hdl: 0xdead_beef,
                     gp_offset: 0x00ff_e000_0000,
                     gp_entries: 2048,
                     userd_dma: 0x9999_0000,
-                    mthdbuf_dma: 0x999a_0000,
+                    userd_size: 4096,
+                    mthdbuf_dma: if has_mthd { 0x999a_0000 } else { 0 },
+                    mthdbuf_size: if has_mthd { 256 * 1024 } else { 0 },
                     inst_dma: 0x999b_0000,
+                    inst_size: 4096,
+                    gpfifo_bytes: 2048 * 8,
                 })
             }
             fn alloc_chan_abort_shadow(&mut self, hdl: u64, def_rej: bool) {
@@ -3122,19 +3156,56 @@ mod tests {
         assert_eq!(ops4.abort_calls, 1);
         assert!(!ops4.last_abort_def_rej);
 
-        // 5. Binding EngineGr (0xc797) onto shadowed physical-CE channel 0x3002 is REJECTED.
-        let mut eng_req = [0u8; 64];
-        let _ = wr_u32(&mut eng_req, 0, 0x1001);
-        let _ = wr_u32(&mut eng_req, 4, 0x3002); // parent = shadowed COPY0 channel!
-        let _ = wr_u32(&mut eng_req, 8, 0x4001);
-        let _ = wr_u32(&mut eng_req, 12, 0xc797); // EngineGr
-        let mut ops5 = ShOps {
-            tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
-            rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 0,
-            abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
-            transport_ok: true, inner_st: 0, rsp_len: 64, shadow_chan_ho: 0x3002,
-        };
-        mdev_handle_rpc_v1(&cfg, &mut ops5, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &eng_req, &mut tx, &mut rsp);
-        assert_eq!(ops5.replied_res, NV_ERR_GENERIC);
+        // 5. Default-deny child allocation on shadowed channel 0x3002:
+        //    EngineGr (0xc797) AND unknown class (0xbeef) MUST be rejected with zero firmware calls,
+        //    while EngineCe (0xc6b5), Event (0x0079), mediated NV50_DEFERRED_API (0x5080), and
+        //    Linux UVM init GP100_UVM_SW (0xc076) are allowed!
+        for &(cls, expect_ok) in &[
+            (0xc797u32, false),
+            (0xbeefu32, false),
+            (0xc6b5u32, true),
+            (0x0079u32, true),
+            (0x5080u32, true),
+            (0xc076u32, true),
+        ] {
+            let mut eng_req = [0u8; 64];
+            let _ = wr_u32(&mut eng_req, 0, 0x1001);
+            let _ = wr_u32(&mut eng_req, 4, 0x3002); // parent = shadowed COPY0 channel!
+            let _ = wr_u32(&mut eng_req, 8, 0x4001);
+            let _ = wr_u32(&mut eng_req, 12, cls);
+            let mut ops5 = ShOps {
+                tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
+                rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 99,
+                abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
+                transport_ok: true, inner_st: 0, rsp_len: 64, shadow_chan_ho: 0x3002,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut ops5, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &eng_req, &mut tx, &mut rsp);
+            if expect_ok {
+                assert_eq!(ops5.replied_res, 0, "class 0x{cls:x} should be allowed on shadowed chan");
+            } else {
+                assert_eq!(ops5.replied_res, NV_ERR_GENERIC, "class 0x{cls:x} MUST be rejected on shadowed chan");
+                assert_eq!(ops5.tx_gp_ent, 0, "rejected class 0x{cls:x} must not touch host_raw_rpc");
+            }
+        }
+
+        // 6. Over-capacity shadowed channel descriptors (instanceMem > 4 KiB, userdMem > 4 KiB,
+        //    methodBuf > 256 KiB) MUST abort shadow immediately and reject with ZERO firmware calls!
+        for &(desc_off, bad_sz) in &[(144usize, 8192u64), (168usize, 8192u64), (216usize, 512 * 1024u64)] {
+            let mut bad_req = req;
+            let _ = wr_u64(&mut bad_req, 32 + desc_off, 0x1000_0000);
+            let _ = wr_u64(&mut bad_req, 32 + desc_off + 8, bad_sz);
+            let _ = wr_u32(&mut bad_req, 32 + desc_off + 16, 1); // SYSMEM
+            let mut ops6 = ShOps {
+                tx_flags: 0, tx_gp_off: 0, tx_gp_ent: 0, tx_userd_dma: 0,
+                rsp_flags: 0, rsp_gp_off: 0, rsp_gp_ent: 0, replied_res: 0,
+                abort_calls: 0, last_abort_def_rej: false, commits: 0, last_commit_shadowed: false,
+                transport_ok: true, inner_st: 0, rsp_len: 328, shadow_chan_ho: 0x3002,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut ops6, &mut insts, RPC_FN_GSP_RM_ALLOC, 6, &bad_req, &mut tx, &mut rsp);
+            assert_eq!(ops6.replied_res, NV_ERR_GENERIC, "over-capacity desc @{desc_off} sz={bad_sz} must reject");
+            assert_eq!(ops6.tx_gp_ent, 0, "over-capacity desc @{desc_off} must issue ZERO firmware calls");
+            assert_eq!(ops6.abort_calls, 1);
+            assert!(ops6.last_abort_def_rej);
+        }
     }
 }

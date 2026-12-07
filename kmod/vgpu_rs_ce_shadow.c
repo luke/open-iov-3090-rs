@@ -164,7 +164,9 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 		sc->total_dma_bytes += PAGE_SIZE;
 	}
 
-	if (guest_mthdbuf_sz > 0 && guest_mthdbuf_sz <= (256u * 1024u)) {
+	if (guest_mthdbuf_sz > (256u * 1024u))
+		goto err_free;
+	if (guest_mthdbuf_sz > 0) {
 		sc->hw_mthdbuf_sz = PAGE_ALIGN(guest_mthdbuf_sz);
 		sc->hw_mthdbuf_cpu = dma_alloc_coherent(dev, sc->hw_mthdbuf_sz,
 							&sc->hw_mthdbuf_dma, GFP_KERNEL);
@@ -384,6 +386,37 @@ void vgpu_ce_shadow_sync_priv_vas(struct vgpu_ce_shadow_chan *sc,
 	sc->last_h_pd1_e = h_pd1_e;
 	sc->last_pt_mirror_gen = pt_mirror_gen;
 	sc->priv_vas_installed = true;
+}
+
+void vgpu_ce_shadow_clear_guest_vas(struct vgpu_ce_shadow_chan *sc)
+{
+	u32 i;
+
+	if (!sc)
+		return;
+	/* Clear ONLY guest-owned entries; NEVER disturb the immutable host shadow
+	 * subtree (priv_pd3[0], priv_pd2[3], priv_pd1[511], priv_pd0, priv_pt)
+	 * so surviving shadowed channels keep fetching/completing across partial unmaps. */
+	if (sc->priv_pd1_cpu) {
+		for (i = 0u; i < 511u; i++)
+			WRITE_ONCE(sc->priv_pd1_cpu[i], 0ULL);
+	}
+	if (sc->priv_pd2_cpu) {
+		for (i = 0u; i < 512u; i++) {
+			if (i == 3u)
+				continue;
+			WRITE_ONCE(sc->priv_pd2_cpu[i], 0ULL);
+		}
+	}
+	if (sc->priv_pd3_cpu) {
+		for (i = 1u; i < 4u; i++)
+			WRITE_ONCE(sc->priv_pd3_cpu[i], 0ULL);
+	}
+	dma_wmb();
+	sc->last_h_pd3_dma = 0ULL;
+	sc->last_h_pd2_e = 0ULL;
+	sc->last_h_pd1_e = 0ULL;
+	sc->last_pt_mirror_gen = 0ULL;
 }
 
 u64 vgpu_ce_shadow_read_completed_seq(const struct vgpu_ce_shadow_chan *sc)

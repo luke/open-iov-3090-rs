@@ -105,6 +105,19 @@ struct vgpu_ce_shadow_chan {
 	u64 staged_seq;
 	bool staged_valid;
 
+	/* Deferred-submit owned dirty-page snapshot (never aliases m->ce_batch_dirty_pages
+	 * across chan_lock drop, Astra PR #4 Round-1). */
+	u64 staged_dirty_pages[32];
+	u32 staged_dirty_cnt;
+	bool staged_dirty_full;
+
+	/* Firmware ownership metadata for unresolved vs confirmed-destroyed tracking. */
+	u64 owner_vm_gen;
+	u32 owner_root;
+	u32 owner_h_obj;
+	u64 owner_tx_id;
+	bool fw_unresolved;
+
 	/* Cumulative bytes allocated for telemetry/quarantine accounting. */
 	size_t total_dma_bytes;
 };
@@ -142,6 +155,11 @@ void vgpu_ce_shadow_sync_priv_vas(struct vgpu_ce_shadow_chan *sc,
 				  const u64 *h_pd1_cpu, u64 h_pd1_e,
 				  u64 pt_mirror_gen,
 				  bool force_refresh);
+
+/* Clear ONLY guest-owned slots in priv_pd3/priv_pd2/priv_pd1 while preserving
+ * the immutable host-only shadow subtree (PD3[0]->PD2[3]->PD1[511]->priv_pd0->priv_pt)
+ * for surviving channels across ordinary partial VFIO unmaps. */
+void vgpu_ce_shadow_clear_guest_vas(struct vgpu_ce_shadow_chan *sc);
 
 /* Observe trusted host completion page and retire completed leases in Verus ring. */
 u64 vgpu_ce_shadow_read_completed_seq(const struct vgpu_ce_shadow_chan *sc);

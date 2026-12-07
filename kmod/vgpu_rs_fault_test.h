@@ -22,6 +22,9 @@ enum vgpu_fault_op {
 	VGPU_FAULT_MMU_FLUSH_FAIL = 6,
 	VGPU_FAULT_PF_STOP_SUPPRESS = 7,
 	VGPU_FAULT_FORCE_QUARANTINE_CLOSE = 8,
+	VGPU_FAULT_RING_PRESSURE = 9,
+	VGPU_FAULT_RECONCILE_FAIL = 10,
+	VGPU_FAULT_AMBIG_CHAN_ALLOC = 11,
 };
 
 #ifdef VGPU_FAULT_TEST
@@ -38,6 +41,10 @@ void vgpu_fault_note_iso_outcome(u32 vm_id, bool local_isolated,
 				 bool pf_stop_escalated, bool pf_stop_suppressed);
 void vgpu_fault_note_quarantine_stats(size_t quar_shadow_bytes, u64 discharged_vfio_pins);
 void vgpu_fault_note_vm_reusable(u32 vm_id, bool reusable);
+void vgpu_fault_note_unmap_prep_abort(u32 hw_put_delta, u32 leases_delta, u32 pb_used_after);
+void vgpu_fault_note_ring_pressure_recovered(void);
+void vgpu_fault_note_reconcile_quarantined(void);
+void vgpu_fault_note_unresolved_shadow(u32 count, size_t bytes);
 void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx);
 
 #else /* Production build: ZERO fault-injection code or symbols */
@@ -94,6 +101,23 @@ static inline void vgpu_fault_note_vm_reusable(u32 vm_id, bool reusable)
 {
 	(void)vm_id;
 	(void)reusable;
+}
+
+static inline void vgpu_fault_note_unmap_prep_abort(u32 hw_put_delta, u32 leases_delta,
+						    u32 pb_used_after)
+{
+	(void)hw_put_delta;
+	(void)leases_delta;
+	(void)pb_used_after;
+}
+
+static inline void vgpu_fault_note_ring_pressure_recovered(void) {}
+static inline void vgpu_fault_note_reconcile_quarantined(void) {}
+
+static inline void vgpu_fault_note_unresolved_shadow(u32 count, size_t bytes)
+{
+	(void)count;
+	(void)bytes;
 }
 
 static inline void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx)

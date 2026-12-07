@@ -1511,9 +1511,22 @@ fn prove_ce_batch_finish_ffi_contract() {
         host_sem_hi: 0,
         host_sem_lo: 0,
         host_sem_pay: 0,
+        host_sem_pay_hi: 0,
         host_sem_hi2: 0,
         host_sem_lo2: 0,
         host_sem_pay2: 0,
+        dst_blk_size: 0,
+        dst_width: 0,
+        dst_height: 0,
+        dst_depth: 0,
+        dst_layer: 0,
+        dst_origin: 0,
+        src_blk_size: 0,
+        src_width: 0,
+        src_height: 0,
+        src_depth: 0,
+        src_layer: 0,
+        src_origin: 0,
     };
     let mut sum = core::mem::MaybeUninit::<VgpuCeBatchSummaryC>::uninit();
     let mut dirty_out = [0u64; 2];
@@ -1733,15 +1746,24 @@ fn prove_rpc_enforce_chan_flags_v1_denies_unshadowed_phys_ce() {
 fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
     let g0: u32 = kani::any();
     let g1: u32 = kani::any();
-    let pb_va: u64 = kani::any();
+    let pb_off_dw: u32 = kani::any();
+    let pb_cap_dw: u32 = kani::any();
     let dw: u32 = kani::any();
     let mut hg0: u32 = 0;
     let mut hg1: u32 = 0;
 
+    const SHADOW_PB_VA: u64 = 0x00FF_E001_0000u64;
+    const SHADOW_COMP_VA: u64 = 0x00FF_E01F_F000u64;
+    const MAX_PB_DW: u32 = 262_144u32;
+
     unsafe {
-        let rc = vgpu_ce_shadow_rebuild_gpe_v1(g0, g1, pb_va, dw, &mut hg0, &mut hg1);
+        let rc = vgpu_ce_shadow_rebuild_gpe_v1(g0, g1, pb_off_dw, pb_cap_dw, dw, &mut hg0, &mut hg1);
         let cond_or_rsvd = (g0 & 3u32) != 0 || (g1 & (1u32 << 8)) != 0;
-        let bad_span = dw == 0 || dw > 65536 || (pb_va & 3u64) != 0 || pb_va >= 0x0100_0000_0000u64;
+        let bad_span = pb_cap_dw == 0
+            || pb_cap_dw > MAX_PB_DW
+            || dw == 0
+            || dw > 65536
+            || pb_off_dw.checked_add(dw).is_none_or(|end| end > pb_cap_dw);
         if cond_or_rsvd || bad_span {
             assert_eq!(rc, VGPU_ERR_DENIED);
         } else {
@@ -1751,30 +1773,46 @@ fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
             assert_eq!((hg1 >> 10) & 0x1f_ffffu32, dw);
             assert_eq!(hg1 & ((1u32 << 31) | (1u32 << 9)), g1 & ((1u32 << 31) | (1u32 << 9))); // SYNC + LEVEL preserved
             let decoded_va = (u64::from(hg1 & 0xffu32) << 32) | u64::from(hg0 & !3u32);
-            assert_eq!(decoded_va, pb_va);
+            let expected_va = SHADOW_PB_VA + u64::from(pb_off_dw) * 4u64;
+            let expected_end = expected_va + u64::from(dw) * 4u64;
+            assert_eq!(decoded_va, expected_va);
+            // Strictly confined inside the RO shadow PB window (cannot reach completion page or outside).
+            assert!(decoded_va >= SHADOW_PB_VA);
+            assert!(expected_end <= SHADOW_PB_VA + u64::from(pb_cap_dw) * 4u64);
+            assert!(expected_end <= SHADOW_COMP_VA);
         }
 
-        let comp_va: u64 = kani::any();
         let seq: u64 = kani::any();
+        let r_lo: u32 = kani::any();
+        let r_hi: u32 = kani::any();
+        let r_pay_lo: u32 = kani::any();
+        let r_pay_hi: u32 = kani::any();
         let mut pb = [0u32; 14];
         let mut written: u32 = 0;
         let crc = vgpu_ce_shadow_build_comp_pb_v1(
             pb.as_mut_ptr(),
             14,
-            comp_va,
             seq,
-            0x100,
-            0x2,
-            0x3,
+            r_lo,
+            r_hi,
+            r_pay_lo,
+            r_pay_hi,
             &mut written,
         );
-        if (comp_va & 7u64) != 0 || comp_va >= 0x0100_0000_0000u64 || seq == 0 {
+        if seq == 0 {
             assert_eq!(crc, VGPU_ERR_DENIED);
         } else {
             assert_eq!(crc, VGPU_OK);
             assert_eq!(written, 14);
+            assert_eq!(pb[4], (SHADOW_COMP_VA & 0xffff_fffcu64) as u32);
+            assert_eq!(pb[5], ((SHADOW_COMP_VA >> 32) & 0xffu64) as u32);
             assert_eq!(pb[8], 0x0110_0001u32); // RELEASE | WFI | 64BIT
             assert_eq!((u64::from(pb[7]) << 32) | u64::from(pb[6]), seq);
+            // Full 64-bit guest sticky semaphore payload restored.
+            assert_eq!(pb[10], r_lo);
+            assert_eq!(pb[11], r_hi);
+            assert_eq!(pb[12], r_pay_lo);
+            assert_eq!(pb[13], r_pay_hi);
         }
     }
 }

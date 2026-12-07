@@ -230,6 +230,7 @@ struct vgpu_rs_mdev {
 	bool rpc_alloc_submitted;  /* pin_lock-protected: ALLOC currently in host_raw_rpc */
 	bool rpc_alloc_committed;  /* pin_lock-protected: channel published via alloc_chan_commit */
 	bool rpc_alloc_definitely_rejected; /* pin_lock-protected: firmware explicitly rejected ALLOC */
+	bool rpc_alloc_ambiguous_reply; /* pin_lock-protected: ALLOC transport error or truncated <20B reply */
 	bool rpc_alloc_untracked;  /* pin_lock-protected: submitted ALLOC ended ambiguously (transport err / short reply) */
 	bool root_alloc_ambiguous; /* pin_lock-protected: ALLOC_ROOT itself ended ambiguously (PR #4 M2) */
 	u64 rpc_alloc_tx_id;       /* pin_lock-protected: monotonic ALLOC transaction ID for scoped wait (Astra R9 #10) */
@@ -323,9 +324,22 @@ struct vgpu_rs_mdev {
 		u32 host_sem_hi;
 		u32 host_sem_lo;
 		u32 host_sem_pay;
+		u32 host_sem_pay_hi;
 		u32 host_sem_hi2;
 		u32 host_sem_lo2;
 		u32 host_sem_pay2;
+		u32 ce_dst_blk_size;
+		u32 ce_dst_width;
+		u32 ce_dst_height;
+		u32 ce_dst_depth;
+		u32 ce_dst_layer;
+		u32 ce_dst_origin;
+		u32 ce_src_blk_size;
+		u32 ce_src_width;
+		u32 ce_src_height;
+		u32 ce_src_depth;
+		u32 ce_src_layer;
+		u32 ce_src_origin;
 		bool is_ce_chan;
 		bool has_gr_obj;
 		bool is_nvdec_chan;
@@ -433,7 +447,9 @@ struct vgpu_rs_mdev {
 
 	/* PR #4: Host-owned physical-CE shadow channels & lifetime tracking */
 	atomic_t shadow_chan_cnt;
-	struct list_head shadow_pending_free; /* protected by chan_lock */
+	struct list_head shadow_confirmed_free;  /* protected by chan_lock: confirmed destroyed in FW */
+	struct list_head shadow_unresolved_free; /* protected by chan_lock: ambiguous FW ownership */
+	u32 rpc_alloc_guest_hc;                  /* protected by pin_lock: guest root of active ALLOC */
 	struct vgpu_db_lat_hist prof_db_lat;
 	u64 prof_shadow_copied_bytes;
 	u64 prof_shadow_stalls;
@@ -1073,8 +1089,23 @@ static void mdev_shadow_clear_hw_maps(struct vgpu_ce_shadow_chan *sc)
 	sc->priv_vas_installed = false;
 }
 
+static void mdev_note_unresolved_shadow_stats_locked(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_ce_shadow_chan *sc;
+	u32 cnt = 0;
+	size_t bytes = 0;
+
+	lockdep_assert_held(&m->chan_lock);
+	list_for_each_entry(sc, &m->shadow_unresolved_free, lnode) {
+		cnt++;
+		bytes += sc->total_dma_bytes;
+	}
+	vgpu_fault_note_unresolved_shadow(cnt, bytes);
+}
+
 static void mdev_detach_chan_shadow_locked(struct vgpu_rs_mdev *m,
-					   struct vgpu_guest_chan *ch)
+					   struct vgpu_guest_chan *ch,
+					   bool fw_confirmed)
 {
 	struct vgpu_ce_shadow_chan *sc;
 
@@ -1086,33 +1117,45 @@ static void mdev_detach_chan_shadow_locked(struct vgpu_rs_mdev *m,
 	ch->is_shadowed = false;
 	mdev_shadow_record_stats_locked(m, sc);
 	mdev_shadow_clear_hw_maps(sc);
-	list_add_tail(&sc->lnode, &m->shadow_pending_free);
+	sc->fw_unresolved = !fw_confirmed;
+	if (fw_confirmed)
+		list_add_tail(&sc->lnode, &m->shadow_confirmed_free);
+	else
+		list_add_tail(&sc->lnode, &m->shadow_unresolved_free);
+	mdev_note_unresolved_shadow_stats_locked(m);
 }
 
-static void mdev_revoke_all_shadows_locked(struct vgpu_rs_mdev *m)
+static void mdev_revoke_shadows_locked(struct vgpu_rs_mdev *m, bool revoke_active_shadows)
 {
 	struct vgpu_ce_shadow_chan *sc;
 	u32 ci;
 
 	lockdep_assert_held(&m->chan_lock);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
-		if (m->chans[ci].shadow)
+		if (!m->chans[ci].shadow)
+			continue;
+		if (revoke_active_shadows)
 			mdev_shadow_clear_hw_maps(m->chans[ci].shadow);
+		else
+			vgpu_ce_shadow_clear_guest_vas(m->chans[ci].shadow);
 	}
-	list_for_each_entry(sc, &m->shadow_pending_free, lnode)
+	list_for_each_entry(sc, &m->shadow_confirmed_free, lnode)
+		mdev_shadow_clear_hw_maps(sc);
+	list_for_each_entry(sc, &m->shadow_unresolved_free, lnode)
 		mdev_shadow_clear_hw_maps(sc);
 	dma_wmb();
 }
 
-static void mdev_dispose_pending_shadows_locked(struct vgpu_rs_mdev *m,
-						bool allow_dma_release,
-						bool owner_ok)
+static void mdev_dispose_shadow_list_locked(struct vgpu_rs_mdev *m,
+					    struct list_head *head,
+					    bool allow_dma_release,
+					    bool owner_ok)
 {
 	struct vgpu_ce_shadow_chan *sc, *sc_tmp;
 	size_t retained = 0;
 
 	lockdep_assert_held(&m->chan_lock);
-	list_for_each_entry_safe(sc, sc_tmp, &m->shadow_pending_free, lnode) {
+	list_for_each_entry_safe(sc, sc_tmp, head, lnode) {
 		list_del_init(&sc->lnode);
 		if (allow_dma_release) {
 			vgpu_ce_shadow_free_isolated(sc);
@@ -1126,6 +1169,15 @@ static void mdev_dispose_pending_shadows_locked(struct vgpu_rs_mdev *m,
 		m->prof_shadow_max_retained_bytes = retained;
 }
 
+static void mdev_dispose_confirmed_shadows_locked(struct vgpu_rs_mdev *m,
+						  bool allow_dma_release,
+						  bool owner_ok)
+{
+	mdev_dispose_shadow_list_locked(m, &m->shadow_confirmed_free,
+					allow_dma_release, owner_ok);
+	mdev_note_unresolved_shadow_stats_locked(m);
+}
+
 static void mdev_dispose_all_shadows_locked(struct vgpu_rs_mdev *m,
 					    bool allow_dma_release,
 					    bool owner_ok)
@@ -1135,9 +1187,13 @@ static void mdev_dispose_all_shadows_locked(struct vgpu_rs_mdev *m,
 	lockdep_assert_held(&m->chan_lock);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].shadow)
-			mdev_detach_chan_shadow_locked(m, &m->chans[ci]);
+			mdev_detach_chan_shadow_locked(m, &m->chans[ci], allow_dma_release);
 	}
-	mdev_dispose_pending_shadows_locked(m, allow_dma_release, owner_ok);
+	mdev_dispose_shadow_list_locked(m, &m->shadow_confirmed_free,
+					allow_dma_release, owner_ok);
+	mdev_dispose_shadow_list_locked(m, &m->shadow_unresolved_free,
+					allow_dma_release, owner_ok);
+	mdev_note_unresolved_shadow_stats_locked(m);
 }
 
 static bool mdev_has_any_shadow_locked(struct vgpu_rs_mdev *m)
@@ -1145,7 +1201,8 @@ static bool mdev_has_any_shadow_locked(struct vgpu_rs_mdev *m)
 	u32 ci;
 
 	lockdep_assert_held(&m->chan_lock);
-	if (!list_empty(&m->shadow_pending_free))
+	if (!list_empty(&m->shadow_confirmed_free) ||
+	    !list_empty(&m->shadow_unresolved_free))
 		return true;
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].shadow)
@@ -1172,7 +1229,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		u32 ci;
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].shadow)
-				mdev_detach_chan_shadow_locked(m, &m->chans[ci]);
+				mdev_detach_chan_shadow_locked(m, &m->chans[ci], true);
 		}
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		memset(m->chans, 0, sizeof(m->chans));
@@ -1187,7 +1244,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	/* Revoke all host mirror PTEs (including BAR1 sub-aperture and shadow fetch
 	 * tables) and flush physical GPU TLB before freeing DMA pages (Astra #9, PR #4). */
 	mutex_lock(&m->pt_lock);
-	mdev_revoke_all_shadows_locked(m);
+	mdev_revoke_shadows_locked(m, true);
 	{
 		struct vgpu_bar1_slot bslot;
 		bool bar1_wr_ok = true;
@@ -1756,7 +1813,7 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 		}
 		if (any_multi) {
 			list_for_each_entry(node, &m->pt_list, lnode) {
-				if (node->level <= 2u)
+				if ((node->level & 0x7fu) <= 2u)
 					node->child_dirty = true;
 			}
 		}
@@ -1771,7 +1828,7 @@ static bool mdev_pt_reverse_dma(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level,
 	struct vgpu_pt_node *node;
 	mutex_lock(&m->pt_lock);
 	list_for_each_entry(node, &m->pt_list, lnode) {
-		if ((u64)node->dma == dma_pa && node->level == level) {
+		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == level) {
 			*out_guest_pa = node->guest_pa;
 			*out_guest_sys = node->guest_sys;
 			mutex_unlock(&m->pt_lock);
@@ -1788,7 +1845,7 @@ static const u64 *mdev_pt_find_cpu_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma
 
 	lockdep_assert_held(&m->pt_lock);
 	list_for_each_entry(node, &m->pt_list, lnode) {
-		if ((u64)node->dma == dma_pa && node->level == level)
+		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == level)
 			return (const u64 *)node->cpu;
 	}
 	return NULL;
@@ -3561,9 +3618,22 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 	init_regs.host_sem_hi = ch->host_sem_hi;
 	init_regs.host_sem_lo = ch->host_sem_lo;
 	init_regs.host_sem_pay = ch->host_sem_pay;
+	init_regs.host_sem_pay_hi = ch->host_sem_pay_hi;
 	init_regs.host_sem_hi2 = ch->host_sem_hi2;
 	init_regs.host_sem_lo2 = ch->host_sem_lo2;
 	init_regs.host_sem_pay2 = ch->host_sem_pay2;
+	init_regs.dst_blk_size = ch->ce_dst_blk_size;
+	init_regs.dst_width = ch->ce_dst_width;
+	init_regs.dst_height = ch->ce_dst_height;
+	init_regs.dst_depth = ch->ce_dst_depth;
+	init_regs.dst_layer = ch->ce_dst_layer;
+	init_regs.dst_origin = ch->ce_dst_origin;
+	init_regs.src_blk_size = ch->ce_src_blk_size;
+	init_regs.src_width = ch->ce_src_width;
+	init_regs.src_height = ch->ce_src_height;
+	init_regs.src_depth = ch->ce_src_depth;
+	init_regs.src_layer = ch->ce_src_layer;
+	init_regs.src_origin = ch->ce_src_origin;
 
 	inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
 	if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs,
@@ -3784,9 +3854,22 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 	ch->host_sem_hi = sum.regs.host_sem_hi;
 	ch->host_sem_lo = sum.regs.host_sem_lo;
 	ch->host_sem_pay = sum.regs.host_sem_pay;
+	ch->host_sem_pay_hi = sum.regs.host_sem_pay_hi;
 	ch->host_sem_hi2 = sum.regs.host_sem_hi2;
 	ch->host_sem_lo2 = sum.regs.host_sem_lo2;
 	ch->host_sem_pay2 = sum.regs.host_sem_pay2;
+	ch->ce_dst_blk_size = sum.regs.dst_blk_size;
+	ch->ce_dst_width = sum.regs.dst_width;
+	ch->ce_dst_height = sum.regs.dst_height;
+	ch->ce_dst_depth = sum.regs.dst_depth;
+	ch->ce_dst_layer = sum.regs.dst_layer;
+	ch->ce_dst_origin = sum.regs.dst_origin;
+	ch->ce_src_blk_size = sum.regs.src_blk_size;
+	ch->ce_src_width = sum.regs.src_width;
+	ch->ce_src_height = sum.regs.src_height;
+	ch->ce_src_depth = sum.regs.src_depth;
+	ch->ce_src_layer = sum.regs.src_layer;
+	ch->ce_src_origin = sum.regs.src_origin;
 	ch->last_gp_put = cur;
 	ch->carry_non_ce_skip = sum.regs.carry_non_ce_skip;
 
@@ -3870,7 +3953,10 @@ static void mdev_reap_all_shadows(struct vgpu_rs_mdev *m)
 static void mdev_shadow_apply_regs_locked(struct vgpu_rs_mdev *m,
 					  struct vgpu_guest_chan *ch,
 					  const struct vgpu_ce_batch_summary *sum,
-					  u32 guest_gp_put)
+					  u32 guest_gp_put,
+					  const u64 *owned_dirty_pages,
+					  u32 owned_dirty_cnt,
+					  bool owned_dirty_full)
 {
 	ch->ce_subch_mask = sum->regs.subch_mask;
 	ch->ce_src_pm = sum->regs.src_pm;
@@ -3892,15 +3978,34 @@ static void mdev_shadow_apply_regs_locked(struct vgpu_rs_mdev *m,
 	ch->host_sem_hi = sum->regs.host_sem_hi;
 	ch->host_sem_lo = sum->regs.host_sem_lo;
 	ch->host_sem_pay = sum->regs.host_sem_pay;
+	ch->host_sem_pay_hi = sum->regs.host_sem_pay_hi;
 	ch->host_sem_hi2 = sum->regs.host_sem_hi2;
 	ch->host_sem_lo2 = sum->regs.host_sem_lo2;
 	ch->host_sem_pay2 = sum->regs.host_sem_pay2;
+	ch->ce_dst_blk_size = sum->regs.dst_blk_size;
+	ch->ce_dst_width = sum->regs.dst_width;
+	ch->ce_dst_height = sum->regs.dst_height;
+	ch->ce_dst_depth = sum->regs.dst_depth;
+	ch->ce_dst_layer = sum->regs.dst_layer;
+	ch->ce_dst_origin = sum->regs.dst_origin;
+	ch->ce_src_blk_size = sum->regs.src_blk_size;
+	ch->ce_src_width = sum->regs.src_width;
+	ch->ce_src_height = sum->regs.src_height;
+	ch->ce_src_depth = sum->regs.src_depth;
+	ch->ce_src_layer = sum->regs.src_layer;
+	ch->ce_src_origin = sum->regs.src_origin;
 	ch->last_gp_put = guest_gp_put;
 	ch->carry_non_ce_skip = 0u;
 
-	if (sum->batch_dirty_full) {
+	if (owned_dirty_full || sum->batch_dirty_full) {
 		mdev_mark_pt_full_resync(m);
 		ch->ce_dirty_full = true;
+	} else if (owned_dirty_pages) {
+		u32 di;
+		for (di = 0; di < owned_dirty_cnt; di++) {
+			mdev_mark_pt_page_dirty(m, owned_dirty_pages[di]);
+			mdev_chan_note_ce_dirty_page(ch, owned_dirty_pages[di]);
+		}
 	} else {
 		u32 di;
 		for (di = 0; di < sum->dirty_cnt; di++) {
@@ -3924,7 +4029,8 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 					       const struct vgpu_ce_batch_summary *sum,
 					       u32 guest_gp_put,
 					       u32 host_tok,
-					       u64 *io_overlay_seq)
+					       u64 *io_overlay_seq,
+					       bool use_staged_dirty)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_ce_shadow_chan *sc = ch ? ch->shadow : NULL;
@@ -3949,7 +4055,12 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 		return false;
 
 	/* Irrevocable publication: commit channel state, order PB/GPE -> hw_userd -> doorbell. */
-	mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put);
+	if (use_staged_dirty)
+		mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put,
+					      sc->staged_dirty_pages, sc->staged_dirty_cnt,
+					      sc->staged_dirty_full);
+	else
+		mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put, NULL, 0u, false);
 	ch->ce_ever_rung = true;
 	sc->staged_valid = false;
 	if (sum->batch_touched_pt || sum->batch_did_phys) {
@@ -3968,6 +4079,81 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	atomic_set(&m->doorbell_seen, 1);
 	vgpu_rs_phys_write32(d, 0x00bb0090u, host_tok);
 	return true;
+}
+
+/* Unified checked post-completion overlay retirement & VAS reconciliation helper
+ * shared by BOTH shadowed and legacy CE submission paths (Astra PR #4 Round-1).
+ * On reconciliation failure, closes admission and quarantines BEFORE waking waiters. */
+static void mdev_complete_ce_reconcile(struct vgpu_rs_mdev *m,
+				       u32 wait_ci,
+				       u64 wait_incarnation,
+				       u64 wait_seq,
+				       bool wait_unapplied_pt)
+{
+	bool need_reconcile = false;
+
+	mutex_lock(&m->chan_lock);
+	if (wait_ci < ARRAY_SIZE(m->chans) &&
+	    m->chans[wait_ci].active &&
+	    m->chans[wait_ci].submit.incarnation == wait_incarnation &&
+	    m->chans[wait_ci].ce_dirty_seq == wait_seq) {
+		struct vgpu_guest_chan *ch = &m->chans[wait_ci];
+		u64 owned_ov = ch->ce_dirty_overlay_seq;
+
+		if (ch->ce_dirty_bar) {
+			atomic_inc(&m->bar_tlb_gen);
+			mdev_bar1_mark_dirty(m);
+		}
+		if (owned_ov || wait_unapplied_pt) {
+			mdev_retire_overlay_locked(m, owned_ov, true);
+			need_reconcile = true;
+		}
+		ch->ce_dirty_overlay_seq = 0ULL;
+		ch->ce_dirty_state = 0u;
+		ch->ce_sem_valid = false;
+		ch->ce_dirty_bar = false;
+		ch->ce_dirty_full = false;
+		ch->ce_dirty_cnt = 0u;
+	}
+	mutex_unlock(&m->chan_lock);
+
+	if (need_reconcile) {
+		int rec_rc = mdev_sync_all_vas(m);
+
+		if (rec_rc == 0 &&
+		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_RECONCILE_FAIL))
+			rec_rc = -EIO;
+
+		mutex_lock(&m->chan_lock);
+		if (rec_rc != 0) {
+			/* Close admission & quarantine BEFORE decrementing reconcile_pending
+			 * and waking waiters so no waiter can submit against stale PTs! */
+			if (m->rel_fsm)
+				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+			m->teardown_quarantined = true;
+			m->mmu_flush_pending = true;
+			vgpu_fault_note_reconcile_quarantined();
+			pr_err("vgpu_rs[vm%u]: post-CE VAS reconciliation failed rc=%d — closing admission & quarantining\n",
+			       m->vm_id, rec_rc);
+		}
+		if (m->ce_reconcile_pending > 0u)
+			m->ce_reconcile_pending--;
+		if (m->ce_reconcile_pending == 0u) {
+			if (rec_rc == 0 && !m->mmu_flush_pending &&
+			    !m->teardown_quarantined) {
+				u32 ri;
+				for (ri = 0; ri < ARRAY_SIZE(m->chans); ri++) {
+					struct vgpu_guest_chan *rch = &m->chans[ri];
+					if (rch->active &&
+					    rch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE)
+						(void)vgpu_chan_submit_note_flushed(&rch->submit,
+										    m->mirror_epoch);
+				}
+			}
+			wake_up_all(&m->reconcile_wq);
+		}
+		mutex_unlock(&m->chan_lock);
+	}
 }
 
 static bool mdev_is_shadow_token(struct vgpu_rs_mdev *m, u32 host_tok)
@@ -3993,8 +4179,9 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 	struct vgpu_doorbell_ticket tk;
 	LIST_HEAD(staged_pres);
 	u32 retry;
+	u32 ring_pressure_waits = 0;
 
-	for (retry = 0; retry < 12u && !fatal_signal_pending(current); retry++) {
+	for (retry = 0; retry < 4000u && !fatal_signal_pending(current); retry++) {
 		struct vgpu_guest_chan *ch = NULL;
 		struct vgpu_ce_shadow_chan *sc = NULL;
 		u32 ci = 0, guest_gp_put = 0, entries = 0, cur = 0;
@@ -4151,8 +4338,26 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		need_gpes = nonempty_cnt + 1u;
 
 		/* Reserve contiguous unpublished span in Verus-verified CeShadowRing. */
-		rrc = vgpu_ce_shadow_reserve_v1(sc->ring, total_dw, need_gpes, guest_gp_put, &res);
+		if (ring_pressure_waits == 0u &&
+		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_RING_PRESSURE)) {
+			rrc = VGPU_ERR_AGAIN;
+			ring_pressure_waits = 1u;
+		} else {
+			rrc = vgpu_ce_shadow_reserve_v1(sc->ring, total_dw, need_gpes, guest_gp_put, &res);
+		}
 		if (rrc == VGPU_ERR_AGAIN) {
+			if (retry >= 3999u) {
+				/* Bounded backpressure timeout exceeded: fail closed with terminal
+				 * channel/VM quarantine instead of silently dropping guest PUT. */
+				(void)vgpu_chan_submit_quarantine(&ch->submit);
+				if (m->rel_fsm)
+					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+				m->teardown_quarantined = true;
+				mutex_unlock(&m->chan_lock);
+				pr_err("vgpu_rs[vm%u]: shadow CE ring full timeout on ho=0x%x — quarantining\n",
+				       m->vm_id, ch->ho);
+				return;
+			}
 			wait_backpressure = true;
 			mutex_unlock(&m->chan_lock);
 		} else if (rrc != VGPU_OK) {
@@ -4163,8 +4368,12 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		}
 
 		if (wait_backpressure) {
-			usleep_range(100, 300);
+			usleep_range(200, 500);
 			continue;
+		}
+		if (ring_pressure_waits != 0u) {
+			vgpu_fault_note_ring_pressure_recovered();
+			ring_pressure_waits = 0u;
 		}
 
 		/* Initialize Verus-backed CE batch scanner from channel sticky regs. */
@@ -4189,9 +4398,22 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		init_regs.host_sem_hi = ch->host_sem_hi;
 		init_regs.host_sem_lo = ch->host_sem_lo;
 		init_regs.host_sem_pay = ch->host_sem_pay;
+		init_regs.host_sem_pay_hi = ch->host_sem_pay_hi;
 		init_regs.host_sem_hi2 = ch->host_sem_hi2;
 		init_regs.host_sem_lo2 = ch->host_sem_lo2;
 		init_regs.host_sem_pay2 = ch->host_sem_pay2;
+		init_regs.dst_blk_size = ch->ce_dst_blk_size;
+		init_regs.dst_width = ch->ce_dst_width;
+		init_regs.dst_height = ch->ce_dst_height;
+		init_regs.dst_depth = ch->ce_dst_depth;
+		init_regs.dst_layer = ch->ce_dst_layer;
+		init_regs.dst_origin = ch->ce_dst_origin;
+		init_regs.src_blk_size = ch->ce_src_blk_size;
+		init_regs.src_width = ch->ce_src_width;
+		init_regs.src_height = ch->ce_src_height;
+		init_regs.src_depth = ch->ce_src_depth;
+		init_regs.src_layer = ch->ce_src_layer;
+		init_regs.src_origin = ch->ce_src_origin;
 
 		inst_cnt = mdev_snapshot_inst_bases(m, m->ce_inst_snap, ARRAY_SIZE(m->ce_inst_snap));
 		if (vgpu_ce_batch_init_v1(m->ce_batch_state, &init_regs, 3u,
@@ -4315,9 +4537,10 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		/* Allocate strictly monotonic sequence & build host completion PB + GPEs. */
 		this_seq = ++m->submit_seq;
 		if (vgpu_ce_shadow_build_comp_pb_v1(comp_pb, VGPU_CE_SHADOW_COMP_PB_DW,
-						    VGPU_CE_SHADOW_COMP_VA, this_seq,
+						    this_seq,
 						    sum.regs.host_sem_lo, sum.regs.host_sem_hi,
-						    sum.regs.host_sem_pay, &comp_dw) != VGPU_OK ||
+						    sum.regs.host_sem_pay, sum.regs.host_sem_pay_hi,
+						    &comp_dw) != VGPU_OK ||
 		    comp_dw != VGPU_CE_SHADOW_COMP_PB_DW ||
 		    vgpu_ce_shadow_pb_copy_in(sc, pb_cursor, comp_pb, comp_dw) != 0) {
 			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
@@ -4330,10 +4553,11 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		for (j = 0; j < snap_cnt; j++) {
 			struct vgpu_ce_shadow_snap_gpe *g = &sc->snap_gpes[j];
 			u32 hg0 = 0, hg1 = 0;
-			u64 host_va = VGPU_CE_SHADOW_PB_VA + ((u64)g->host_pb_off_dw * 4ULL);
 
-			if (vgpu_ce_shadow_rebuild_gpe_v1(g->gpe0, g->gpe1, host_va, g->dw,
-							  &hg0, &hg1) != VGPU_OK ||
+			if (vgpu_ce_shadow_rebuild_gpe_v1(g->gpe0, g->gpe1,
+							  g->host_pb_off_dw,
+							  VGPU_CE_SHADOW_PB_CAP_DW,
+							  g->dw, &hg0, &hg1) != VGPU_OK ||
 			    vgpu_ce_shadow_gpe_write(sc, gpe_out_idx, hg0, hg1) != 0) {
 				ok_all = false;
 				break;
@@ -4342,8 +4566,9 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		}
 		if (ok_all) {
 			u32 cg0 = 0, cg1 = 0;
-			u64 comp_pb_va = VGPU_CE_SHADOW_PB_VA + ((u64)pb_cursor * 4ULL);
-			if (vgpu_ce_shadow_rebuild_gpe_v1(0u, 0u, comp_pb_va, comp_dw, &cg0, &cg1) != VGPU_OK ||
+			if (vgpu_ce_shadow_rebuild_gpe_v1(0u, 0u, pb_cursor,
+							  VGPU_CE_SHADOW_PB_CAP_DW,
+							  comp_dw, &cg0, &cg1) != VGPU_OK ||
 			    vgpu_ce_shadow_gpe_write(sc, gpe_out_idx, cg0, cg1) != 0 ||
 			    vgpu_ce_shadow_seal_v1(sc->ring) != VGPU_OK)
 				ok_all = false;
@@ -4390,6 +4615,7 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		    m->ce_reconcile_pending != 0u ||
 		    ch->submit.mirror_epoch < m->mirror_epoch ||
 		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
+			u32 di;
 			need_pre_sync = true;
 			pre_dma_gen = m->dma_unmap_gen;
 			ch->pending_submit_seq = this_seq;
@@ -4398,10 +4624,23 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			sc->staged_guest_put = guest_gp_put;
 			sc->staged_seq = this_seq;
 			sc->staged_valid = true;
+			/* Copy bounded dirty-page summary into ticket-owned storage BEFORE
+			 * unlocking chan_lock so another channel's scan can NEVER clobber
+			 * our dirty set; fall back conservatively to full resync on overflow. */
+			if (sum.batch_dirty_full || sum.miss_va_cnt > 0u ||
+			    sum.dirty_cnt > ARRAY_SIZE(sc->staged_dirty_pages)) {
+				sc->staged_dirty_full = true;
+				sc->staged_dirty_cnt = 0u;
+			} else {
+				sc->staged_dirty_full = false;
+				sc->staged_dirty_cnt = sum.dirty_cnt;
+				for (di = 0; di < sum.dirty_cnt; di++)
+					sc->staged_dirty_pages[di] = m->ce_batch_dirty_pages[di];
+			}
 			mutex_unlock(&m->chan_lock);
 		} else {
 			committed = mdev_shadow_commit_and_ring_locked(m, ch, &tk, &sum,
-								       guest_gp_put, host_tok, NULL);
+								       guest_gp_put, host_tok, NULL, false);
 			if (!committed)
 				(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
 			mutex_unlock(&m->chan_lock);
@@ -4410,6 +4649,8 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		if (need_pre_sync) {
 			int pre_rc;
 			bool hold_pending = false;
+			bool injected_unmap = false;
+			u32 pre_hw_put = 0, pre_leases = 0;
 
 			if (!list_empty(&staged_pres)) {
 				struct vgpu_ce_staged_pre *sp, *sp_tmp;
@@ -4439,8 +4680,18 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			pre_rc = mdev_sync_all_vas(m);
 
 			mutex_lock(&m->chan_lock);
-			if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP))
+			if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
 				m->dma_unmap_gen++;
+				injected_unmap = true;
+				if (wait_ci < ARRAY_SIZE(m->chans) && m->chans[wait_ci].shadow) {
+					struct vgpu_ce_shadow_chan *psc = m->chans[wait_ci].shadow;
+					struct vgpu_ce_shadow_stats st_pre;
+					if (psc->hw_userd_cpu)
+						pre_hw_put = READ_ONCE(((const u32 *)psc->hw_userd_cpu)[0x8c / 4]);
+					if (psc->ring && vgpu_ce_shadow_stats_v1(psc->ring, &st_pre) == VGPU_OK)
+						pre_leases = st_pre.lease_count;
+				}
+			}
 			if (wait_ci < ARRAY_SIZE(m->chans)) {
 				struct vgpu_guest_chan *pch = &m->chans[wait_ci];
 				bool owns = (pch->active && pch->shadow &&
@@ -4454,13 +4705,27 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 				if (owns && !canceled && pre_rc == 0 && pch->work_token == host_tok)
 					committed = mdev_shadow_commit_and_ring_locked(m, pch, &tk, &sum,
 										       guest_gp_put, host_tok,
-										       &overlay_seq);
+										       &overlay_seq, true);
 				if (committed) {
 					pch->pending_submit_seq = 0ULL;
 					pch->pending_submit_canceled = false;
 				} else if (owns) {
 					(void)vgpu_ce_shadow_abort_unpublished_v1(pch->shadow->ring);
 					pch->shadow->staged_valid = false;
+					if (injected_unmap) {
+						u32 post_hw_put = 0, post_leases = 0, post_pb_used = 0;
+						struct vgpu_ce_shadow_stats st_post;
+						if (pch->shadow->hw_userd_cpu)
+							post_hw_put = READ_ONCE(((const u32 *)pch->shadow->hw_userd_cpu)[0x8c / 4]);
+						if (pch->shadow->ring &&
+						    vgpu_ce_shadow_stats_v1(pch->shadow->ring, &st_post) == VGPU_OK) {
+							post_leases = st_post.lease_count;
+							post_pb_used = st_post.pb_used_dw;
+						}
+						vgpu_fault_note_unmap_prep_abort(post_hw_put - pre_hw_put,
+										 post_leases - pre_leases,
+										 post_pb_used);
+					}
 					if (overlay_seq) {
 						hold_pending = true;
 					} else {
@@ -4525,33 +4790,8 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			}
 
 			if (done) {
-				u64 det_seq = 0;
-				mutex_lock(&m->chan_lock);
-				if (wait_ci < ARRAY_SIZE(m->chans) &&
-				    m->chans[wait_ci].active &&
-				    m->chans[wait_ci].submit.incarnation == wait_incarnation &&
-				    m->chans[wait_ci].ce_dirty_seq == this_seq) {
-					det_seq = m->chans[wait_ci].ce_dirty_overlay_seq;
-					m->chans[wait_ci].ce_dirty_overlay_seq = 0ULL;
-					m->chans[wait_ci].ce_dirty_state = 0u;
-					if (det_seq)
-						m->ce_reconcile_pending++;
-				}
-				mutex_unlock(&m->chan_lock);
-				if (det_seq) {
-					mdev_detach_ce_pre_overlays(m, det_seq);
-					atomic_set(&m->pt_vram_dirty, 1);
-					(void)mdev_sync_all_vas(m);
-					mutex_lock(&m->chan_lock);
-					if (m->ce_reconcile_pending > 0u)
-						m->ce_reconcile_pending--;
-					if (m->ce_reconcile_pending == 0u)
-						wake_up_all(&m->reconcile_wq);
-					mutex_unlock(&m->chan_lock);
-				} else if (wait_unapplied_pt) {
-					atomic_set(&m->pt_vram_dirty, 1);
-					(void)mdev_sync_all_vas(m);
-				}
+				mdev_complete_ce_reconcile(m, wait_ci, wait_incarnation,
+							   this_seq, wait_unapplied_pt);
 			} else {
 				/* Timeout after publication: NEVER abort or reclaim lease!
 				 * Retain lease until trusted completion or confirmed isolation. */
@@ -5229,18 +5469,41 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		m->rpc_alloc_submitted = true;
 		m->rpc_alloc_committed = false;
 		m->rpc_alloc_definitely_rejected = false;
+		m->rpc_alloc_ambiguous_reply = false;
 		mutex_unlock(&m->pin_lock);
 	}
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
 	if (rc != VGPU_OK) {
+		if (fn_num == RPC_FN_GSP_RM_ALLOC) {
+			mutex_lock(&m->pin_lock);
+			m->rpc_alloc_ambiguous_reply = true;
+			mutex_unlock(&m->pin_lock);
+		}
 		pr_warn("vgpu_rs[vm%u]: RPC fn=%u host_rpc rc=%d\n", m->vm_id, fn_num, rc);
 		return rc;
 	}
-	if (fn_num == RPC_FN_GSP_RM_ALLOC &&
-	    (res != 0u || (rlen >= 20u && get_unaligned_le32(rsp + 16u) != 0u))) {
+	if (fn_num == RPC_FN_GSP_RM_ALLOC && tx_len >= 32u + 132u &&
+	    get_unaligned_le32(tx + 12u) == 0xc56fu &&
+	    get_unaligned_le32(tx + 32u + 128u) == 0x0bu &&
+	    res == 0u && (rlen < 20u || get_unaligned_le32(rsp + 16u) == 0u) &&
+	    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_AMBIG_CHAN_ALLOC)) {
+		/* Test-only fault: firmware accepted the shadowed channel ALLOC,
+		 * now simulate an ambiguous transport timeout before reply commit. */
 		mutex_lock(&m->pin_lock);
-		m->rpc_alloc_definitely_rejected = true;
+		m->rpc_alloc_ambiguous_reply = true;
 		mutex_unlock(&m->pin_lock);
+		return -ETIMEDOUT;
+	}
+	if (fn_num == RPC_FN_GSP_RM_ALLOC) {
+		if (res != 0u || (rlen >= 20u && get_unaligned_le32(rsp + 16u) != 0u)) {
+			mutex_lock(&m->pin_lock);
+			m->rpc_alloc_definitely_rejected = true;
+			mutex_unlock(&m->pin_lock);
+		} else if (rlen < 20u) {
+			mutex_lock(&m->pin_lock);
+			m->rpc_alloc_ambiguous_reply = true;
+			mutex_unlock(&m->pin_lock);
+		}
 	}
 	*out_rpc_res = res;
 	*out_rsp_len = rlen;
@@ -5461,13 +5724,25 @@ static int32_t mdev_rpc_alloc_chan_prep_shadow_cb(void *vctx,
 		return VGPU_ERR_BUF_TOO_SMALL;
 	}
 
+	mutex_lock(&m->pin_lock);
+	sc->owner_vm_gen = m->generation;
+	sc->owner_root = m->rpc_alloc_guest_hc;
+	sc->owner_h_obj = m->rpc_alloc_ho;
+	sc->owner_tx_id = m->rpc_alloc_tx_id;
+	sc->fw_unresolved = false;
+	mutex_unlock(&m->pin_lock);
+
 	out_prep->shadow_hdl = (uint64_t)(uintptr_t)sc;
 	out_prep->gp_offset = VGPU_CE_SHADOW_GPFIFO_VA;
 	out_prep->gp_entries = VGPU_CE_SHADOW_GPE_CAP;
 	out_prep->pad = 0;
 	out_prep->userd_dma = (uint64_t)sc->hw_userd_dma;
+	out_prep->userd_size = PAGE_SIZE;
 	out_prep->mthdbuf_dma = (uint64_t)sc->hw_mthdbuf_dma;
+	out_prep->mthdbuf_size = (uint64_t)sc->hw_mthdbuf_sz;
 	out_prep->inst_dma = (uint64_t)sc->hw_inst_dma;
+	out_prep->inst_size = sc->hw_inst_cpu ? PAGE_SIZE : 0ULL;
+	out_prep->gpfifo_bytes = (uint64_t)VGPU_CE_SHADOW_GPFIFO_PAGES * PAGE_SIZE;
 	return VGPU_OK;
 }
 
@@ -5482,15 +5757,25 @@ static void mdev_rpc_alloc_chan_abort_shadow_cb(void *vctx, uint64_t shadow_hdl,
 	if (definitely_rejected != 0u) {
 		vgpu_ce_shadow_free_isolated(sc);
 	} else {
-		/* Ambiguous ALLOC outcome: retain shadow DMA buffers until confirmed
-		 * VM-local isolation or PF stop (PR #4 Astra contract). */
+		/* Ambiguous ALLOC outcome: mark firmware ownership unresolved and keep
+		 * shadow DMA completely isolated from ordinary unrelated FREE RPCs until
+		 * matching confirmed destruction or VM-local/PF-stop isolation (Astra R1). */
 		mutex_lock(&m->chan_lock);
+		mutex_lock(&m->pin_lock);
+		sc->owner_vm_gen = m->generation;
+		sc->owner_root = m->rpc_alloc_guest_hc;
+		sc->owner_h_obj = m->rpc_alloc_ho;
+		sc->owner_tx_id = m->rpc_alloc_tx_id;
+		sc->fw_unresolved = true;
+		m->root_alloc_ambiguous = true;
+		mutex_unlock(&m->pin_lock);
 		mdev_shadow_clear_hw_maps(sc);
 		dma_wmb();
-		list_add_tail(&sc->lnode, &m->shadow_pending_free);
+		list_add_tail(&sc->lnode, &m->shadow_unresolved_free);
+		mdev_note_unresolved_shadow_stats_locked(m);
 		mutex_unlock(&m->chan_lock);
-		pr_warn("vgpu_rs[vm%u]: retained shadow storage across ambiguous channel ALLOC\n",
-			m->vm_id);
+		pr_warn("vgpu_rs[vm%u]: retained unresolved shadow storage across ambiguous channel ALLOC (root=0x%x ho=0x%x tx=%llu)\n",
+			m->vm_id, sc->owner_root, sc->owner_h_obj, sc->owner_tx_id);
 	}
 }
 
@@ -5560,9 +5845,15 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			memset(ch, 0, sizeof(*ch));
 			ch->submit = prev_submit;
 			(void)vgpu_chan_submit_begin_prepare(&ch->submit, ++m->chan_inc_gen);
-			ch->is_phys_ce = (info->is_shadowed != 0u) || ((info->flags & 0x800000u) != 0);
+			ch->is_phys_ce = (info->is_shadowed != 0u);
 			ch->is_shadowed = (info->is_shadowed != 0u);
 			ch->shadow = (struct vgpu_ce_shadow_chan *)(uintptr_t)info->shadow_hdl;
+			if (ch->shadow) {
+				ch->shadow->owner_vm_gen = m->generation;
+				ch->shadow->owner_root = info->hc;
+				ch->shadow->owner_h_obj = info->ho;
+				ch->shadow->fw_unresolved = false;
+			}
 			ch->hc = info->hc;
 			ch->hp = info->hp;
 			ch->h_dev = ch_h_dev;
@@ -6262,7 +6553,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 					vgpu_tokenmap_remove_by_host(m->tmap, m->chans[k].work_token);
 				mutex_unlock(&m->map_lock);
 				mdev_detach_ce_pre_overlays_chan(m, k, m->chans[k].submit.incarnation);
-				mdev_detach_chan_shadow_locked(m, &m->chans[k]);
+				mdev_detach_chan_shadow_locked(m, &m->chans[k], true);
 				(void)vgpu_chan_submit_deactivate(&m->chans[k].submit);
 				m->chans[k].pending_submit_seq = 0ULL;
 				m->chans[k].pending_submit_canceled = false;
@@ -6280,17 +6571,29 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (m->set_pd3[k].active && m->set_pd3[k].hc == hr)
 				m->set_pd3[k].active = false;
 		}
-		if (!list_empty(&m->shadow_pending_free)) {
+		/* Confirmed Root FREE of `hr`: promote ONLY unresolved shadows whose
+		 * owner_root matches `hr` (leaving shadows of any other root intact!). */
+		if (hr != 0u) {
+			struct vgpu_ce_shadow_chan *usc, *usc_tmp;
+			list_for_each_entry_safe(usc, usc_tmp, &m->shadow_unresolved_free, lnode) {
+				if (usc->owner_vm_gen == m->generation && usc->owner_root == hr) {
+					usc->fw_unresolved = false;
+					list_move_tail(&usc->lnode, &m->shadow_confirmed_free);
+				}
+			}
+		}
+		if (!list_empty(&m->shadow_confirmed_free)) {
 			dma_wmb();
 			if (!m->teardown_quarantined &&
 			    !READ_ONCE(m->parent->pf_fatal_reset) &&
 			    READ_ONCE(m->parent->pf_stop_state) == VGPU_PF_STOP_RUNNING &&
 			    mdev_flush_phys_mmu(m->parent) == 0) {
-				mdev_dispose_pending_shadows_locked(m, true, true);
+				mdev_dispose_confirmed_shadows_locked(m, true, true);
 			} else {
 				m->teardown_quarantined = true;
 			}
 		}
+		mdev_note_unresolved_shadow_stats_locked(m);
 		mutex_unlock(&m->chan_lock);
 	} else {
 		mutex_lock(&m->chan_lock);
@@ -6312,7 +6615,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 					vgpu_tokenmap_remove_by_host(m->tmap, ch->work_token);
 				mutex_unlock(&m->map_lock);
 				mdev_detach_ce_pre_overlays_chan(m, k, ch->submit.incarnation);
-				mdev_detach_chan_shadow_locked(m, ch);
+				mdev_detach_chan_shadow_locked(m, ch, true);
 				(void)vgpu_chan_submit_deactivate(&ch->submit);
 				ch->pending_submit_seq = 0ULL;
 				ch->pending_submit_canceled = false;
@@ -6322,17 +6625,30 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			}
 		}
-		if (!list_empty(&m->shadow_pending_free)) {
+		/* Confirmed Object FREE of `(hr, ho)`: promote ONLY an unresolved shadow
+		 * matching that EXACT `(hr, ho)`; NEVER touch unrelated unresolved shadows! */
+		if (hr != 0u && ho != 0u) {
+			struct vgpu_ce_shadow_chan *usc, *usc_tmp;
+			list_for_each_entry_safe(usc, usc_tmp, &m->shadow_unresolved_free, lnode) {
+				if (usc->owner_vm_gen == m->generation &&
+				    usc->owner_root == hr && usc->owner_h_obj == ho) {
+					usc->fw_unresolved = false;
+					list_move_tail(&usc->lnode, &m->shadow_confirmed_free);
+				}
+			}
+		}
+		if (!list_empty(&m->shadow_confirmed_free)) {
 			dma_wmb();
 			if (!m->teardown_quarantined &&
 			    !READ_ONCE(m->parent->pf_fatal_reset) &&
 			    READ_ONCE(m->parent->pf_stop_state) == VGPU_PF_STOP_RUNNING &&
 			    mdev_flush_phys_mmu(m->parent) == 0) {
-				mdev_dispose_pending_shadows_locked(m, true, true);
+				mdev_dispose_confirmed_shadows_locked(m, true, true);
 			} else {
 				m->teardown_quarantined = true;
 			}
 		}
+		mdev_note_unresolved_shadow_stats_locked(m);
 		mutex_unlock(&m->chan_lock);
 	}
 }
@@ -6487,10 +6803,14 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			m->rpc_alloc_pin_cnt = 0u;
 			m->rpc_alloc_pin_ovf = false;
 			m->rpc_alloc_tx_id++;
+			m->rpc_alloc_guest_hc = (payload_len >= 4u) ? get_unaligned_le32(payload + 0u) : 0u;
+			m->rpc_alloc_hp = (payload_len >= 8u) ? get_unaligned_le32(payload + 4u) : 0u;
+			m->rpc_alloc_ho = (payload_len >= 12u) ? get_unaligned_le32(payload + 8u) : 0u;
 			m->rpc_alloc_canceled = false;
 			m->rpc_alloc_submitted = false;
 			m->rpc_alloc_committed = false;
 			m->rpc_alloc_definitely_rejected = false;
+			m->rpc_alloc_ambiguous_reply = false;
 			m->rpc_alloc_inflight = true;
 		}
 		mutex_unlock(&m->pin_lock);
@@ -6504,23 +6824,28 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
 	if (fn == RPC_FN_GSP_RM_ALLOC) {
-		u32 alloc_hcls = (payload_len >= 16u) ? get_unaligned_le32(payload + 12) : 0xffffffffu;
+		u32 alloc_hcls = (payload_len >= 16u) ? get_unaligned_le32(payload + 12u) : 0xffffffffu;
+		bool is_tracked_alloc = (alloc_hcls == 0u || alloc_hcls == 0xc56fu ||
+					 alloc_hcls == 0xc76fu || alloc_hcls == 0xc46fu ||
+					 alloc_hcls == 0xc36fu || alloc_hcls == 0xc86fu);
 
 		mutex_lock(&m->pin_lock);
-		/* If firmware received pinned descriptors and outcome is neither
-		 * committed nor definitely rejected (transport err or malformed short
-		 * success reply), retain a recoverable ownership record until confirmed
-		 * FREE or hardware-backed VM escalation (Astra R8 #10). Also latch
-		 * root_alloc_ambiguous if ALLOC_ROOT itself ended ambiguously (PR #4 M2). */
+		/* Latch root_alloc_ambiguous on ANY truly ambiguous firmware ALLOC
+		 * (transport error, truncated <20B reply, or uncommitted Root/Channel
+		 * ALLOC such as a malformed short channel reply) regardless of guest
+		 * pin count, since host shadow DMA has an independent lifetime.
+		 * Ordinary non-Root/non-Channel ALLOCs that received a clean inner==0
+		 * reply do NOT set rpc_alloc_ambiguous_reply (Astra PR #4 Round-1). */
 		if (m->rpc_alloc_submitted && !m->rpc_alloc_committed &&
-		    !m->rpc_alloc_definitely_rejected) {
-			if (alloc_hcls == 0u)
-				m->root_alloc_ambiguous = true;
+		    !m->rpc_alloc_definitely_rejected &&
+		    (m->rpc_alloc_ambiguous_reply || is_tracked_alloc)) {
+			m->root_alloc_ambiguous = true;
 			if (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf)
 				m->rpc_alloc_untracked = true;
 		}
 		m->rpc_alloc_inflight = false;
 		m->rpc_alloc_submitted = false;
+		m->rpc_alloc_ambiguous_reply = false;
 		mutex_unlock(&m->pin_lock);
 		wake_up_all(&m->alloc_wq);
 	}
@@ -8372,7 +8697,8 @@ enum vgpu_vm_iso_result {
 /* Revoke a single VM's BAR1 PD0 slot and all mirrored VAS page tables, then
  * issue a physical MMU flush and recheck the PF-stop latch.
  * Caller MUST hold chan_lock -> pt_lock -> pin_lock (PR #4 M2). */
-static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m)
+static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
+					      bool revoke_active_shadows)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_pt_node *pt;
@@ -8405,7 +8731,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m)
 		pt->child_dirty = true;
 		pt->hash_valid = false;
 	}
-	mdev_revoke_all_shadows_locked(m);
+	mdev_revoke_shadows_locked(m, revoke_active_shadows);
 	wmb();
 
 	flush_ok = (!READ_ONCE(d->pf_fatal_reset) &&
@@ -8495,7 +8821,7 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 	}
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
-	revoked_ok = mdev_revoke_vm_hw_mappings_locked(m);
+	revoked_ok = mdev_revoke_vm_hw_mappings_locked(m, true);
 	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->pt_lock);
 	mutex_unlock(&m->chan_lock);
@@ -9213,7 +9539,7 @@ static void mdev_mark_bar1_mapped_pts_dirty_locked(struct vgpu_rs_mdev *m)
 	}
 	if (any_multi) {
 		list_for_each_entry(node, &m->pt_list, lnode) {
-			if (node->level <= 2u)
+			if ((node->level & 0x7fu) <= 2u)
 				node->child_dirty = true;
 		}
 	}
@@ -10147,7 +10473,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						bool rc_notified = false;
 
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
-						mdev_detach_chan_shadow_locked(m, ch);
+						mdev_detach_chan_shadow_locked(m, ch, true);
 						mutex_lock(&m->map_lock);
 						if (ch->guest_token)
 							vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
@@ -10246,7 +10572,10 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
 
-	if (!mdev_revoke_vm_hw_mappings_locked(m))
+	/* Partial VFIO unmap preserves the immutable host-only shadow fetch subtree
+	 * on surviving channels (revoke_active_shadows=false), while whole-VM
+	 * escalation/quarantine revokes every shadow mapping (revoke_active_shadows=true). */
+	if (!mdev_revoke_vm_hw_mappings_locked(m, need_vm_escalate || m->teardown_quarantined))
 		need_pf_halt = true;
 
 	/* Catastrophic hardware escalation + concurrent sibling synchronization:
@@ -10459,7 +10788,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	INIT_LIST_HEAD(&m->pin_list);
 	INIT_LIST_HEAD(&m->run_list);
 	INIT_LIST_HEAD(&m->contig_list);
-	INIT_LIST_HEAD(&m->shadow_pending_free);
+	INIT_LIST_HEAD(&m->shadow_confirmed_free);
+	INIT_LIST_HEAD(&m->shadow_unresolved_free);
 	atomic_set(&m->shadow_chan_cnt, 0);
 	INIT_LIST_HEAD(&m->pt_list);
 	INIT_LIST_HEAD(&m->ce_pre_overlays);

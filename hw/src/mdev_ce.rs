@@ -24,10 +24,14 @@
 )]
 
 use vgpu_core::ce_precopy::{
-    PbHeader, PreCopyRangeLog, ce_launch_spans, ce_plan_phys_vid, decode_pb_header, is_ce_class,
-    precopy_remap_fill_kind,
+    PbHeader, PreCopyRangeLog, ce_blocklinear_surface_bytes, ce_launch_spans, ce_plan_phys_vid,
+    decode_pb_header, decode_pb_header_shadow, is_ce_class, precopy_remap_fill_kind,
+    shadow_ce_sem_va_check, shadow_host_sem_va_check,
 };
-use vgpu_core::gmmu_ga102::{SHADOW_VA_HOLE_END, va_overlaps_shadow_hole};
+use vgpu_core::ce_shadow::CE_SHADOW_MAX_PB_DW;
+use vgpu_core::gmmu_ga102::{
+    SHADOW_COMP_VA, SHADOW_PB_VA, SHADOW_VA_HOLE_END, va_overlaps_shadow_hole,
+};
 use vgpu_core::types::VramSlice;
 
 /// Maximum dirty PT pages recorded per GPFIFO batch (matches `m->ce_batch_dirty_pages`).
@@ -65,20 +69,24 @@ pub enum CeFailReason {
 /// (`SYS_MEMBAR` + 64-bit WFI semaphore release + guest sticky host_sem restore).
 pub const CE_COMPLETION_PB_DW: usize = 14;
 
-/// Validate a guest GPFIFO entry and rebuild a host GPE targeting the host-owned
-/// shadow pushbuffer span `(host_pb_va, host_dw)`.
 /// Validate a guest `NVC56F` GPFIFO entry and rebuild it pointing exclusively at
-/// host-owned shadow pushbuffer VA `host_pb_va` with length `host_dw` dwords.
+/// the reservation-relative host shadow pushbuffer span
+/// `[SHADOW_PB_VA + pb_off_dw * 4, SHADOW_PB_VA + (pb_off_dw + host_dw) * 4)`.
 ///
-/// Rejects conditional (`GP_ENTRY0[0]`), priv/reserved (`GP_ENTRY0[1]`), and
-/// reserved `GP_ENTRY1[8]`, as well as zero/oversized/misaligned/out-of-range
-/// spans. Preserves `GP_ENTRY1_LEVEL` (`bit 9`, linear `MAIN`/`SUBROUTINE`
-/// segment marker used by Windows WDDM) and `GP_ENTRY1_SYNC` (`bit 31`).
+/// Address confinement is enforced inside this checked boundary: callers pass a
+/// relative dword offset and ring capacity (`<= CE_SHADOW_MAX_PB_DW`), NEVER an
+/// arbitrary GPU VA.
+///
+/// Rejects conditional (`GP_ENTRY0[0]`), priv/reserved (`GP_ENTRY0[1]`),
+/// reserved `GP_ENTRY1[8]`, zero/oversized `host_dw`, and out-of-bounds spans.
+/// Preserves `GP_ENTRY1_LEVEL` (`bit 9`, linear `MAIN`/`SUBROUTINE` segment
+/// marker used by Windows WDDM) and `GP_ENTRY1_SYNC` (`bit 31`).
 #[must_use]
 pub fn ce_validate_and_rebuild_gpe(
     guest_gpe0: u32,
     guest_gpe1: u32,
-    host_pb_va: u64,
+    pb_off_dw: u32,
+    pb_cap_dw: u32,
     host_dw: u32,
 ) -> Option<(u32, u32)> {
     if (guest_gpe0 & 3u32) != 0u32 {
@@ -87,10 +95,21 @@ pub fn ce_validate_and_rebuild_gpe(
     if (guest_gpe1 & (1u32 << 8)) != 0u32 {
         return None;
     }
+    if pb_cap_dw == 0u32 || pb_cap_dw > 262_144u32 || pb_cap_dw > CE_SHADOW_MAX_PB_DW {
+        return None;
+    }
     if host_dw == 0u32 || host_dw > 65536u32 {
         return None;
     }
-    if (host_pb_va & 3u64) != 0u64 || host_pb_va >= SHADOW_VA_HOLE_END {
+    let end_dw = pb_off_dw.checked_add(host_dw)?;
+    if end_dw > pb_cap_dw {
+        return None;
+    }
+    let byte_off = u64::from(pb_off_dw).checked_mul(4u64)?;
+    let byte_len = u64::from(host_dw).checked_mul(4u64)?;
+    let host_pb_va = SHADOW_PB_VA.checked_add(byte_off)?;
+    let host_pb_end = host_pb_va.checked_add(byte_len)?;
+    if host_pb_end > SHADOW_COMP_VA || host_pb_end > SHADOW_VA_HOLE_END {
         return None;
     }
     let ctrl_bits = guest_gpe1 & ((1u32 << 31) | (1u32 << 9));
@@ -102,25 +121,25 @@ pub fn ce_validate_and_rebuild_gpe(
 
 /// Emit a host-generated `NVC56F` completion pushbuffer segment into `out`:
 /// 1. `MEM_OP_C(SYS_MEMBAR)` + `MEM_OP_D(MEMBAR)` — orders preceding CE DMA writes.
-/// 2. `SEM_ADDR_LO/HI(comp_va)` + `SEM_PAYLOAD_LO/HI(submit_seq)` +
+/// 2. `SEM_ADDR_LO/HI(SHADOW_COMP_VA)` + `SEM_PAYLOAD_LO/HI(submit_seq)` +
 ///    `SEM_EXECUTE(RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_64BIT)`.
 /// 3. Restore guest sticky `SEM_ADDR_LO/HI` + `SEM_PAYLOAD_LO/HI` without executing.
+///
+/// Completion destination is fixed internally to `SHADOW_COMP_VA` so callers
+/// cannot redirect completion writes to any other GPU VA.
 #[must_use]
 pub fn ce_build_completion_pb(
     out: &mut [u32],
-    comp_va: u64,
     submit_seq: u64,
     restore_sem_lo: u32,
     restore_sem_hi: u32,
-    restore_sem_pay: u32,
+    restore_sem_pay_lo: u32,
+    restore_sem_pay_hi: u32,
 ) -> Option<usize> {
-    if out.len() < CE_COMPLETION_PB_DW
-        || (comp_va & 7u64) != 0u64
-        || comp_va >= SHADOW_VA_HOLE_END
-        || submit_seq == 0u64
-    {
+    if out.len() < CE_COMPLETION_PB_DW || submit_seq == 0u64 {
         return None;
     }
+    let comp_va = SHADOW_COMP_VA;
     let lo = u32::try_from(comp_va & 0xffff_fffcu64).ok()?;
     let hi = u32::try_from((comp_va >> 32) & 0xffu64).ok()?;
     let seq_lo = u32::try_from(submit_seq & 0xffff_ffffu64).ok()?;
@@ -142,8 +161,8 @@ pub fn ce_build_completion_pb(
         0x2004_0017u32,
         restore_sem_lo,
         restore_sem_hi,
-        restore_sem_pay,
-        0u32,
+        restore_sem_pay_lo,
+        restore_sem_pay_hi,
     ];
     let dst = out.get_mut(..CE_COMPLETION_PB_DW)?;
     dst.copy_from_slice(&words);
@@ -185,9 +204,22 @@ pub struct CeChanRegs {
     pub host_sem_hi: u32,
     pub host_sem_lo: u32,
     pub host_sem_pay: u32,
+    pub host_sem_pay_hi: u32,
     pub host_sem_hi2: u32,
     pub host_sem_lo2: u32,
     pub host_sem_pay2: u32,
+    pub dst_blk_size: u32,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub dst_depth: u32,
+    pub dst_layer: u32,
+    pub dst_origin: u32,
+    pub src_blk_size: u32,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_depth: u32,
+    pub src_layer: u32,
+    pub src_origin: u32,
 }
 
 /// Mutable per-GPFIFO-batch state shared across all pushbuffers in one doorbell
@@ -698,6 +730,528 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     true
 }
 
+fn is_remap_const_only(val: u32, remap_comp: u32) -> bool {
+    if (val & (1u32 << 10)) == 0 {
+        return false;
+    }
+    let c0 = remap_comp & 0xfu32;
+    let c1 = (remap_comp >> 4) & 0xfu32;
+    let c2 = (remap_comp >> 8) & 0xfu32;
+    let c3 = (remap_comp >> 12) & 0xfu32;
+    c0 >= 4 && c1 >= 4 && c2 >= 4 && c3 >= 4
+}
+
+fn remap_comp_multipliers(val: u32, remap_comp: u32) -> (u64, u64) {
+    if (val & (1u32 << 10)) == 0 {
+        return (1, 1);
+    }
+    let csz = u64::from(((remap_comp >> 16) & 3u32).saturating_add(1u32));
+    let src_comp = u64::from(((remap_comp >> 20) & 3u32).saturating_add(1u32));
+    let dst_comp = u64::from(((remap_comp >> 24) & 3u32).saturating_add(1u32));
+    (csz.saturating_mul(src_comp), csz.saturating_mul(dst_comp))
+}
+
+/// Hardware-accurate virtual SRC (read) & virtual DST (write) footprint check
+/// for shadowed physical-CE channels (`clc6b5.h` / `clc7b5.h`).
+///
+/// Certifies that NEITHER guest-directed reads NOR guest-directed writes can
+/// overlap the host-only shadow window `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`
+/// (which contains both the GPU-readable relocated PB and GPU-writable completion page).
+fn shadow_check_virt_footprint(
+    st: &mut CeBatchState,
+    val: u32,
+    lc: u64,
+    src_span: u64,
+    dst_span: u64,
+) -> bool {
+    if !st.is_shadowed || (val & 3u32) == 0 {
+        return true;
+    }
+    let (src_cm, dst_cm) = remap_comp_multipliers(val, st.regs.remap_comp);
+    let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
+
+    // 1. Virtual SRC (when SRC_TYPE == VIRTUAL and copy actually reads source)
+    if (val & (1u32 << 12)) == 0 && !is_remap_const_only(val, st.regs.remap_comp) {
+        if (st.regs.in_hi & !0x1_ffffu32) != 0 {
+            return st.fail(CeFailReason::ShadowHoleBlocked, u64::from(st.regs.in_hi), src_span);
+        }
+        let src_va = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+        let src_is_pitch = (val & (1u32 << 7)) != 0;
+        if src_is_pitch {
+            if lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0 {
+                return st.fail(CeFailReason::ShadowHoleBlocked, src_va, u64::from(st.regs.pitch_in));
+            }
+            if va_overlaps_shadow_hole(src_va, src_span) {
+                return st.fail(CeFailReason::ShadowHoleBlocked, src_va, src_span);
+            }
+        } else {
+            let ox = st.regs.src_origin & 0xffffu32;
+            let oy = (st.regs.src_origin >> 16) & 0xffffu32;
+            let Some(surf_bytes) = ce_blocklinear_surface_bytes(
+                st.regs.src_blk_size,
+                st.regs.src_width,
+                st.regs.src_height,
+                st.regs.src_depth,
+                st.regs.src_layer,
+                ox,
+                oy,
+                st.regs.line_len,
+                lc_u32,
+                src_cm,
+            ) else {
+                return st.fail(CeFailReason::ShadowHoleBlocked, src_va, u64::from(st.regs.src_blk_size));
+            };
+            if va_overlaps_shadow_hole(src_va, surf_bytes) {
+                return st.fail(CeFailReason::ShadowHoleBlocked, src_va, surf_bytes);
+            }
+        }
+    }
+
+    // 2. Virtual DST (when DST_TYPE == VIRTUAL)
+    if (val & (1u32 << 13)) == 0 {
+        if (st.regs.out_hi & !0x1_ffffu32) != 0 {
+            return st.fail(CeFailReason::ShadowHoleBlocked, u64::from(st.regs.out_hi), dst_span);
+        }
+        let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
+        let dst_is_pitch = (val & (1u32 << 8)) != 0;
+        if dst_is_pitch {
+            if lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0 {
+                return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, u64::from(st.regs.pitch_out));
+            }
+            if va_overlaps_shadow_hole(dst_va, dst_span) {
+                return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, dst_span);
+            }
+        } else {
+            let ox = st.regs.dst_origin & 0xffffu32;
+            let oy = (st.regs.dst_origin >> 16) & 0xffffu32;
+            let Some(surf_bytes) = ce_blocklinear_surface_bytes(
+                st.regs.dst_blk_size,
+                st.regs.dst_width,
+                st.regs.dst_height,
+                st.regs.dst_depth,
+                st.regs.dst_layer,
+                ox,
+                oy,
+                st.regs.line_len,
+                lc_u32,
+                dst_cm,
+            ) else {
+                return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, u64::from(st.regs.dst_blk_size));
+            };
+            if va_overlaps_shadow_hole(dst_va, surf_bytes) {
+                return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, surf_bytes);
+            }
+        }
+    }
+
+    true
+}
+
+/// Unified per-method validator & relocator invoked identically for BOTH
+/// `PbHeader::Immd` (`pos_opt == None`) and `PbHeader::Run` (`pos_opt == Some(pos)`).
+#[allow(clippy::too_many_arguments)]
+fn ce_handle_one_method<O: CeScanOps>(
+    st: &mut CeBatchState,
+    ops: &mut O,
+    pb: &mut [u32],
+    subch: u8,
+    mcur: u32,
+    val: u32,
+    pos_opt: Option<usize>,
+    in_hi_p: &mut Option<usize>,
+    in_lo_p: &mut Option<usize>,
+    out_hi_p: &mut Option<usize>,
+    out_lo_p: &mut Option<usize>,
+    mem_op_c: &mut u32,
+    mem_op_c_p: &mut Option<usize>,
+    dirty: &mut bool,
+) -> bool {
+    if mcur == 0x0000 {
+        let cls16 = val & 0xffffu32;
+        if is_ce_class(cls16) {
+            if !st.is_ce_chan {
+                return st.fail(CeFailReason::SetObjectNonCeChan, u64::from(cls16), 0);
+            }
+            st.regs.subch_mask |= 1u8 << (subch & 7u8);
+        } else if st.is_shadowed {
+            // On shadowed physical-CE channels, shadow_chan_child_allowed permits ONLY
+            // CE, Event, and mediated NV50_DEFERRED_API (0x5080, bound by Windows WDDM
+            // via SET_OBJECT(subch=5, val=1)); Linux nvidia-uvm also emits
+            // SET_OBJECT(subch=5, 0xc076) (GP100_UVM_SW) during UVM channel init.
+            // Allow val <= 1 or val == 0xc076 WITHOUT clearing CE scanning, while
+            // rejecting all NVC076 privileged methods (0x0104..=0x01ff) below and
+            // rejecting binding any other non-CE/SW class in PB.
+            if val <= 1u32 || val == 0xc076u32 {
+                st.regs.subch_mask |= 1u8 << (subch & 7u8);
+            } else {
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+            }
+        } else if cls16 == 0xc797 || cls16 == 0xc7c0 || cls16 == 0xc597 || cls16 == 0xc5c0 {
+            st.regs.subch_mask &= !(1u8 << (subch & 7u8));
+        }
+        return true;
+    }
+
+    // Host channel methods (< 0x0100, subchannel-independent in NVC56F).
+    if mcur < 0x0100 {
+        match mcur {
+            0x0008 | 0x0020 | 0x0024 | 0x0028 | 0x002c | 0x0050 | 0x0078 | 0x0080 => {
+                // Safe host methods in clc56f.h:
+                // NOP (0x08), NON_STALL_INTERRUPT (0x20), FB_FLUSH (0x24),
+                // MEM_OP_A/B (0x28/0x2c), SET_REFERENCE (0x50), WFI (0x78), YIELD (0x80).
+                return true;
+            }
+            0x0010 => {
+                st.regs.host_sem_hi2 = val;
+                return true;
+            }
+            0x0014 => {
+                st.regs.host_sem_lo2 = val;
+                return true;
+            }
+            0x0018 => {
+                st.regs.host_sem_pay2 = val;
+                return true;
+            }
+            0x001c => {
+                let sop = val & 0xfu32;
+                let sva = if st.is_shadowed {
+                    let Some(v) = shadow_host_sem_va_check(st.regs.host_sem_hi2, st.regs.host_sem_lo2, 16u64) else {
+                        return st.fail(
+                            CeFailReason::ShadowHoleBlocked,
+                            u64::from(st.regs.host_sem_hi2),
+                            u64::from(st.regs.host_sem_lo2),
+                        );
+                    };
+                    v
+                } else {
+                    let v = ((u64::from(st.regs.host_sem_hi2 & 0xffu32)) << 32)
+                        | u64::from(st.regs.host_sem_lo2 & 0xffff_fffcu32);
+                    if v != 0 && va_overlaps_shadow_hole(v, 16u64) {
+                        return st.fail(CeFailReason::ShadowHoleBlocked, v, 16u64);
+                    }
+                    v
+                };
+                if sop == 2 {
+                    // Only trust as post-CE fence when RELEASE_WFI is enabled (bit 20 == 0).
+                    if ((val >> 20) & 1u32) == 0 {
+                        st.batch_sem_va = sva;
+                        st.batch_sem_val = st.regs.host_sem_pay2;
+                        st.batch_sem_valid = sva != 0;
+                    }
+                } else if (sop == 1 || sop == 4)
+                    && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay2))
+                {
+                    st.batch_unsat_acq = true;
+                    if st.unsat_sva == 0 && sva != 0 {
+                        st.unsat_sva = sva;
+                        st.unsat_want = st.regs.host_sem_pay2;
+                    }
+                }
+                return true;
+            }
+            0x005c => {
+                st.regs.host_sem_lo = val;
+                return true;
+            }
+            0x0060 => {
+                st.regs.host_sem_hi = val;
+                return true;
+            }
+            0x0064 => {
+                st.regs.host_sem_pay = val;
+                return true;
+            }
+            0x0068 => {
+                st.regs.host_sem_pay_hi = val;
+                return true;
+            }
+            0x006c => {
+                let sop = val & 0x7u32;
+                let sva = if st.is_shadowed {
+                    let Some(v) = shadow_host_sem_va_check(st.regs.host_sem_hi, st.regs.host_sem_lo, 16u64) else {
+                        return st.fail(
+                            CeFailReason::ShadowHoleBlocked,
+                            u64::from(st.regs.host_sem_hi),
+                            u64::from(st.regs.host_sem_lo),
+                        );
+                    };
+                    v
+                } else {
+                    let v = ((u64::from(st.regs.host_sem_hi & 0xffu32)) << 32)
+                        | u64::from(st.regs.host_sem_lo & 0xffff_fffcu32);
+                    if v != 0 && va_overlaps_shadow_hole(v, 16u64) {
+                        return st.fail(CeFailReason::ShadowHoleBlocked, v, 16u64);
+                    }
+                    v
+                };
+                if sop == 1 {
+                    // NVC56F_SEM_EXECUTE_RELEASE_WFI is bit 20 (1 = EN).
+                    if ((val >> 20) & 1u32) == 1 {
+                        st.batch_sem_va = sva;
+                        st.batch_sem_val = st.regs.host_sem_pay;
+                        st.batch_sem_valid = sva != 0;
+                    }
+                } else if (sop == 0 || sop == 2 || sop == 3)
+                    && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay))
+                {
+                    st.batch_unsat_acq = true;
+                    if st.unsat_sva == 0 && sva != 0 {
+                        st.unsat_sva = sva;
+                        st.unsat_want = st.regs.host_sem_pay;
+                    }
+                }
+                return true;
+            }
+            0x0030 => {
+                *mem_op_c = val;
+                *mem_op_c_p = pos_opt;
+                return true;
+            }
+            0x0034 => {
+                let mop = (val >> 27) & 0x1fu32;
+                match mop {
+                    // Safe unprivileged MEMBAR & L2 cache maintenance operations.
+                    0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x15 => return true,
+                    // Privileged MMU_TLB_INVALIDATE (0x09) & TARGETED (0x0a):
+                    // require Run-encoded MEM_OP_C & MEM_OP_D in the same PB,
+                    // force PDB_ALL=1 and canonicalize TARGETED -> INVALIDATE.
+                    0x09 | 0x0a => {
+                        if st.is_shadowed {
+                            let replay = (*mem_op_c >> 2) & 0x7u32;
+                            let (Some(mp), Some(dp)) = (*mem_op_c_p, pos_opt) else {
+                                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+                            };
+                            if replay > 2 {
+                                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(*mem_op_c));
+                            }
+                            if (*mem_op_c & 1u32) == 0 {
+                                if let Some(slot) = pb.get_mut(mp) {
+                                    *slot = *mem_op_c | 1u32; // PDB_ALL
+                                    *mem_op_c |= 1u32;
+                                    *dirty = true;
+                                }
+                            }
+                            if mop == 0x0a {
+                                if let Some(slot) = pb.get_mut(dp) {
+                                    *slot = (val & 0x07ff_ffffu32) | (0x09u32 << 27);
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        return true;
+                    }
+                    _ if st.is_shadowed => {
+                        return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+                    }
+                    _ => return true,
+                }
+            }
+            _ => {
+                if st.is_shadowed {
+                    // Default-deny ALL unlisted host methods < 0x0100 (incl. 0x0004 ILLEGAL,
+                    // 0x0084 CLEAR_FAULTED, unknown privileged methods) on shadowed channels.
+                    return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+                }
+                return true;
+            }
+        }
+    }
+
+    if !st.is_shadowed && (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0 {
+        return true;
+    }
+
+    // On shadowed physical-CE channels, Copy Engine has NO methods in 0x0104..=0x01ff;
+    // block NVC076 (GP100_UVM_SW) privileged SW methods (FAULT_CANCEL / CLEAR_FAULTED)
+    // and any other unlisted SW methods in that range (0x0100 is harmless NOP).
+    if st.is_shadowed && (0x0104..=0x01ff).contains(&mcur) {
+        return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+    }
+
+    match mcur {
+        0x0240 => st.regs.ce_sem_hi = val,
+        0x0244 => st.regs.ce_sem_lo = val,
+        0x0248 => st.regs.ce_sem_pay = val,
+        0x0260 => st.regs.src_pm = val & 3u32,
+        0x0264 => st.regs.dst_pm = val & 3u32,
+        0x0400 | 0x0404 | 0x0408 | 0x040c => {
+            let Some(pos) = pos_opt else {
+                return st.fail(CeFailReason::ImmdAddrBlocked, u64::from(mcur), u64::from(val));
+            };
+            match mcur {
+                0x0400 => {
+                    st.regs.in_hi = val;
+                    *in_hi_p = Some(pos);
+                }
+                0x0404 => {
+                    st.regs.in_lo = val;
+                    *in_lo_p = Some(pos);
+                }
+                0x0408 => {
+                    st.regs.out_hi = val;
+                    *out_hi_p = Some(pos);
+                }
+                _ => {
+                    st.regs.out_lo = val;
+                    *out_lo_p = Some(pos);
+                }
+            }
+        }
+        0x0410 => st.regs.pitch_in = val,
+        0x0414 => st.regs.pitch_out = val,
+        0x0418 => st.regs.line_len = val,
+        0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
+        0x0700 => st.regs.remap_ca = val,
+        0x0704 => st.regs.remap_cb = val,
+        0x0708 => st.regs.remap_comp = val,
+        // clc7b5.h block-linear surface geometry registers: DST (0x070c..0x0720), SRC (0x0728..0x073c)
+        0x070c => st.regs.dst_blk_size = val,
+        0x0710 => st.regs.dst_width = val,
+        0x0714 => st.regs.dst_height = val,
+        0x0718 => st.regs.dst_depth = val,
+        0x071c => st.regs.dst_layer = val,
+        0x0720 => st.regs.dst_origin = val,
+        0x0728 => st.regs.src_blk_size = val,
+        0x072c => st.regs.src_width = val,
+        0x0730 => st.regs.src_height = val,
+        0x0734 => st.regs.src_depth = val,
+        0x0738 => st.regs.src_layer = val,
+        0x073c => st.regs.src_origin = val,
+        0x0300 => {
+            if pos_opt.is_none() && (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
+                return st.fail(CeFailReason::ImmdPhysLaunchBlocked, u64::from(val), 0);
+            }
+            let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
+                u64::from(st.regs.line_cnt)
+            } else {
+                1
+            };
+            let Some((src_span, dst_span)) = ce_launch_spans(
+                val,
+                st.regs.line_len,
+                st.regs.line_cnt,
+                st.regs.pitch_in,
+                st.regs.pitch_out,
+                st.regs.remap_comp,
+            ) else {
+                return st.fail(CeFailReason::StrideOverflow, lc, u64::from(val));
+            };
+
+            // Hardware-accurate virtual SRC & DST shadow-hole exclusion (pitch & block-linear).
+            if !shadow_check_virt_footprint(st, val, lc, src_span, dst_span) {
+                return false;
+            }
+
+            // Physical SRC validation & relocation.
+            if (val & (1u32 << 12)) != 0 {
+                let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+                let pitch_neg = lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
+                let (Some(hp_idx), Some(lp_idx)) = (*in_hi_p, *in_lo_p) else {
+                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                };
+                if (val & (1u32 << 7)) == 0 || pitch_neg {
+                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                }
+                let h_pa = if st.regs.src_pm == 0 {
+                    ce_plan_phys_vid(st.slice, g_pa, src_span, false, &[], 0)
+                } else if st.regs.src_pm == 1 || st.regs.src_pm == 2 {
+                    pin_contiguous_sys(ops, g_pa, src_span)
+                } else {
+                    None
+                };
+                let Some(h_pa) = h_pa else {
+                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                };
+                if let Some(s) = pb.get_mut(hp_idx) {
+                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                }
+                if let Some(s) = pb.get_mut(lp_idx) {
+                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
+                }
+                *dirty = true;
+                st.batch_did_phys = true;
+            }
+
+            // Physical DST validation & relocation (with Astra C1 inst_base guard).
+            if (val & (1u32 << 13)) != 0 {
+                let g_pa = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
+                let pitch_neg = lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0;
+                let (Some(hp_idx), Some(lp_idx)) = (*out_hi_p, *out_lo_p) else {
+                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                };
+                if (val & (1u32 << 8)) == 0 || pitch_neg {
+                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                }
+                let h_pa = if st.regs.dst_pm == 0 {
+                    ce_plan_phys_vid(st.slice, g_pa, dst_span, true, &st.insts, st.inst_cnt)
+                } else if st.regs.dst_pm == 1 || st.regs.dst_pm == 2 {
+                    pin_contiguous_sys(ops, g_pa, dst_span)
+                } else {
+                    None
+                };
+                let Some(h_pa) = h_pa else {
+                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                };
+                if let Some(s) = pb.get_mut(hp_idx) {
+                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                }
+                if let Some(s) = pb.get_mut(lp_idx) {
+                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
+                }
+                *dirty = true;
+                st.batch_did_phys = true;
+                if st.regs.dst_pm == 0
+                    && !handle_phys_dst_precopy_and_dirty(st, ops, val, lc, g_pa, h_pa, dst_span)
+                {
+                    return false;
+                }
+            } else if (val & 3u32) != 0 {
+                if pos_opt.is_none() {
+                    if !handle_immd_virt_launch(st, ops, val) {
+                        return false;
+                    }
+                } else if !handle_run_virt_launch(st, ops, dst_span) {
+                    return false;
+                }
+            }
+
+            if ((val >> 3) & 3u32) != 0 {
+                let sva = if st.is_shadowed {
+                    let Some(v) = shadow_ce_sem_va_check(st.regs.ce_sem_hi, st.regs.ce_sem_lo) else {
+                        return st.fail(
+                            CeFailReason::ShadowHoleBlocked,
+                            u64::from(st.regs.ce_sem_hi),
+                            u64::from(st.regs.ce_sem_lo),
+                        );
+                    };
+                    v
+                } else {
+                    let v = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
+                        | u64::from(st.regs.ce_sem_lo);
+                    if v != 0 && va_overlaps_shadow_hole(v, 16u64) {
+                        return st.fail(CeFailReason::ShadowHoleBlocked, v, 16u64);
+                    }
+                    v
+                };
+                if sva != 0 {
+                    st.batch_sem_va = sva;
+                    st.batch_sem_val = st.regs.ce_sem_pay;
+                    st.batch_sem_valid = true;
+                }
+            }
+            if pos_opt.is_some() {
+                *in_hi_p = None;
+                *in_lo_p = None;
+                *out_hi_p = None;
+                *out_lo_p = None;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
 /// Scan and validate one pushbuffer `pb` in place, rewriting physical SRC/DST
 /// addresses and `MEM_OP_C` `PDB_ALL` when allowed.
 pub fn ce_scan_pb_v1<O: CeScanOps>(
@@ -731,9 +1285,25 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
         };
         i = i.saturating_add(1);
 
-        match decode_pb_header(hdr) {
+        let decoded = if st.is_shadowed {
+            decode_pb_header_shadow(hdr)
+        } else {
+            decode_pb_header(hdr)
+        };
+
+        match decoded {
             PbHeader::EndSegment => break,
             PbHeader::Nop => {}
+            PbHeader::SubdevMask => {
+                if st.is_shadowed {
+                    st.fail(
+                        CeFailReason::InvalidHeader,
+                        u64::from(hdr),
+                        u64::try_from(i).unwrap_or(u64::MAX),
+                    );
+                    return CePbScanResult { ok: false, dirty };
+                }
+            }
             PbHeader::Invalid => {
                 st.fail(
                     CeFailReason::InvalidHeader,
@@ -743,49 +1313,23 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                 return CePbScanResult { ok: false, dirty };
             }
             PbHeader::Immd { subch, meth, val } => {
-                if (st.regs.subch_mask & (1u8 << (subch & 7u8))) != 0 {
-                    match meth {
-                        0x0260 => st.regs.src_pm = val & 3u32,
-                        0x0264 => st.regs.dst_pm = val & 3u32,
-                        0x0400 | 0x0404 | 0x0408 | 0x040c => {
-                            st.fail(CeFailReason::ImmdAddrBlocked, u64::from(meth), u64::from(val));
-                            return CePbScanResult { ok: false, dirty };
-                        }
-                        0x0410 => st.regs.pitch_in = val,
-                        0x0414 => st.regs.pitch_out = val,
-                        0x0418 => st.regs.line_len = val,
-                        0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
-                        0x0700 => st.regs.remap_ca = val,
-                        0x0704 => st.regs.remap_cb = val,
-                        0x0708 => st.regs.remap_comp = val,
-                        0x0300 => {
-                            if (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
-                                st.fail(
-                                    CeFailReason::ImmdPhysLaunchBlocked,
-                                    u64::from(val),
-                                    0,
-                                );
-                                return CePbScanResult { ok: false, dirty };
-                            }
-                            if (val & 3u32) != 0 && !handle_immd_virt_launch(st, ops, val) {
-                                return CePbScanResult { ok: false, dirty };
-                            }
-                            if ((val >> 3) & 3u32) != 0 {
-                                let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
-                                    | u64::from(st.regs.ce_sem_lo);
-                                if sva != 0 {
-                                    if va_overlaps_shadow_hole(sva, 16u64) {
-                                        st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
-                                        return CePbScanResult { ok: false, dirty };
-                                    }
-                                    st.batch_sem_va = sva;
-                                    st.batch_sem_val = st.regs.ce_sem_pay;
-                                    st.batch_sem_valid = true;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                if !ce_handle_one_method(
+                    st,
+                    ops,
+                    pb,
+                    subch,
+                    meth,
+                    val,
+                    None,
+                    &mut in_hi_p,
+                    &mut in_lo_p,
+                    &mut out_hi_p,
+                    &mut out_lo_p,
+                    &mut mem_op_c,
+                    &mut mem_op_c_p,
+                    &mut dirty,
+                ) {
+                    return CePbScanResult { ok: false, dirty };
                 }
             }
             PbHeader::Run {
@@ -829,339 +1373,23 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                         5 => (if k == 0 { meth } else { meth.wrapping_add(4) }) & 0x3ffc,
                         _ => meth & 0x3ffc,
                     };
-
-                    if mcur == 0x0000 {
-                        let cls16 = val & 0xffffu32;
-                        if is_ce_class(cls16) {
-                            if !st.is_ce_chan {
-                                st.fail(CeFailReason::SetObjectNonCeChan, u64::from(cls16), 0);
-                                return CePbScanResult { ok: false, dirty };
-                            }
-                            st.regs.subch_mask |= 1u8 << (subch & 7u8);
-                        } else if cls16 == 0xc797
-                            || cls16 == 0xc7c0
-                            || cls16 == 0xc597
-                            || cls16 == 0xc5c0
-                        {
-                            st.regs.subch_mask &= !(1u8 << (subch & 7u8));
-                        }
-                        k = k.saturating_add(1);
-                        continue;
-                    }
-
-                    // Host channel semaphores & TLB invalidate (subch-independent).
-                    match mcur {
-                        0x0004 | 0x0084 if st.is_shadowed => {
-                            st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
-                            return CePbScanResult { ok: false, dirty };
-                        }
-                        0x0010 => {
-                            st.regs.host_sem_hi2 = val;
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x0014 => {
-                            st.regs.host_sem_lo2 = val;
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x0018 => {
-                            st.regs.host_sem_pay2 = val;
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x001c => {
-                            let sop = val & 0xfu32;
-                            let sva = ((u64::from(st.regs.host_sem_hi2 & 0x1_ffffu32)) << 32)
-                                | u64::from(st.regs.host_sem_lo2);
-                            if sva != 0 && va_overlaps_shadow_hole(sva, 16u64) {
-                                st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
-                                return CePbScanResult { ok: false, dirty };
-                            }
-                            if sop == 2 {
-                                // Only trust as post-CE fence when RELEASE_WFI is enabled (bit 20 == 0).
-                                if ((val >> 20) & 1u32) == 0 {
-                                    st.batch_sem_va = sva;
-                                    st.batch_sem_val = st.regs.host_sem_pay2;
-                                    st.batch_sem_valid = sva != 0;
-                                }
-                            } else if (sop == 1 || sop == 4)
-                                && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay2))
-                            {
-                                st.batch_unsat_acq = true;
-                                if st.unsat_sva == 0 && sva != 0 {
-                                    st.unsat_sva = sva;
-                                    st.unsat_want = st.regs.host_sem_pay2;
-                                }
-                            }
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x005c => {
-                            st.regs.host_sem_lo = val;
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x0060 => {
-                            st.regs.host_sem_hi = val;
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x0064 => {
-                            st.regs.host_sem_pay = val;
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x006c => {
-                            let sop = val & 0x7u32;
-                            let sva = ((u64::from(st.regs.host_sem_hi & 0x1_ffffu32)) << 32)
-                                | u64::from(st.regs.host_sem_lo);
-                            if sva != 0 && va_overlaps_shadow_hole(sva, 16u64) {
-                                st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
-                                return CePbScanResult { ok: false, dirty };
-                            }
-                            if sop == 1 {
-                                // NVC56F_SEM_EXECUTE_RELEASE_WFI is bit 20 (1 = EN).
-                                if ((val >> 20) & 1u32) == 1 {
-                                    st.batch_sem_va = sva;
-                                    st.batch_sem_val = st.regs.host_sem_pay;
-                                    st.batch_sem_valid = sva != 0;
-                                }
-                            } else if (sop == 0 || sop == 2 || sop == 3)
-                                && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay))
-                            {
-                                st.batch_unsat_acq = true;
-                                if st.unsat_sva == 0 && sva != 0 {
-                                    st.unsat_sva = sva;
-                                    st.unsat_want = st.regs.host_sem_pay;
-                                }
-                            }
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x0030 => {
-                            mem_op_c = val;
-                            mem_op_c_p = Some(pos);
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        0x0034 => {
-                            let mop = (val >> 27) & 0x1fu32;
-                            match mop {
-                                // Safe unprivileged MEMBAR & L2 cache maintenance operations.
-                                0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x15 => {}
-                                // Privileged MMU_TLB_INVALIDATE (0x09) & TARGETED (0x0a):
-                                // reject replay modes, require MEM_OP_C in the same PB,
-                                // force PDB_ALL=1 and canonicalize TARGETED -> INVALIDATE
-                                // so guest cannot target another tenant's PDB.
-                                0x09 | 0x0a => {
-                                    if st.is_shadowed {
-                                        let replay = (mem_op_c >> 2) & 0x7u32;
-                                        let Some(mp) = mem_op_c_p else {
-                                            st.fail(
-                                                CeFailReason::IllegalMethod,
-                                                u64::from(mcur),
-                                                u64::from(val),
-                                            );
-                                            return CePbScanResult { ok: false, dirty };
-                                        };
-                                        if replay > 2 {
-                                            st.fail(
-                                                CeFailReason::IllegalMethod,
-                                                u64::from(mcur),
-                                                u64::from(mem_op_c),
-                                            );
-                                            return CePbScanResult { ok: false, dirty };
-                                        }
-                                        if (mem_op_c & 1u32) == 0 {
-                                            if let Some(slot) = pb.get_mut(mp) {
-                                                *slot = mem_op_c | 1u32; // PDB_ALL
-                                                mem_op_c |= 1u32;
-                                                dirty = true;
-                                            }
-                                        }
-                                        if mop == 0x0a {
-                                            if let Some(slot) = pb.get_mut(pos) {
-                                                *slot = (val & 0x07ff_ffffu32) | (0x09u32 << 27);
-                                                dirty = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                // Reject ACCESS_COUNTER_CLR (0x16) and all unknown MEM_OP_D ops on shadowed CE channels.
-                                _ if st.is_shadowed => {
-                                    st.fail(
-                                        CeFailReason::IllegalMethod,
-                                        u64::from(mcur),
-                                        u64::from(val),
-                                    );
-                                    return CePbScanResult { ok: false, dirty };
-                                }
-                                _ => {}
-                            }
-                            k = k.saturating_add(1);
-                            continue;
-                        }
-                        _ => {}
-                    }
-
-                    if (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0 {
-                        k = k.saturating_add(1);
-                        continue;
-                    }
-
-                    match mcur {
-                        0x0240 => st.regs.ce_sem_hi = val,
-                        0x0244 => st.regs.ce_sem_lo = val,
-                        0x0248 => st.regs.ce_sem_pay = val,
-                        0x0260 => st.regs.src_pm = val & 3u32,
-                        0x0264 => st.regs.dst_pm = val & 3u32,
-                        0x0400 => {
-                            st.regs.in_hi = val;
-                            in_hi_p = Some(pos);
-                        }
-                        0x0404 => {
-                            st.regs.in_lo = val;
-                            in_lo_p = Some(pos);
-                        }
-                        0x0408 => {
-                            st.regs.out_hi = val;
-                            out_hi_p = Some(pos);
-                        }
-                        0x040c => {
-                            st.regs.out_lo = val;
-                            out_lo_p = Some(pos);
-                        }
-                        0x0410 => st.regs.pitch_in = val,
-                        0x0414 => st.regs.pitch_out = val,
-                        0x0418 => st.regs.line_len = val,
-                        0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
-                        0x0700 => st.regs.remap_ca = val,
-                        0x0704 => st.regs.remap_cb = val,
-                        0x0708 => st.regs.remap_comp = val,
-                        0x0300 => {
-                            let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
-                                u64::from(st.regs.line_cnt)
-                            } else {
-                                1
-                            };
-                            let Some((src_span, dst_span)) = ce_launch_spans(
-                                val,
-                                st.regs.line_len,
-                                st.regs.line_cnt,
-                                st.regs.pitch_in,
-                                st.regs.pitch_out,
-                                st.regs.remap_comp,
-                            ) else {
-                                st.fail(CeFailReason::StrideOverflow, lc, u64::from(val));
-                                return CePbScanResult { ok: false, dirty };
-                            };
-
-                            // Physical SRC validation & relocation.
-                            if (val & (1u32 << 12)) != 0 {
-                                let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32)
-                                    | u64::from(st.regs.in_lo);
-                                let pitch_neg = lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
-                                let (Some(hp_idx), Some(lp_idx)) = (in_hi_p, in_lo_p) else {
-                                    st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
-                                    return CePbScanResult { ok: false, dirty };
-                                };
-                                if (val & (1u32 << 7)) == 0 || pitch_neg {
-                                    st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
-                                    return CePbScanResult { ok: false, dirty };
-                                }
-                                let h_pa = if st.regs.src_pm == 0 {
-                                    ce_plan_phys_vid(st.slice, g_pa, src_span, false, &[], 0)
-                                } else if st.regs.src_pm == 1 || st.regs.src_pm == 2 {
-                                    pin_contiguous_sys(ops, g_pa, src_span)
-                                } else {
-                                    None
-                                };
-                                let Some(h_pa) = h_pa else {
-                                    st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
-                                    return CePbScanResult { ok: false, dirty };
-                                };
-                                if let Some(s) = pb.get_mut(hp_idx) {
-                                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
-                                }
-                                if let Some(s) = pb.get_mut(lp_idx) {
-                                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
-                                }
-                                dirty = true;
-                                st.batch_did_phys = true;
-                            }
-
-                            // Physical DST validation & relocation (with Astra C1 inst_base guard).
-                            if (val & (1u32 << 13)) != 0 {
-                                let g_pa = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32)
-                                    | u64::from(st.regs.out_lo);
-                                let pitch_neg = lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0;
-                                let (Some(hp_idx), Some(lp_idx)) = (out_hi_p, out_lo_p) else {
-                                    st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
-                                    return CePbScanResult { ok: false, dirty };
-                                };
-                                if (val & (1u32 << 8)) == 0 || pitch_neg {
-                                    st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
-                                    return CePbScanResult { ok: false, dirty };
-                                }
-                                let h_pa = if st.regs.dst_pm == 0 {
-                                    ce_plan_phys_vid(
-                                        st.slice,
-                                        g_pa,
-                                        dst_span,
-                                        true,
-                                        &st.insts,
-                                        st.inst_cnt,
-                                    )
-                                } else if st.regs.dst_pm == 1 || st.regs.dst_pm == 2 {
-                                    pin_contiguous_sys(ops, g_pa, dst_span)
-                                } else {
-                                    None
-                                };
-                                let Some(h_pa) = h_pa else {
-                                    st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
-                                    return CePbScanResult { ok: false, dirty };
-                                };
-                                if let Some(s) = pb.get_mut(hp_idx) {
-                                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
-                                }
-                                if let Some(s) = pb.get_mut(lp_idx) {
-                                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
-                                }
-                                dirty = true;
-                                st.batch_did_phys = true;
-                                if st.regs.dst_pm == 0
-                                    && !handle_phys_dst_precopy_and_dirty(
-                                        st, ops, val, lc, g_pa, h_pa, dst_span,
-                                    )
-                                {
-                                    return CePbScanResult { ok: false, dirty };
-                                }
-                            } else if (val & 3u32) != 0
-                                && !handle_run_virt_launch(st, ops, dst_span)
-                            {
-                                return CePbScanResult { ok: false, dirty };
-                            }
-
-                            if ((val >> 3) & 3u32) != 0 {
-                                let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
-                                    | u64::from(st.regs.ce_sem_lo);
-                                if sva != 0 {
-                                    if va_overlaps_shadow_hole(sva, 16u64) {
-                                        st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
-                                        return CePbScanResult { ok: false, dirty };
-                                    }
-                                    st.batch_sem_va = sva;
-                                    st.batch_sem_val = st.regs.ce_sem_pay;
-                                    st.batch_sem_valid = true;
-                                }
-                            }
-                            in_hi_p = None;
-                            in_lo_p = None;
-                            out_hi_p = None;
-                            out_lo_p = None;
-                        }
-                        _ => {}
+                    if !ce_handle_one_method(
+                        st,
+                        ops,
+                        pb,
+                        subch,
+                        mcur,
+                        val,
+                        Some(pos),
+                        &mut in_hi_p,
+                        &mut in_lo_p,
+                        &mut out_hi_p,
+                        &mut out_lo_p,
+                        &mut mem_op_c,
+                        &mut mem_op_c_p,
+                        &mut dirty,
+                    ) {
+                        return CePbScanResult { ok: false, dirty };
                     }
                     k = k.saturating_add(1);
                 }
@@ -1255,9 +1483,22 @@ mod tests {
             host_sem_hi: 0,
             host_sem_lo: 0,
             host_sem_pay: 0,
+            host_sem_pay_hi: 0,
             host_sem_hi2: 0,
             host_sem_lo2: 0,
             host_sem_pay2: 0,
+            dst_blk_size: 0,
+            dst_width: 0,
+            dst_height: 0,
+            dst_depth: 0,
+            dst_layer: 0,
+            dst_origin: 0,
+            src_blk_size: 0,
+            src_width: 0,
+            src_height: 0,
+            src_depth: 0,
+            src_layer: 0,
+            src_origin: 0,
         }
     }
 
@@ -1670,23 +1911,25 @@ mod tests {
         assert!(!ce_scan_pb_v1(&mut st4, &mut ops, &mut pb4).ok);
         assert_eq!(st4.fail_reason, CeFailReason::TruncatedPb);
 
-        // 5. GPE validation/rebuild rejects conditional & reserved bits, preserves SYNC & LEVEL_SUBROUTINE.
-        assert!(ce_validate_and_rebuild_gpe(1, 0, 0x00ff_e001_0000, 16).is_none()); // conditional
-        assert!(ce_validate_and_rebuild_gpe(0, 1 << 8, 0x00ff_e001_0000, 16).is_none()); // reserved
+        // 5. GPE validation/rebuild enforces relative-offset confinement, rejects conditional/reserved/oob.
+        assert!(ce_validate_and_rebuild_gpe(1, 0, 0, 262_144, 16).is_none()); // conditional
+        assert!(ce_validate_and_rebuild_gpe(0, 1 << 8, 0, 262_144, 16).is_none()); // reserved
+        assert!(ce_validate_and_rebuild_gpe(0, 0, 262_140, 262_144, 16).is_none()); // wraps past pb_cap
+        assert!(ce_validate_and_rebuild_gpe(0, 0, 0, 262_145, 16).is_none()); // pb_cap > CE_SHADOW_MAX_PB_DW
         assert_eq!(
-            ce_validate_and_rebuild_gpe(0, (1u32 << 31) | (1u32 << 9), 0x00ff_e001_0000, 16),
+            ce_validate_and_rebuild_gpe(0, (1u32 << 31) | (1u32 << 9), 0, 262_144, 16),
             Some((0xe001_0000, 0x8000_02ff | (16u32 << 10)))
         );
 
-        // 6. Completion PB builder emits 14 words with SYS_MEMBAR + 64-bit WFI RELEASE + restore.
+        // 6. Completion PB builder fixes SHADOW_COMP_VA internally and restores full 64-bit payload.
         let mut cpb = [0u32; CE_COMPLETION_PB_DW];
         let n = ce_build_completion_pb(
             &mut cpb,
-            0x00ff_e01f_f000,
             0x1234_5678_9abc_def0,
             0x100,
             0x2,
             0x42,
+            0x8765_4321,
         );
         assert_eq!(n, Some(CE_COMPLETION_PB_DW));
         assert_eq!(cpb[0], 0x2002_000c);
@@ -1698,6 +1941,7 @@ mod tests {
         assert_eq!(cpb[10], 0x100);
         assert_eq!(cpb[11], 0x2);
         assert_eq!(cpb[12], 0x42);
+        assert_eq!(cpb[13], 0x8765_4321);
 
         // 7. MEM_OP_D (0x0034) allowlist: TARGETED (0x0a) -> INVALIDATE (0x09) + PDB_ALL=1;
         //    ACCESS_COUNTER_CLR (0x16) and missing MEM_OP_C are rejected on shadowed CE channels.
@@ -1720,5 +1964,230 @@ mod tests {
         let mut pb9 = [inc_hdr(0, 0x0034, 1), 0x09u32 << 27]; // TLB_INVALIDATE without MEM_OP_C
         assert!(!ce_scan_pb_v1(&mut st9, &mut ops, &mut pb9).ok);
         assert_eq!(st9.fail_reason, CeFailReason::IllegalMethod);
+    }
+
+    #[test]
+    fn shadow_scanner_matches_ga102_semantics_and_blocks_bypasses() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x2000_0000,
+        };
+        let mut ops = MockOps::default();
+        let immd_hdr = |subch: u32, meth: u32, val: u32| -> u32 {
+            (4u32 << 29) | ((val & 0x1fff) << 16) | ((subch & 7) << 13) | ((meth >> 2) & 0xfff)
+        };
+
+        // 1. Immediate packet (SEC_OP=4) CANNOT bypass host-method allowlist (ILLEGAL / CLEAR_FAULTED / SEM_EXECUTE).
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st.is_shadowed = true;
+        let mut pb_immd_illegal = [immd_hdr(0, 0x0004, 1)];
+        assert!(!ce_scan_pb_v1(&mut st, &mut ops, &mut pb_immd_illegal).ok);
+        assert_eq!(st.fail_reason, CeFailReason::IllegalMethod);
+
+        let mut st_immd_cf = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_immd_cf.is_shadowed = true;
+        let mut pb_immd_cf = [immd_hdr(0, 0x0084, 0)];
+        assert!(!ce_scan_pb_v1(&mut st_immd_cf, &mut ops, &mut pb_immd_cf).ok);
+        assert_eq!(st_immd_cf.fail_reason, CeFailReason::IllegalMethod);
+
+        // Immediate SEM_EXECUTE targeting SHADOW_COMP_VA after sticky SEM_ADDR_LO/HI MUST be rejected!
+        let mut st_immd_sem = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_immd_sem.is_shadowed = true;
+        let mut pb_immd_sem = [
+            inc_hdr(0, 0x005c, 2),
+            0xe01f_f000,
+            0x0000_00ff,
+            immd_hdr(0, 0x006c, 1), // IMMD SEM_EXECUTE RELEASE
+        ];
+        assert!(!ce_scan_pb_v1(&mut st_immd_sem, &mut ops, &mut pb_immd_sem).ok);
+        assert_eq!(st_immd_sem.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+        // 2. Legacy packet headers (op=0 nonzero, op=2, and GRP0_SET_SUB_DEV_MASK) MUST be rejected on shadowed channels!
+        let mut st_leg0 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_leg0.is_shadowed = true;
+        let mut pb_subdev = [(1u32 << 16) | 0x10]; // op=0, tert=1 (GRP0_SET_SUB_DEV_MASK)
+        assert!(!ce_scan_pb_v1(&mut st_leg0, &mut ops, &mut pb_subdev).ok);
+        assert_eq!(st_leg0.fail_reason, CeFailReason::InvalidHeader);
+
+        let mut st_leg2 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_leg2.is_shadowed = true;
+        let mut pb_leg2 = [(2u32 << 29) | (1u32 << 18) | 0x0008, 0];
+        assert!(!ce_scan_pb_v1(&mut st_leg2, &mut ops, &mut pb_leg2).ok);
+        assert_eq!(st_leg2.fail_reason, CeFailReason::InvalidHeader);
+
+        // 3. 8-bit upper semaphore aliasing attack: hi = 0x0001_00ff (hardware truncates to 8-bit 0xff -> SHADOW_COMP_VA!)
+        for &is_legacy in &[false, true] {
+            let mut st_alias = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_alias.is_shadowed = true;
+            let mut pb_alias = if is_legacy {
+                [inc_hdr(0, 0x0010, 4), 0x0001_00ff, 0xe01f_f000, 1, 2]
+            } else {
+                [inc_hdr(0, 0x005c, 5), 0xe01f_f000, 0x0001_00ff, 1, 0, 1][0..5]
+                    .try_into()
+                    .unwrap_or([0; 5])
+            };
+            let _ = &mut pb_alias;
+            if is_legacy {
+                let mut pb_l = [inc_hdr(0, 0x0010, 4), 0x0001_00ff, 0xe01f_f000, 1, 2];
+                assert!(!ce_scan_pb_v1(&mut st_alias, &mut ops, &mut pb_l).ok);
+                assert_eq!(st_alias.fail_reason, CeFailReason::ShadowHoleBlocked);
+            } else {
+                let mut pb_m = [inc_hdr(0, 0x005c, 5), 0xe01f_f000, 0x0001_00ff, 1, 0, 0x0110_0001];
+                assert!(!ce_scan_pb_v1(&mut st_alias, &mut ops, &mut pb_m).ok);
+                assert_eq!(st_alias.fail_reason, CeFailReason::ShadowHoleBlocked);
+            }
+        }
+
+        // 4. Virtual CE SRC read from SHADOW_PB_VA MUST be rejected on shadowed channels!
+        let mut st_vsrc = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_vsrc.is_shadowed = true;
+        let mut pb_vsrc = [
+            inc_hdr(4, 0x0400, 8),
+            0x0000_00ff, // in_hi -> SHADOW_PB_VA!
+            0xe001_0000, // in_lo
+            0x0000_0001, // out_hi (safe guest VA)
+            0x0000_1000, // out_lo
+            64,
+            64,
+            64,
+            1,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 7) | (1 << 8) | 2, // SRC_PITCH | DST_PITCH | NON_PIPELINED (both VIRTUAL)
+        ];
+        assert!(!ce_scan_pb_v1(&mut st_vsrc, &mut ops, &mut pb_vsrc).ok);
+        assert_eq!(st_vsrc.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+        // 5. Negative multiline virtual pitch reaching backwards into shadow hole MUST be rejected!
+        let mut st_negp = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_negp.is_shadowed = true;
+        let mut pb_negp = [
+            inc_hdr(4, 0x0400, 8),
+            0x0000_0001,
+            0x0000_1000,
+            0x0000_0100, // just above SHADOW_VA_HOLE_END
+            0x0000_0000,
+            64,
+            u32::from_ne_bytes((-4096i32).to_ne_bytes()), // negative multiline dst pitch!
+            64,
+            4,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 7) | (1 << 8) | (1 << 9) | 2, // MULTI_LINE
+        ];
+        assert!(!ce_scan_pb_v1(&mut st_negp, &mut ops, &mut pb_negp).ok);
+        assert_eq!(st_negp.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+        // 6. Block-linear virtual DST: invalid/unmodeled geometry rejected, overlapping surface rejected, valid disjoint surface passes!
+        let mut st_bl_bad = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_bl_bad.is_shadowed = true;
+        let mut pb_bl_bad = [
+            inc_hdr(4, 0x0400, 8),
+            0x0000_0001, 0x0000_1000,
+            0x0000_0002, 0x0000_1000,
+            256, 256, 256, 16,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 7) | (1 << 9) | 2, // SRC=PITCH, DST=BLOCKLINEAR (bit 8=0) with dst_width=0 -> REJECT!
+        ];
+        assert!(!ce_scan_pb_v1(&mut st_bl_bad, &mut ops, &mut pb_bl_bad).ok);
+        assert_eq!(st_bl_bad.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+        let mut st_bl_ok = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_bl_ok.is_shadowed = true;
+        let mut pb_bl_ok = [
+            inc_hdr(4, 0x0400, 8),
+            0x0000_0001, 0x0000_1000,
+            0x0000_0002, 0x0000_0000,
+            256, 256, 256, 16,
+            inc_hdr(4, 0x070c, 6), // DST block-linear geometry (width=256, height=16, depth=1, layer=0, origin=0)
+            0x1010, // GOB_HEIGHT=1, bh=1 (2 GOBs), bw=0
+            256,
+            16,
+            1,
+            0,
+            0,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 7) | (1 << 9) | 2, // SRC=PITCH, DST=BLOCKLINEAR
+        ];
+        assert!(ce_scan_pb_v1(&mut st_bl_ok, &mut ops, &mut pb_bl_ok).ok);
+
+        // 7. Two-submission preservation of sticky SEM_PAYLOAD_HI across completion epilogue!
+        let mut st_sub1 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_sub1.is_shadowed = true;
+        let mut pb_sub1 = [
+            inc_hdr(0, 0x005c, 4),
+            0x0000_4000, // SEM_ADDR_LO
+            0x0000_0001, // SEM_ADDR_HI
+            0xaaaa_bbbb, // SEM_PAYLOAD_LO
+            0xcccc_dddd, // SEM_PAYLOAD_HI
+        ];
+        assert!(ce_scan_pb_v1(&mut st_sub1, &mut ops, &mut pb_sub1).ok);
+        assert_eq!(st_sub1.regs.host_sem_pay, 0xaaaa_bbbb);
+        assert_eq!(st_sub1.regs.host_sem_pay_hi, 0xcccc_dddd);
+        let mut cpb = [0u32; CE_COMPLETION_PB_DW];
+        assert_eq!(
+            ce_build_completion_pb(
+                &mut cpb,
+                1,
+                st_sub1.regs.host_sem_lo,
+                st_sub1.regs.host_sem_hi,
+                st_sub1.regs.host_sem_pay,
+                st_sub1.regs.host_sem_pay_hi,
+            ),
+            Some(CE_COMPLETION_PB_DW)
+        );
+        assert_eq!(cpb[12], 0xaaaa_bbbb);
+        assert_eq!(cpb[13], 0xcccc_dddd);
+        // Second submission inherits exact sticky regs and executes without re-writing PAYLOAD_HI:
+        let mut st_sub2 = CeBatchState::new(st_sub1.regs, true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_sub2.is_shadowed = true;
+        let mut pb_sub2 = [inc_hdr(0, 0x006c, 1), 0x0110_0001];
+        assert!(ce_scan_pb_v1(&mut st_sub2, &mut ops, &mut pb_sub2).ok);
+        assert_eq!(st_sub2.regs.host_sem_pay_hi, 0xcccc_dddd);
+
+        // 8. Windows WDDM SET_OBJECT(val=1) and arbitrary subchannels on shadowed CE-only
+        //    channels MUST NEVER blind CE relocation or physical bounds enforcement!
+        let mut regs_wddm = default_regs();
+        regs_wddm.subch_mask = 0; // start with zero mask to prove shadowed scans ALL subch
+        let mut st_wddm = CeBatchState::new(regs_wddm, true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_wddm.is_shadowed = true;
+        let mut pb_wddm_ok = [
+            inc_hdr(4, 0x0000, 1),
+            1, // WDDM SET_OBJECT(subch=4, val=1)
+            inc_hdr(4, 0x0400, 4),
+            0x0000_0000,
+            0x0000_1000, // phys sysmem SRC
+            0x0000_0000,
+            0x0000_2000, // guest phys VRAM DST (relocates to sl.base + 0x2000)
+            inc_hdr(4, 0x0300, 1),
+            (1 << 12) | (1 << 13) | (1 << 7) | (1 << 8) | 2,
+        ];
+        let scan_out = ce_scan_pb_v1(&mut st_wddm, &mut ops, &mut pb_wddm_ok);
+        assert!(scan_out.ok);
+        assert!(scan_out.dirty);
+        assert_eq!(pb_wddm_ok[5], 1); // sl.base >> 32
+        assert_eq!(pb_wddm_ok[6], 0x2000);
+
+        let mut st_wddm_oob = CeBatchState::new(regs_wddm, true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_wddm_oob.is_shadowed = true;
+        let mut pb_wddm_oob = [
+            inc_hdr(3, 0x0400, 4), // subch=3 with subch_mask=0!
+            0x0000_0000,
+            0x0000_1000,
+            0x0000_0000,
+            0x2000_0000, // out of slice (size=0x1000_0000) -> MUST REJECT!
+            inc_hdr(3, 0x0300, 1),
+            (1 << 12) | (1 << 13) | (1 << 7) | (1 << 8) | 2,
+        ];
+        assert!(!ce_scan_pb_v1(&mut st_wddm_oob, &mut ops, &mut pb_wddm_oob).ok);
+        assert_eq!(st_wddm_oob.fail_reason, CeFailReason::PhysDstBlocked);
+
+        // 9. Linux nvidia-uvm SET_OBJECT(0xc076) init is permitted without blinding CE,
+        //    while privileged NVC076 methods (0x0104..=0x01ff) are rejected!
+        let mut st_uvm = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st_uvm.is_shadowed = true;
+        let mut pb_uvm_ok = [inc_hdr(5, 0x0000, 1), 0xc076];
+        assert!(ce_scan_pb_v1(&mut st_uvm, &mut ops, &mut pb_uvm_ok).ok);
+        let mut pb_uvm_bad = [inc_hdr(5, 0x0110, 1), 0x1234]; // NVC076_CLEAR_FAULTED_A
+        assert!(!ce_scan_pb_v1(&mut st_uvm, &mut ops, &mut pb_uvm_bad).ok);
+        assert_eq!(st_uvm.fail_reason, CeFailReason::IllegalMethod);
     }
 }

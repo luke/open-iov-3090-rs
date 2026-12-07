@@ -119,6 +119,9 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
         (hcls == 0x0000u32) <==> matches!(r, AllocClassKind::Root),
         (hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32)
             <==> matches!(r, AllocClassKind::Channel),
+        (hcls == 0x0005u32 || hcls == 0x0078u32 || hcls == 0x0079u32
+            || hcls == 0x007eu32 || hcls == 0x83deu32)
+            <==> matches!(r, AllocClassKind::Event),
 {
     if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
         AllocClassKind::DisplaylessReject
@@ -610,6 +613,40 @@ pub fn enforce_chan_alloc_flags(
             phys_ce_allowed: false,
         }
     }
+}
+
+/// Default-deny positive allowlist for child `GSP_RM_ALLOC` classes under a
+/// host-shadowed physical-CE channel (`is_shadowed == true`).
+///
+/// Allows ONLY:
+/// - Copy Engine classes (`is_ce_class(hcls)`: `0xc0b5..=0xc9b5`)
+/// - Explicitly enumerated non-execution event classes (`AllocClassKind::Event`)
+/// - `NV50_DEFERRED_API_CLASS` (`0x5080`), which Windows WDDM binds on `COPY0`
+///   channels and whose deferred RM controls (`0x5080_0101`/`0x5080_0102`) are
+///   strictly mediated by `classify_deferred_icmd` in `allowlist.rs`
+/// - `GP100_UVM_SW` (`0xc076`), which Linux `nvidia-uvm` binds on `COPY0`
+///   channels during init (`SET_OBJECT(0xc076)`) while all privileged `NVC076`
+///   methods (`0x0104..=0x01ff`) are rejected by the shadow PB scanner
+///
+/// Rejects GR/Compute, NVDEC, NVENC, OFA, NVJPG, and every unknown (`Other`)
+/// class before forwarding to firmware (Astra PR #4 Round-1 default-deny).
+pub fn shadow_chan_child_allowed(hcls: u32) -> (ok: bool)
+    ensures
+        ok == (
+            (((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xc9b5u32)
+            || hcls == 0x0005u32
+            || hcls == 0x0078u32
+            || hcls == 0x0079u32
+            || hcls == 0x007eu32
+            || hcls == 0x5080u32
+            || hcls == 0x83deu32
+            || hcls == 0xc076u32
+        ),
+{
+    is_ce_class(hcls)
+        || hcls == 0x5080u32
+        || hcls == 0xc076u32
+        || matches!(classify_alloc_class(hcls), AllocClassKind::Event)
 }
 
 } // verus!

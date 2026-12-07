@@ -210,6 +210,270 @@ pub open spec fn sum_gpe_cnt(
     }
 }
 
+/// Spec predicate: lease `l` at FIFO index `k` sits at the exact circular PB/GPE
+/// position determined by `sum_pb_consumed(.., k)` and `sum_gpe_cnt(.., k)`.
+/// Recursive positional chain invariant tying EVERY live lease `0 .. n` directly
+/// to its predecessor's ending PB and GPE ring cursors (zero quantifier trigger
+/// overhead, O(1) pop-head preservation).
+pub open spec fn leases_chain_ok(
+    leases: Seq<ShadowLease>,
+    head: u32,
+    n: int,
+    pb_cur: int,
+    pb_cap: int,
+    gpe_cur: int,
+    gpe_cap: int,
+) -> bool
+    decreases n,
+{
+    if n <= 0 {
+        true
+    } else {
+        let l = leases[head as int];
+        let next_head = ring_add(head as int, 1, CE_SHADOW_MAX_LEASES as int) as u32;
+        &&& (
+            (l.pb_start_dw as int == pb_cur && l.pb_consumed_dw == l.pb_len_dw)
+            || (l.pb_start_dw == 0
+                && l.pb_consumed_dw as int == (pb_cap - pb_cur) + l.pb_len_dw as int)
+        )
+        &&& l.gpe_start as int == gpe_cur
+        &&& leases_chain_ok(
+            leases,
+            next_head,
+            n - 1,
+            ring_add(pb_cur, l.pb_consumed_dw as int, pb_cap),
+            pb_cap,
+            ring_add(gpe_cur, l.gpe_cnt as int, gpe_cap),
+            gpe_cap,
+        )
+    }
+}
+
+/// Lemma: `leases_chain_ok` is preserved when slots outside `[0 .. n)` change.
+proof fn lemma_chain_unchanged_outside(
+    old_leases: Seq<ShadowLease>,
+    new_leases: Seq<ShadowLease>,
+    head: u32,
+    n: int,
+    pb_cur: int,
+    pb_cap: int,
+    gpe_cur: int,
+    gpe_cap: int,
+)
+    requires
+        old_leases.len() == CE_SHADOW_MAX_LEASES,
+        new_leases.len() == CE_SHADOW_MAX_LEASES,
+        0 <= n <= CE_SHADOW_MAX_LEASES,
+        (head as int) < CE_SHADOW_MAX_LEASES,
+        leases_chain_ok(old_leases, head, n, pb_cur, pb_cap, gpe_cur, gpe_cap),
+        forall|k: int| 0 <= k < n ==>
+            #[trigger] lease_at(new_leases, head, k) == lease_at(old_leases, head, k),
+    ensures
+        leases_chain_ok(new_leases, head, n, pb_cur, pb_cap, gpe_cur, gpe_cap),
+    decreases n,
+{
+    if n > 0 {
+        let next_head = ring_add(head as int, 1, CE_SHADOW_MAX_LEASES as int) as u32;
+        assert(lease_at(new_leases, head, 0) == lease_at(old_leases, head, 0));
+        assert(new_leases[head as int] == old_leases[head as int]);
+        assert forall|k: int| 0 <= k < n - 1 implies
+            #[trigger] lease_at(new_leases, next_head, k) == lease_at(old_leases, next_head, k) by {
+            assert(fifo_slot(next_head, k) == fifo_slot(head, k + 1));
+            assert(lease_at(new_leases, head, k + 1) == lease_at(old_leases, head, k + 1));
+        };
+        lemma_chain_unchanged_outside(
+            old_leases,
+            new_leases,
+            next_head,
+            n - 1,
+            ring_add(pb_cur, old_leases[head as int].pb_consumed_dw as int, pb_cap),
+            pb_cap,
+            ring_add(gpe_cur, old_leases[head as int].gpe_cnt as int, gpe_cap),
+            gpe_cap,
+        );
+    }
+}
+
+/// Lemma: appending a valid lease at `fifo_slot(head, n)` extends `leases_chain_ok` from `n` to `n + 1`.
+proof fn lemma_chain_append(
+    leases: Seq<ShadowLease>,
+    head: u32,
+    n: int,
+    pb_cur: int,
+    pb_cap: int,
+    gpe_cur: int,
+    gpe_cap: int,
+    pb_used_n: int,
+    gpe_used_n: int,
+)
+    requires
+        leases.len() == CE_SHADOW_MAX_LEASES,
+        0 <= n < CE_SHADOW_MAX_LEASES,
+        (head as int) < CE_SHADOW_MAX_LEASES,
+        pb_cap >= 1,
+        gpe_cap >= 2,
+        0 <= pb_cur < pb_cap,
+        0 <= gpe_cur < gpe_cap,
+        0 <= pb_used_n <= pb_cap,
+        0 <= gpe_used_n < gpe_cap,
+        sum_pb_consumed(leases, head, n) == pb_used_n,
+        sum_gpe_cnt(leases, head, n) == gpe_used_n,
+        leases_chain_ok(leases, head, n, pb_cur, pb_cap, gpe_cur, gpe_cap),
+        ({
+            let last = lease_at(leases, head, n);
+            let pb_end = ring_add(pb_cur, pb_used_n, pb_cap);
+            let gpe_end = ring_add(gpe_cur, gpe_used_n, gpe_cap);
+            &&& (
+                (last.pb_start_dw as int == pb_end && last.pb_consumed_dw == last.pb_len_dw)
+                || (last.pb_start_dw == 0
+                    && last.pb_consumed_dw as int == (pb_cap - pb_end) + last.pb_len_dw as int)
+            )
+            &&& last.gpe_start as int == gpe_end
+        }),
+    ensures
+        leases_chain_ok(leases, head, n + 1, pb_cur, pb_cap, gpe_cur, gpe_cap),
+    decreases n,
+{
+    if n > 0 {
+        let next_head = ring_add(head as int, 1, CE_SHADOW_MAX_LEASES as int) as u32;
+        let l0 = leases[head as int];
+        assert forall|k: int| 0 <= k < n - 1 implies
+            #[trigger] lease_at(leases, next_head, k) == lease_at(leases, head, k + 1) by {
+            assert(fifo_slot(next_head, k) == fifo_slot(head, k + 1));
+        };
+        lemma_sum_pop_head(leases, leases, head, next_head, n);
+        lemma_sum_nonneg(leases, next_head, n - 1);
+        assert(fifo_slot(next_head, n - 1) == fifo_slot(head, n));
+        lemma_ring_add_shift(pb_cur, l0.pb_consumed_dw as int, sum_pb_consumed(leases, next_head, n - 1), pb_cap);
+        lemma_ring_add_shift(gpe_cur, l0.gpe_cnt as int, sum_gpe_cnt(leases, next_head, n - 1), gpe_cap);
+        lemma_chain_append(
+            leases,
+            next_head,
+            n - 1,
+            ring_add(pb_cur, l0.pb_consumed_dw as int, pb_cap),
+            pb_cap,
+            ring_add(gpe_cur, l0.gpe_cnt as int, gpe_cap),
+            gpe_cap,
+            sum_pb_consumed(leases, next_head, n - 1),
+            sum_gpe_cnt(leases, next_head, n - 1),
+        );
+    } else {
+        let next_head = ring_add(head as int, 1, CE_SHADOW_MAX_LEASES as int) as u32;
+        assert(fifo_slot(head, 0) == head as int);
+        assert(lease_at(leases, head, 0) == leases[head as int]);
+        assert(pb_used_n == 0);
+        assert(gpe_used_n == 0);
+        assert(ring_add(pb_cur, 0, pb_cap) == pb_cur);
+        assert(ring_add(gpe_cur, 0, gpe_cap) == gpe_cur);
+        assert(leases_chain_ok(
+            leases,
+            next_head,
+            0,
+            ring_add(pb_cur, leases[head as int].pb_consumed_dw as int, pb_cap),
+            pb_cap,
+            ring_add(gpe_cur, leases[head as int].gpe_cnt as int, gpe_cap),
+            gpe_cap,
+        ));
+    }
+}
+
+/// Lemma: `leases_chain_ok` implies every lease `k` sits at `ring_add(pb_cur, prefix_k, pb_cap)`.
+proof fn lemma_chain_at(
+    leases: Seq<ShadowLease>,
+    head: u32,
+    n: int,
+    k: int,
+    pb_cur: int,
+    pb_cap: int,
+    gpe_cur: int,
+    gpe_cap: int,
+)
+    requires
+        leases.len() == CE_SHADOW_MAX_LEASES,
+        0 <= k < n <= CE_SHADOW_MAX_LEASES,
+        (head as int) < CE_SHADOW_MAX_LEASES,
+        pb_cap >= 1,
+        gpe_cap >= 2,
+        0 <= pb_cur < pb_cap,
+        0 <= gpe_cur < gpe_cap,
+        sum_pb_consumed(leases, head, n) <= pb_cap,
+        sum_gpe_cnt(leases, head, n) < gpe_cap,
+        leases_chain_ok(leases, head, n, pb_cur, pb_cap, gpe_cur, gpe_cap),
+    ensures
+        ({
+            let lk = lease_at(leases, head, k);
+            let pb_slot = ring_add(pb_cur, sum_pb_consumed(leases, head, k), pb_cap);
+            let gpe_slot = ring_add(gpe_cur, sum_gpe_cnt(leases, head, k), gpe_cap);
+            &&& (
+                (lk.pb_start_dw as int == pb_slot && lk.pb_consumed_dw == lk.pb_len_dw)
+                || (lk.pb_start_dw == 0
+                    && lk.pb_consumed_dw as int == (pb_cap - pb_slot) + lk.pb_len_dw as int)
+            )
+            &&& lk.gpe_start as int == gpe_slot
+        }),
+    decreases k,
+{
+    if k == 0 {
+        assert(fifo_slot(head, 0) == head as int);
+        assert(sum_pb_consumed(leases, head, 0) == 0);
+        assert(sum_gpe_cnt(leases, head, 0) == 0);
+    } else {
+        let next_head = ring_add(head as int, 1, CE_SHADOW_MAX_LEASES as int) as u32;
+        let l0 = leases[head as int];
+        assert forall|m: int| 0 <= m < n - 1 implies
+            #[trigger] lease_at(leases, next_head, m) == lease_at(leases, head, m + 1) by {
+            assert(fifo_slot(next_head, m) == fifo_slot(head, m + 1));
+        };
+        lemma_sum_pop_head(leases, leases, head, next_head, n);
+        lemma_sum_pop_head(leases, leases, head, next_head, k);
+        lemma_sum_nonneg(leases, next_head, k - 1);
+        lemma_sum_monotone(leases, next_head, k - 1, n - 1);
+        lemma_ring_add_shift(pb_cur, l0.pb_consumed_dw as int, sum_pb_consumed(leases, next_head, k - 1), pb_cap);
+        lemma_ring_add_shift(gpe_cur, l0.gpe_cnt as int, sum_gpe_cnt(leases, next_head, k - 1), gpe_cap);
+        assert(fifo_slot(next_head, k - 1) == fifo_slot(head, k));
+        lemma_chain_at(
+            leases,
+            next_head,
+            n - 1,
+            k - 1,
+            ring_add(pb_cur, l0.pb_consumed_dw as int, pb_cap),
+            pb_cap,
+            ring_add(gpe_cur, l0.gpe_cnt as int, gpe_cap),
+            gpe_cap,
+        );
+    }
+}
+
+/// Lemma: advancing a circular ring head by `step` shifts `ring_add(head, step + rem, cap)`
+/// to `ring_add(new_head, rem, cap)`.
+proof fn lemma_ring_add_shift(head: int, step: int, rem: int, cap: int)
+    requires
+        cap > 0,
+        0 <= head < cap,
+        0 <= step,
+        0 <= rem,
+        step + rem <= cap,
+    ensures
+        ring_add(ring_add(head, step, cap), rem, cap) == ring_add(head, step + rem, cap),
+{
+}
+
+/// Helper lemma: `sum_pb_consumed` and `sum_gpe_cnt` are monotone in `n`.
+proof fn lemma_sum_monotone(leases: Seq<ShadowLease>, head: u32, a: int, b: int)
+    requires
+        leases.len() == CE_SHADOW_MAX_LEASES,
+        0 <= a <= b <= CE_SHADOW_MAX_LEASES,
+        (head as int) < CE_SHADOW_MAX_LEASES,
+    ensures
+        sum_pb_consumed(leases, head, a) <= sum_pb_consumed(leases, head, b),
+        sum_gpe_cnt(leases, head, a) <= sum_gpe_cnt(leases, head, b),
+    decreases b - a,
+{
+    if a < b {
+        lemma_sum_monotone(leases, head, a, b - 1);
+    }
+}
+
 /// Helper lemma: `sum_pb_consumed` and `sum_gpe_cnt` are always non-negative.
 proof fn lemma_sum_nonneg(leases: Seq<ShadowLease>, head: u32, n: int)
     requires
@@ -362,6 +626,15 @@ impl CeShadowRing {
             == self.pb_used_dw as int
         &&& sum_gpe_cnt(self.leases@, self.lease_head, self.lease_count as int)
             == self.gpe_used as int
+        &&& leases_chain_ok(
+            self.leases@,
+            self.lease_head,
+            self.lease_count as int,
+            self.pb_head_dw as int,
+            self.pb_cap_dw as int,
+            self.gpe_head as int,
+            self.gpe_cap as int,
+        )
         &&& (self.phase != ShadowPhase::Idle ==> (
             self.pending.pb_len_dw > 0
             && self.pending.pb_consumed_dw >= self.pending.pb_len_dw
@@ -383,6 +656,77 @@ impl CeShadowRing {
                             + self.pending.pb_len_dw as int)
             )
         ))
+    }
+
+    /// Proof: any two distinct live leases `i < j` occupy strictly disjoint
+    /// physical PB dword spans in `[0 .. pb_cap_dw)`.
+    pub proof fn lemma_live_leases_pb_disjoint(&self, i: int, j: int)
+        requires
+            self.well_formed(),
+            0 <= i < j < self.lease_count as int,
+        ensures
+            lease_at(self.leases@, self.lease_head, i).pb_start_dw as int
+                + lease_at(self.leases@, self.lease_head, i).pb_len_dw as int
+                <= lease_at(self.leases@, self.lease_head, j).pb_start_dw as int
+            || lease_at(self.leases@, self.lease_head, j).pb_start_dw as int
+                + lease_at(self.leases@, self.lease_head, j).pb_len_dw as int
+                <= lease_at(self.leases@, self.lease_head, i).pb_start_dw as int,
+    {
+        let cap = self.pb_cap_dw as int;
+        let h = self.pb_head_dw as int;
+        let li = lease_at(self.leases@, self.lease_head, i);
+        let lj = lease_at(self.leases@, self.lease_head, j);
+        let pi = sum_pb_consumed(self.leases@, self.lease_head, i);
+        let pj = sum_pb_consumed(self.leases@, self.lease_head, j);
+        lemma_chain_at(
+            self.leases@, self.lease_head, self.lease_count as int, i,
+            self.pb_head_dw as int, self.pb_cap_dw as int,
+            self.gpe_head as int, self.gpe_cap as int,
+        );
+        lemma_chain_at(
+            self.leases@, self.lease_head, self.lease_count as int, j,
+            self.pb_head_dw as int, self.pb_cap_dw as int,
+            self.gpe_head as int, self.gpe_cap as int,
+        );
+        lemma_sum_nonneg(self.leases@, self.lease_head, i);
+        lemma_sum_monotone(self.leases@, self.lease_head, i + 1, j);
+        lemma_sum_monotone(self.leases@, self.lease_head, j + 1, self.lease_count as int);
+        assert(sum_pb_consumed(self.leases@, self.lease_head, i + 1) == pi + li.pb_consumed_dw as int);
+        assert(sum_pb_consumed(self.leases@, self.lease_head, j + 1) == pj + lj.pb_consumed_dw as int);
+        assert(0 <= pi);
+        assert(pi + li.pb_consumed_dw as int <= pj);
+        assert(pj + lj.pb_consumed_dw as int <= self.pb_used_dw as int);
+        assert(self.pb_used_dw as int <= cap);
+    }
+
+    /// Proof: an active unpublished `pending` reservation occupies a physical PB
+    /// dword span strictly disjoint from every live lease `0 <= i < lease_count`.
+    pub proof fn lemma_pending_pb_disjoint(&self, i: int)
+        requires
+            self.well_formed(),
+            self.phase != ShadowPhase::Idle,
+            0 <= i < self.lease_count as int,
+        ensures
+            lease_at(self.leases@, self.lease_head, i).pb_start_dw as int
+                + lease_at(self.leases@, self.lease_head, i).pb_len_dw as int
+                <= self.pending.pb_start_dw as int
+            || self.pending.pb_start_dw as int + self.pending.pb_len_dw as int
+                <= lease_at(self.leases@, self.lease_head, i).pb_start_dw as int,
+    {
+        let cap = self.pb_cap_dw as int;
+        let li = lease_at(self.leases@, self.lease_head, i);
+        let pi = sum_pb_consumed(self.leases@, self.lease_head, i);
+        lemma_chain_at(
+            self.leases@, self.lease_head, self.lease_count as int, i,
+            self.pb_head_dw as int, self.pb_cap_dw as int,
+            self.gpe_head as int, self.gpe_cap as int,
+        );
+        lemma_sum_nonneg(self.leases@, self.lease_head, i);
+        lemma_sum_monotone(self.leases@, self.lease_head, i + 1, self.lease_count as int);
+        assert(sum_pb_consumed(self.leases@, self.lease_head, i + 1) == pi + li.pb_consumed_dw as int);
+        assert(0 <= pi);
+        assert(pi + li.pb_consumed_dw as int <= self.pb_used_dw as int);
+        assert(self.pb_used_dw as int + self.pending.pb_consumed_dw as int <= cap);
     }
 
     /// Construct a fresh, empty shadow ring for a protected CE channel.
@@ -466,6 +810,11 @@ impl CeShadowRing {
     {
         if !matches!(self.phase, ShadowPhase::Idle) || guest_put_after >= self.guest_gpe_cap {
             return (ReserveStatus::InvalidState, ShadowReservation::empty());
+        }
+        // Normalize empty PB ring cursors so tail-wrap padding never stalls an empty ring.
+        if self.lease_count == 0 {
+            self.pb_head_dw = 0u32;
+            self.pb_tail_dw = 0u32;
         }
         if need_dw == 0
             || need_dw > self.pb_cap_dw
@@ -695,6 +1044,27 @@ impl CeShadowRing {
                 }
             };
             lemma_sum_unchanged_outside(old_leases, self.leases@, old_head, old_cnt as int);
+            lemma_chain_unchanged_outside(
+                old_leases,
+                self.leases@,
+                old_head,
+                old_cnt as int,
+                self.pb_head_dw as int,
+                self.pb_cap_dw as int,
+                self.gpe_head as int,
+                self.gpe_cap as int,
+            );
+            lemma_chain_append(
+                self.leases@,
+                old_head,
+                old_cnt as int,
+                self.pb_head_dw as int,
+                self.pb_cap_dw as int,
+                self.gpe_head as int,
+                self.gpe_cap as int,
+                old(self).pb_used_dw as int,
+                old(self).gpe_used as int,
+            );
             assert(sum_pb_consumed(self.leases@, old_head, self.lease_count as int)
                 == self.pb_used_dw as int);
             assert(sum_gpe_cnt(self.leases@, old_head, self.lease_count as int)
@@ -813,32 +1183,48 @@ impl CeShadowRing {
         self.gpe_head = new_gpe_head;
         self.gpe_used = new_gpe_used;
         self.guest_gp_get = cur.guest_put_after;
+        if self.lease_count == 0 && matches!(self.phase, ShadowPhase::Idle) {
+            self.pb_head_dw = 0u32;
+            self.pb_tail_dw = 0u32;
+        }
 
         proof {
             assert(ring_add(self.pb_head_dw as int, self.pb_used_dw as int, self.pb_cap_dw as int)
                 == self.pb_tail_dw as int);
             assert(ring_add(self.gpe_head as int, self.gpe_used as int, self.gpe_cap as int)
                 == self.gpe_tail as int);
-            assert forall|k: int| 0 <= k < self.lease_count as int implies (
-                #[trigger] lease_at(self.leases@, self.lease_head, k).active
-                && lease_at(self.leases@, self.lease_head, k).pb_len_dw > 0
-                && lease_at(self.leases@, self.lease_head, k).pb_consumed_dw
-                    >= lease_at(self.leases@, self.lease_head, k).pb_len_dw
-                && (lease_at(self.leases@, self.lease_head, k).pb_start_dw as int
-                    + lease_at(self.leases@, self.lease_head, k).pb_len_dw as int)
-                    <= self.pb_cap_dw as int
-                && lease_at(self.leases@, self.lease_head, k).gpe_cnt > 0
-                && lease_at(self.leases@, self.lease_head, k).guest_put_after < self.guest_gpe_cap
-                && lease_at(self.leases@, self.lease_head, k).hw_put_after < self.gpe_cap
-                && lease_at(self.leases@, self.lease_head, k).submit_seq <= self.last_published_seq
-                && lease_at(self.leases@, self.lease_head, k).vm_gen != 0
-                && lease_at(self.leases@, self.lease_head, k).chan_inc != 0
-            ) by {
-                assert(0 <= k + 1 && k + 1 < old(self).lease_count as int);
-                assert(lease_at(old(self).leases@, old(self).lease_head, k + 1).active);
-                assert(lease_at(self.leases@, self.lease_head, k)
-                    == lease_at(old(self).leases@, old(self).lease_head, k + 1));
-            };
+            if self.lease_count > 0 {
+                assert(self.pb_head_dw == new_pb_head);
+                lemma_chain_unchanged_outside(
+                    prev_leases,
+                    self.leases@,
+                    new_head,
+                    self.lease_count as int,
+                    self.pb_head_dw as int,
+                    self.pb_cap_dw as int,
+                    self.gpe_head as int,
+                    self.gpe_cap as int,
+                );
+                assert forall|k: int| 0 <= k < self.lease_count as int implies (
+                    #[trigger] lease_at(self.leases@, self.lease_head, k).active
+                    && lease_at(self.leases@, self.lease_head, k).pb_len_dw > 0
+                    && lease_at(self.leases@, self.lease_head, k).pb_consumed_dw
+                        >= lease_at(self.leases@, self.lease_head, k).pb_len_dw
+                    && (lease_at(self.leases@, self.lease_head, k).pb_start_dw as int
+                        + lease_at(self.leases@, self.lease_head, k).pb_len_dw as int)
+                        <= self.pb_cap_dw as int
+                    && lease_at(self.leases@, self.lease_head, k).gpe_cnt > 0
+                    && lease_at(self.leases@, self.lease_head, k).guest_put_after < self.guest_gpe_cap
+                    && lease_at(self.leases@, self.lease_head, k).hw_put_after < self.gpe_cap
+                    && lease_at(self.leases@, self.lease_head, k).submit_seq <= self.last_published_seq
+                    && lease_at(self.leases@, self.lease_head, k).vm_gen != 0
+                    && lease_at(self.leases@, self.lease_head, k).chan_inc != 0
+                ) by {
+                    assert(0 <= k + 1 && k + 1 < old(self).lease_count as int);
+                    assert(lease_at(self.leases@, self.lease_head, k)
+                        == lease_at(old(self).leases@, old(self).lease_head, k + 1));
+                };
+            }
             assert forall|i: int, j: int| 0 <= i < j < (self.lease_count as int) implies
                 #[trigger] lease_at(self.leases@, self.lease_head, i).submit_seq
                     < #[trigger] lease_at(self.leases@, self.lease_head, j).submit_seq by {

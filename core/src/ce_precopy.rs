@@ -23,7 +23,9 @@
 
 use vstd::prelude::*;
 
-use crate::gmmu_ga102::overlaps_any_inst;
+use crate::gmmu_ga102::{
+    SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END, overlaps_any_inst, va_overlaps_shadow_hole,
+};
 #[cfg(verus_keep_ghost)]
 use crate::gmmu_ga102::spec_overlaps_any_inst;
 #[cfg(verus_keep_ghost)]
@@ -51,8 +53,10 @@ pub fn is_ce_class(cls16: u32) -> (r: bool)
 pub enum PbHeader {
     /// `op == 7`: `END_PB_SEGMENT`.
     EndSegment,
-    /// `op == 0` with `tert != 0`, or zero-count `op == 0`/`2`: skip word.
+    /// Zero padding word (`hdr == 0`) or zero-count modern header.
     Nop,
+    /// `op == 0` with `tert != 0`: `GRP0_SET/STORE/USE_SUB_DEV_MASK`.
+    SubdevMask,
     /// `op == 4`: inline immediate method (`meth` = byte offset, `val` = 13-bit data).
     Immd { subch: u8, meth: u32, val: u32 },
     /// Method run (`op == 0/1/2/3/5`): `count` following data words.
@@ -61,12 +65,21 @@ pub enum PbHeader {
     Invalid,
 }
 
-/// Decode a GA102 PBDMA pushbuffer header word (`METHOD_ADDRESS = [11:0] << 2`).
+/// Decode a GA102 PBDMA pushbuffer header word.
+///
+/// Modern packets (`op == 1, 3, 4, 5`) extract `METHOD_ADDRESS = [11:0] << 2`
+/// (`clc56f.h` `NVC56F_DMA_METHOD_ADDRESS`).
+/// Legacy packets (`op == 0, 2` with `tert == 0`) extract `METHOD_ADDRESS_OLD`
+/// bits `[12:2]` (`hdr & 0x1ffc`).
+/// `op == 0` with `tert != 0` is classified explicitly as `PbHeader::SubdevMask`
+/// rather than silently treated as a NOP.
 pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
     ensures
         ((hdr >> 29u32) & 7u32) == 6u32 ==> matches!(r, PbHeader::Invalid),
         (((hdr >> 29u32) & 7u32) == 2u32 && ((hdr >> 16u32) & 3u32) != 0u32)
             ==> matches!(r, PbHeader::Invalid),
+        (((hdr >> 29u32) & 7u32) == 0u32 && ((hdr >> 16u32) & 3u32) != 0u32)
+            ==> matches!(r, PbHeader::SubdevMask),
         ((hdr >> 29u32) & 7u32) == 7u32 ==> matches!(r, PbHeader::EndSegment),
         match r {
             PbHeader::Immd { subch, meth, val } =>
@@ -74,7 +87,7 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
             PbHeader::Run { op, subch, meth, count } =>
                 (op == 0 || op == 1 || op == 2 || op == 3 || op == 5)
                     && subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && count <= 0x1fff,
-            PbHeader::EndSegment | PbHeader::Nop | PbHeader::Invalid => true,
+            PbHeader::EndSegment | PbHeader::Nop | PbHeader::SubdevMask | PbHeader::Invalid => true,
         },
 {
     let op = (hdr >> 29) & 7u32;
@@ -84,11 +97,14 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
         assert(((hdr >> 13u32) & 7u32) < 8u32) by (bit_vector);
         assert((((hdr & 0x0fffu32) << 2u32) <= 0x3ffcu32)
             && ((((hdr & 0x0fffu32) << 2u32) & 3u32) == 0u32)) by (bit_vector);
+        assert(((hdr & 0x1ffcu32) <= 0x3ffcu32)
+            && (((hdr & 0x1ffcu32) & 3u32) == 0u32)) by (bit_vector);
         assert(((hdr >> 16u32) & 0x1fffu32) <= 0x1fffu32) by (bit_vector);
         assert(((hdr >> 18u32) & 0x7ffu32) <= 0x7ffu32) by (bit_vector);
     }
     let subch = subch_u32 as u8;
     let meth = (hdr & 0x0fffu32) << 2;
+    let old_meth = hdr & 0x1ffcu32;
     if op == 7u32 {
         return PbHeader::EndSegment;
     }
@@ -102,13 +118,13 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
     if op == 0u32 {
         let tert = (hdr >> 16) & 3u32;
         if tert != 0u32 {
-            return PbHeader::Nop;
+            return PbHeader::SubdevMask;
         }
         let cnt = (hdr >> 18) & 0x7ffu32;
         if cnt == 0u32 {
             return PbHeader::Nop;
         }
-        return PbHeader::Run { op: 0u8, subch, meth, count: cnt };
+        return PbHeader::Run { op: 0u8, subch, meth: old_meth, count: cnt };
     }
     if op == 2u32 {
         let tert = (hdr >> 16) & 3u32;
@@ -119,7 +135,7 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
         if cnt == 0u32 {
             return PbHeader::Nop;
         }
-        return PbHeader::Run { op: 2u8, subch, meth, count: cnt };
+        return PbHeader::Run { op: 2u8, subch, meth: old_meth, count: cnt };
     }
     let cnt = (hdr >> 16) & 0x1fffu32;
     PbHeader::Run {
@@ -128,6 +144,208 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
         meth,
         count: cnt,
     }
+}
+
+/// Strict GA102 PBDMA pushbuffer header decoder for host-shadowed physical-CE
+/// channels.
+///
+/// Rejects ALL legacy packet encodings (`op == 0` when `hdr != 0`, `op == 2`),
+/// subdevice-mask packets (`GRP0_SET/STORE/USE_SUB_DEV_MASK`), and reserved
+/// `op == 6`. Accepts ONLY:
+/// - `hdr == 0`: zero padding `Nop`
+/// - `op == 1` (`INC_METHOD`), `op == 3` (`NON_INC_METHOD`), `op == 5` (`ONE_INC`)
+/// - `op == 4` (`IMMD_DATA_METHOD`)
+/// - `op == 7` (`END_PB_SEGMENT`)
+pub fn decode_pb_header_shadow(hdr: u32) -> (r: PbHeader)
+    ensures
+        hdr == 0u32 ==> matches!(r, PbHeader::Nop),
+        (((hdr >> 29u32) & 7u32) == 0u32 && hdr != 0u32) ==> matches!(r, PbHeader::Invalid),
+        ((hdr >> 29u32) & 7u32) == 2u32 ==> matches!(r, PbHeader::Invalid),
+        ((hdr >> 29u32) & 7u32) == 6u32 ==> matches!(r, PbHeader::Invalid),
+        ((hdr >> 29u32) & 7u32) == 7u32 ==> matches!(r, PbHeader::EndSegment),
+        match r {
+            PbHeader::Immd { subch, meth, val } =>
+                subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && val <= 0x1fff,
+            PbHeader::Run { op, subch, meth, count } =>
+                (op == 1 || op == 3 || op == 5)
+                    && subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && count <= 0x1fff,
+            PbHeader::EndSegment | PbHeader::Nop | PbHeader::Invalid => true,
+            PbHeader::SubdevMask => false,
+        },
+{
+    if hdr == 0u32 {
+        proof {
+            assert(((0u32 >> 29u32) & 7u32) == 0u32) by (bit_vector);
+        }
+        return PbHeader::Nop;
+    }
+    let op = (hdr >> 29) & 7u32;
+    let subch_u32 = (hdr >> 13) & 7u32;
+    proof {
+        assert(((hdr >> 29u32) & 7u32) < 8u32) by (bit_vector);
+        assert(((hdr >> 13u32) & 7u32) < 8u32) by (bit_vector);
+        assert((((hdr & 0x0fffu32) << 2u32) <= 0x3ffcu32)
+            && ((((hdr & 0x0fffu32) << 2u32) & 3u32) == 0u32)) by (bit_vector);
+        assert(((hdr >> 16u32) & 0x1fffu32) <= 0x1fffu32) by (bit_vector);
+    }
+    if op == 0u32 || op == 2u32 || op == 6u32 {
+        return PbHeader::Invalid;
+    }
+    if op == 7u32 {
+        return PbHeader::EndSegment;
+    }
+    let subch = subch_u32 as u8;
+    let meth = (hdr & 0x0fffu32) << 2;
+    if op == 4u32 {
+        let val = (hdr >> 16) & 0x1fffu32;
+        return PbHeader::Immd { subch, meth, val };
+    }
+    let cnt = (hdr >> 16) & 0x1fffu32;
+    PbHeader::Run {
+        op: op as u8,
+        subch,
+        meth,
+        count: cnt,
+    }
+}
+
+/// Validate a guest host-channel semaphore address (`NVC56F_SEMAPHOREA/B` or
+/// `NVC56F_SEM_ADDR_HI/LO`, 40-bit GA102 VA: 8-bit upper `[7:0]`, 4-byte aligned
+/// lower `[31:2]`) for shadowed channels.
+///
+/// Rejects:
+/// - ANY nonzero reserved upper bit above bit 7 (`hi & !0xFF != 0`), eliminating
+///   host-vs-GPU truncation mismatch (`clc56f.h` `OFFSET_UPPER` is 8 bits).
+/// - ANY effective 40-bit write interval `[va_aligned, va_aligned + write_bytes)`
+///   overlapping `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`.
+pub fn shadow_host_sem_va_check(hi: u32, lo: u32, write_bytes: u64) -> (r: Option<u64>)
+    ensures
+        (hi & !0xffu32) != 0u32 ==> r.is_none(),
+        r matches Some(va) ==> (
+            (va & 3u64) == 0u64
+            && (va >> 40u64) == 0u64
+            && !(va >= SHADOW_VA_HOLE_BASE && va < SHADOW_VA_HOLE_END)
+            && (write_bytes > 0u64 ==> (
+                (va as int + write_bytes as int) <= u64::MAX as int
+                && !(va < SHADOW_VA_HOLE_END && (va as int + write_bytes as int) > SHADOW_VA_HOLE_BASE as int)
+            ))
+        ),
+{
+    if (hi & !0xffu32) != 0u32 {
+        return None;
+    }
+    let eff_lo = lo & 0xffff_fffcu32;
+    let va = ((hi as u64) << 32u64) | (eff_lo as u64);
+    proof {
+        assert((hi & !0xffu32) == 0u32 ==> ((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) >> 40u64) == 0u64)
+            by (bit_vector);
+        assert(((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) & 3u64) == 0u64)
+            by (bit_vector);
+    }
+    if va_overlaps_shadow_hole(va, write_bytes) || (va >= SHADOW_VA_HOLE_BASE && va < SHADOW_VA_HOLE_END) {
+        return None;
+    }
+    Some(va)
+}
+
+/// Validate a guest Copy Engine semaphore address (`NVC6B5_SET_SEMAPHORE_A/B`,
+/// 49-bit GA102 VA: 17-bit upper `[16:0]`, 4-byte aligned lower) for shadowed
+/// channels. Rejects reserved upper bits (`hi & !0x1_ffff != 0`) and any overlap
+/// with `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`.
+pub fn shadow_ce_sem_va_check(hi: u32, lo: u32) -> (r: Option<u64>)
+    ensures
+        (hi & !0x1_ffffu32) != 0u32 ==> r.is_none(),
+        r matches Some(va) ==> (
+            (va & 3u64) == 0u64
+            && (va >> 49u64) == 0u64
+            && (va as int + 16 <= u64::MAX as int)
+            && !(va < SHADOW_VA_HOLE_END && (va as int + 16) > SHADOW_VA_HOLE_BASE as int)
+        ),
+{
+    if (hi & !0x1_ffffu32) != 0u32 {
+        return None;
+    }
+    let eff_lo = lo & 0xffff_fffcu32;
+    let va = ((hi as u64) << 32u64) | (eff_lo as u64);
+    proof {
+        assert((hi & !0x1_ffffu32) == 0u32 ==> ((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) >> 49u64) == 0u64)
+            by (bit_vector);
+        assert(((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) & 3u64) == 0u64)
+            by (bit_vector);
+    }
+    if va_overlaps_shadow_hole(va, 16u64) {
+        return None;
+    }
+    Some(va)
+}
+
+/// Compute a sound, overflow-checked upper bound on the byte footprint of a
+/// GA102 `C6B5` block-linear surface `[base, base + total_bytes)` from its
+/// hardware block-size, dimensions, layer, and origin registers (`clc6b5.h`).
+///
+/// Rejects:
+/// - Unknown GOB height (`gob_h > 1`) or block log2 shift `> 5`
+/// - Zero width or zero height
+/// - Out-of-bounds `layer >= eff_depth`, `origin_x + line_len > width`, or
+///   `origin_y + eff_line_cnt > height`
+/// - Any `u64` arithmetic overflow
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn ce_blocklinear_surface_bytes(
+    blk_size: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    layer: u32,
+    origin_x: u32,
+    origin_y: u32,
+    line_len: u32,
+    line_cnt: u32,
+    comp_mult: u64,
+) -> (r: Option<u64>)
+    ensures
+        r matches Some(n) ==> n >= 512u64,
+{
+    let bw_log2 = blk_size & 0xfu32;
+    let bh_log2 = (blk_size >> 4u32) & 0xfu32;
+    let bd_log2 = (blk_size >> 8u32) & 0xfu32;
+    let gob_h = (blk_size >> 12u32) & 0xfu32;
+    if bw_log2 > 5u32 || bh_log2 > 5u32 || bd_log2 > 5u32 || gob_h > 1u32 {
+        return None;
+    }
+    if width == 0u32 || height == 0u32 || comp_mult == 0u64 || comp_mult > 16u64 {
+        return None;
+    }
+    let eff_depth: u64 = if depth == 0u32 { 1u64 } else { depth as u64 };
+    if (layer as u64) >= eff_depth {
+        return None;
+    }
+    let eff_lc: u64 = if line_cnt == 0u32 { 1u64 } else { line_cnt as u64 };
+    let x_end = (origin_x as u64).checked_add(line_len as u64)?;
+    let y_end = (origin_y as u64).checked_add(eff_lc)?;
+    if x_end > (width as u64) || y_end > (height as u64) {
+        return None;
+    }
+    let width_bytes = (width as u64).checked_mul(comp_mult)?;
+    let blk_w: u64 = 64u64 << (bw_log2 as u64);
+    let blk_h: u64 = 8u64 << (bh_log2 as u64);
+    let blk_d: u64 = 1u64 << (bd_log2 as u64);
+    proof {
+        assert(bw_log2 <= 5u32 ==> (64u64 << (bw_log2 as u64)) >= 64u64 && (64u64 << (bw_log2 as u64)) <= 2048u64) by (bit_vector);
+        assert(bh_log2 <= 5u32 ==> (8u64 << (bh_log2 as u64)) >= 8u64 && (8u64 << (bh_log2 as u64)) <= 256u64) by (bit_vector);
+        assert(bd_log2 <= 5u32 ==> (1u64 << (bd_log2 as u64)) >= 1u64 && (1u64 << (bd_log2 as u64)) <= 32u64) by (bit_vector);
+    }
+    let aw_rem = width_bytes.checked_add(blk_w - 1u64)?;
+    let aligned_w = (aw_rem / blk_w).checked_mul(blk_w)?;
+    let ah_rem = (height as u64).checked_add(blk_h - 1u64)?;
+    let aligned_h = (ah_rem / blk_h).checked_mul(blk_h)?;
+    let ad_rem = eff_depth.checked_add(blk_d - 1u64)?;
+    let aligned_d = (ad_rem / blk_d).checked_mul(blk_d)?;
+    let wh = aligned_w.checked_mul(aligned_h)?;
+    let total = wh.checked_mul(aligned_d)?;
+    if total < 512u64 {
+        return None;
+    }
+    Some(total)
 }
 
 /// Compute overflow-checked `(src_span, dst_span)` byte extents for a CE

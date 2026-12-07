@@ -43,6 +43,15 @@ static struct {
 	u32 last_reusable_vm;
 	s32 last_vm_reusable; /* -1 = none, 0 = withheld, 1 = reusable */
 
+	u64 unmap_prep_aborts;
+	u32 unmap_prep_hw_put_delta;
+	u32 unmap_prep_leases_delta;
+	u32 unmap_prep_pb_used_after;
+	u64 ring_pressure_recovered;
+	u64 reconcile_quarantined;
+	u32 unresolved_shadow_cnt;
+	size_t unresolved_shadow_bytes;
+
 	int (*reclaim_cb)(void *ctx);
 	void *reclaim_ctx;
 } g_ft = {
@@ -61,6 +70,9 @@ static const char *fault_op_name(enum vgpu_fault_op op)
 	case VGPU_FAULT_MMU_FLUSH_FAIL:       return "mmu_flush_fail";
 	case VGPU_FAULT_PF_STOP_SUPPRESS:     return "pf_stop_suppress";
 	case VGPU_FAULT_FORCE_QUARANTINE_CLOSE: return "force_quarantine_close";
+	case VGPU_FAULT_RING_PRESSURE:        return "ring_pressure";
+	case VGPU_FAULT_RECONCILE_FAIL:       return "reconcile_fail";
+	case VGPU_FAULT_AMBIG_CHAN_ALLOC:     return "ambig_chan_alloc";
 	default:                              return "unknown";
 	}
 }
@@ -76,6 +88,9 @@ static enum vgpu_fault_op parse_fault_op(const char *s)
 	if (!strcmp(s, "mmu_flush_fail"))         return VGPU_FAULT_MMU_FLUSH_FAIL;
 	if (!strcmp(s, "pf_stop_suppress"))       return VGPU_FAULT_PF_STOP_SUPPRESS;
 	if (!strcmp(s, "force_quarantine_close")) return VGPU_FAULT_FORCE_QUARANTINE_CLOSE;
+	if (!strcmp(s, "ring_pressure"))          return VGPU_FAULT_RING_PRESSURE;
+	if (!strcmp(s, "reconcile_fail"))         return VGPU_FAULT_RECONCILE_FAIL;
+	if (!strcmp(s, "ambig_chan_alloc"))       return VGPU_FAULT_AMBIG_CHAN_ALLOC;
 	return VGPU_FAULT_NONE;
 }
 
@@ -171,6 +186,38 @@ void vgpu_fault_note_vm_reusable(u32 vm_id, bool reusable)
 	mutex_unlock(&g_fault_lock);
 }
 
+void vgpu_fault_note_unmap_prep_abort(u32 hw_put_delta, u32 leases_delta, u32 pb_used_after)
+{
+	mutex_lock(&g_fault_lock);
+	g_ft.unmap_prep_aborts++;
+	g_ft.unmap_prep_hw_put_delta = hw_put_delta;
+	g_ft.unmap_prep_leases_delta = leases_delta;
+	g_ft.unmap_prep_pb_used_after = pb_used_after;
+	mutex_unlock(&g_fault_lock);
+}
+
+void vgpu_fault_note_ring_pressure_recovered(void)
+{
+	mutex_lock(&g_fault_lock);
+	g_ft.ring_pressure_recovered++;
+	mutex_unlock(&g_fault_lock);
+}
+
+void vgpu_fault_note_reconcile_quarantined(void)
+{
+	mutex_lock(&g_fault_lock);
+	g_ft.reconcile_quarantined++;
+	mutex_unlock(&g_fault_lock);
+}
+
+void vgpu_fault_note_unresolved_shadow(u32 count, size_t bytes)
+{
+	mutex_lock(&g_fault_lock);
+	g_ft.unresolved_shadow_cnt = count;
+	g_ft.unresolved_shadow_bytes = bytes;
+	mutex_unlock(&g_fault_lock);
+}
+
 void vgpu_fault_test_set_reclaim_cb(int (*cb)(void *ctx), void *ctx)
 {
 	mutex_lock(&g_fault_lock);
@@ -220,6 +267,14 @@ static ssize_t fault_arm_write(struct file *file, const char __user *ubuf,
 		g_ft.discharged_vfio_pins = 0;
 		g_ft.last_reusable_vm = 0;
 		g_ft.last_vm_reusable = -1;
+		g_ft.unmap_prep_aborts = 0;
+		g_ft.unmap_prep_hw_put_delta = 0;
+		g_ft.unmap_prep_leases_delta = 0;
+		g_ft.unmap_prep_pb_used_after = 0;
+		g_ft.ring_pressure_recovered = 0;
+		g_ft.reconcile_quarantined = 0;
+		g_ft.unresolved_shadow_cnt = 0;
+		g_ft.unresolved_shadow_bytes = 0;
 		mutex_unlock(&g_fault_lock);
 		return count;
 	}
@@ -285,6 +340,12 @@ static int fault_status_show(struct seq_file *m, void *v)
 		   g_ft.quar_shadow_bytes, g_ft.discharged_vfio_pins);
 	seq_printf(m, "last_reusable_vm=%u last_vm_reusable=%d\n",
 		   g_ft.last_reusable_vm, g_ft.last_vm_reusable);
+	seq_printf(m, "unmap_prep_aborts=%llu unmap_prep_hw_put_delta=%u unmap_prep_leases_delta=%u unmap_prep_pb_used_after=%u\n",
+		   g_ft.unmap_prep_aborts, g_ft.unmap_prep_hw_put_delta,
+		   g_ft.unmap_prep_leases_delta, g_ft.unmap_prep_pb_used_after);
+	seq_printf(m, "ring_pressure_recovered=%llu reconcile_quarantined=%llu unresolved_shadow_cnt=%u unresolved_shadow_bytes=%zu\n",
+		   g_ft.ring_pressure_recovered, g_ft.reconcile_quarantined,
+		   g_ft.unresolved_shadow_cnt, g_ft.unresolved_shadow_bytes);
 	mutex_unlock(&g_fault_lock);
 	return 0;
 }

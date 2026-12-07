@@ -1245,6 +1245,12 @@ fn mirror_pd0<O: VasMirrorOps>(
     Some((node.host_dma, pd0_sys || node_has_sys_desc))
 }
 
+/// Policy bit OR'd into mirror node `level` when the node sits on the canonical
+/// host-only shadow VA hole path (`PD3[0] -> PD2[3] -> PD1[511]`), guaranteeing
+/// distinct host mirror nodes for restricted vs ordinary views of multiply-
+/// referenced guest page tables (Astra PR #4 Round-1).
+pub const PT_LEVEL_SHADOW_HOLE_BIT: u8 = 0x80;
+
 fn mirror_pd1<O: VasMirrorOps>(
     ops: &mut O,
     sl: VramSlice,
@@ -1257,7 +1263,12 @@ fn mirror_pd1<O: VasMirrorOps>(
     vid_cnt: &mut u32,
     sys_cnt: &mut u32,
 ) -> Option<(u64, bool)> {
-    let node = ops.pt_acquire(pd1_pa, pd1_sys, 1, parent_hdl)?;
+    let level = if strip_shadow_hole {
+        1u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else {
+        1u8
+    };
+    let node = ops.pt_acquire(pd1_pa, pd1_sys, level, parent_hdl)?;
     let hole_needs_strip =
         strip_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD1) != 0;
     if !pd1_sys
@@ -1347,7 +1358,12 @@ fn mirror_pd2<O: VasMirrorOps>(
     vid_cnt: &mut u32,
     sys_cnt: &mut u32,
 ) -> Option<(u64, bool)> {
-    let node = ops.pt_acquire(pd2_pa, pd2_sys, 2, parent_hdl)?;
+    let level = if pd3_is_shadow_hole {
+        2u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else {
+        2u8
+    };
+    let node = ops.pt_acquire(pd2_pa, pd2_sys, level, parent_hdl)?;
     let hole_needs_check =
         pd3_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD2) != 0;
     if !pd2_sys
@@ -1821,7 +1837,7 @@ mod tests {
         let h1 = backend.pool[pt_idx].host_entries[0];
         assert_eq!(((h1 >> 8) & 0x01ff_ffffu64) << 12, sl.base + 0x0001_0000);
         // Verify BOTH VID PD2 parents AND shared VID PD1 retained transitive `has_sys_desc`!
-        assert!(backend.pool[backend.nodes[&(0x2000, false, 2)]].has_sys_desc);
+        assert!(backend.pool[backend.nodes[&(0x2000, false, 2 | PT_LEVEL_SHADOW_HOLE_BIT)]].has_sys_desc);
         assert!(backend.pool[backend.nodes[&(0x3000, false, 2)]].has_sys_desc);
         assert!(backend.pool[backend.nodes[&(0x4000, false, 1)]].has_sys_desc);
         assert!(backend.pool[backend.nodes[&(0x5000, false, 0)]].has_sys_desc);
@@ -1920,11 +1936,58 @@ mod tests {
         };
         let r = vas_mirror_pd3_v1(&mut backend, sl, 0x1000, false, &g_pd3, &[], &mut scratch);
         assert!(r.ok);
-        let pd1_idx = backend.nodes[&(0x4000, false, 1)];
+        let pd1_idx = backend.nodes[&(0x4000, false, 1 | PT_LEVEL_SHADOW_HOLE_BIT)];
         assert_ne!(backend.pool[pd1_idx].host_entries[510], 0, "PD1[510] must stay mapped");
         assert_eq!(
             backend.pool[pd1_idx].host_entries[511], 0,
             "PD3[0]->PD2[3]->PD1[511] MUST be stripped to 0 in shared guest VAS mirrors"
         );
+    }
+
+    #[test]
+    fn vas_mirror_separates_restricted_and_ordinary_aliased_sys_pd1_both_orders() {
+        // Multiply-referenced SYS PD1 table (0x4000) pointed to by BOTH PD2[3] (restricted
+        // shadow hole path) AND PD2[1] or PD2[5] (ordinary paths, before AND after slot 3).
+        // Distinct mirror nodes MUST be used so the ordinary path NEVER repopulates slot 511
+        // of the restricted node regardless of traversal order!
+        let pde_vid = |pa: u64| 0x2u64 | ((pa >> 12) << 8);
+        let pde_sys = |pa: u64| 0x4u64 | ((pa >> 12) << 8);
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x2000_0000,
+        };
+        let mut backend = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        let mut pd2 = alloc::vec![0u64; 512];
+        pd2[1] = pde_sys(0x4000); // visited BEFORE slot 3 (ordinary)
+        pd2[3] = pde_sys(0x4000); // restricted shadow hole path!
+        pd2[5] = pde_sys(0x4000); // visited AFTER slot 3 (ordinary)
+        let mut pd1 = alloc::vec![0u64; 512];
+        pd1[510] = pde_vid(0x5000);
+        pd1[511] = pde_vid(0x6000); // valid in ordinary view, MUST be 0 in restricted view!
+        backend.guest_pages.insert((0x2000, false), pd2);
+        backend.guest_pages.insert((0x4000, true), pd1);
+        backend.guest_pages.insert((0x5000, false), alloc::vec![0u64; 512]);
+        backend.guest_pages.insert((0x6000, false), alloc::vec![0u64; 512]);
+
+        let g_pd3 = [pde_vid(0x2000), 0, 0, 0];
+        let mut scratch = VasMirrorScratch {
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let r = vas_mirror_pd3_v1(&mut backend, sl, 0x1000, false, &g_pd3, &[], &mut scratch);
+        assert!(r.ok);
+        let ord_idx = backend.nodes[&(0x4000, true, 1)];
+        let rst_idx = backend.nodes[&(0x4000, true, 1 | PT_LEVEL_SHADOW_HOLE_BIT)];
+        assert_ne!(ord_idx, rst_idx, "ordinary and restricted views MUST have distinct mirror nodes");
+        assert_ne!(backend.pool[ord_idx].host_entries[511], 0, "ordinary view preserves PD1[511]");
+        assert_eq!(backend.pool[rst_idx].host_entries[511], 0, "restricted view MUST keep PD1[511] == 0 even after PD2[5] traversal");
     }
 }

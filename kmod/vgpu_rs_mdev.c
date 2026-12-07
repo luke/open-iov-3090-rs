@@ -230,6 +230,7 @@ struct vgpu_rs_mdev {
 	u64 mirror_epoch;
 	bool mmu_flush_pending;
 	u64 submit_seq;
+	u64 dma_unmap_gen; /* bumped under chan_lock on VFIO DMA unmap (Astra R3 #10) */
 	struct completion reset_done;
 	u64 rpc_count;
 	u8 *rpc_req_buf;
@@ -469,6 +470,7 @@ static DEFINE_MUTEX(g_singleton_lock);
 static struct vgpu_singleton_slot g_sgl_0afe;
 static struct vgpu_singleton_slot g_sgl_0a9f;
 static bool g_golden_ctx_done;
+static bool g_golden_quarantined; /* firmware-visible buffers kept allocated until unload (Astra R3 #11) */
 static u32 g_golden_owner_vm_id;
 static DEFINE_MUTEX(g_golden_lock);
 static struct {
@@ -1742,7 +1744,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		if (!ch->inst_is_sys &&
 		    mdev_fbheap_in_slice(d, &m->slice, m->slice.base + ch->inst_base + 0x200u, 8)) {
 			if (need_install) {
-				vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u, new_pdb, 8, true);
+				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u,
+							 new_pdb, 8, true) != 0) {
+					mutex_unlock(&m->pt_lock);
+					return -EIO;
+				}
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
 					ch->mirror_installed = true;
@@ -1833,6 +1839,11 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 			bool gp_done = (uaddr == 0ULL);
 			bool sem_done = false;
 			u32 sv = 0, gp_get = 0, tries;
+			u64 sem_pa = 0;
+			bool sem_sys = false;
+			/* Poll required semaphore strictly through its validated channel GMMU
+			 * translation — never through fallback-capable mdev_ce_rw_va (Astra R3 #9). */
+			bool sem_tr_ok = (mdev_chan_gmmu_walk(m, ch, ch->ce_sem_va, &sem_pa, &sem_sys) == 0);
 
 			for (tries = 0; tries < 2500u && (!gp_done || !sem_done); tries++) {
 				if (!gp_done) {
@@ -1842,7 +1853,8 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 						gp_done = true;
 				}
 				if (!sem_done) {
-					if (mdev_ce_rw_va(m, ch, ch->ce_sem_va, &sv, 4, false))
+					if (!sem_tr_ok ||
+					    mdev_guest_mem_rw(m, sem_pa, sem_sys, &sv, 4, false))
 						break;
 					if ((s32)(sv - ch->ce_sem_val) >= 0)
 						sem_done = true;
@@ -1904,7 +1916,9 @@ static bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m)
 			for (j = 0; j < ch->ce_dirty_cnt; j++)
 				mdev_mark_pt_page_dirty(m, ch->ce_dirty_pages[j]);
 		}
-		if (!done && (ch->ce_dirty_full || ch->ce_dirty_cnt > 0u)) {
+		/* Retain completion evidence on timeout independently of whether the PT
+		 * dirty list is non-empty (e.g. non-PT physical CE DMA, Astra R3 #9). */
+		if (!done) {
 			u64 uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
 			u64 sem_pa = 0;
 			bool sem_sys = false;
@@ -2267,14 +2281,22 @@ static int mdev_ce_rw_va(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		size_t chunk = min_t(size_t, len - done, 0x1000u - (size_t)(cur & 0xfffu));
 		int rc;
 
-		if (ch && !mdev_chan_gmmu_walk(m, ch, cur, &pa, &is_sys)) {
-			rc = mdev_guest_mem_rw(m, pa, is_sys, p + done, chunk, write);
-		} else if (bar2_pd3e && !mdev_gmmu_v2_walk(m, bar2_pd3e, cur, true, &pa, &is_sys)) {
+		int wrc = ch ? mdev_chan_gmmu_walk(m, ch, cur, &pa, &is_sys) : -ENOENT;
+		if (wrc == -EAGAIN)
+			return -EAGAIN;
+		if (wrc == 0) {
 			rc = mdev_guest_mem_rw(m, pa, is_sys, p + done, chunk, write);
 		} else {
-			rc = mdev_guest_mem_rw(m, cur, true, p + done, chunk, write);
-			if (rc)
-				rc = mdev_guest_mem_rw(m, cur, false, p + done, chunk, write);
+			int brc = bar2_pd3e ? mdev_gmmu_v2_walk(m, bar2_pd3e, cur, true, &pa, &is_sys) : -ENOENT;
+			if (brc == -EAGAIN)
+				return -EAGAIN;
+			if (brc == 0) {
+				rc = mdev_guest_mem_rw(m, pa, is_sys, p + done, chunk, write);
+			} else {
+				rc = mdev_guest_mem_rw(m, cur, true, p + done, chunk, write);
+				if (rc)
+					rc = mdev_guest_mem_rw(m, cur, false, p + done, chunk, write);
+			}
 		}
 		if (rc)
 			return rc;
@@ -2288,6 +2310,7 @@ struct vgpu_ce_staged_pb {
 	u64 pb_va;
 	u32 dw;
 	u32 *pb;
+	u32 *orig_pb; /* original pushbuffer words for atomic rollback on partial writeback (Astra R3 #10) */
 };
 
 struct vgpu_ce_staged_pre {
@@ -2493,15 +2516,18 @@ static void mdev_free_staged_pbs(struct list_head *pbs)
 	struct vgpu_ce_staged_pb *spb, *spb_tmp;
 	list_for_each_entry_safe(spb, spb_tmp, pbs, lnode) {
 		list_del(&spb->lnode);
+		kvfree(spb->orig_pb);
 		kvfree(spb->pb);
 		kfree(spb);
 	}
 }
 
+/* Commit staged pushbuffer writebacks atomically; if any later pushbuffer fails
+ * writeback, restore all earlier pushbuffers from orig_pb (Astra R3 #10). */
 static bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				   struct list_head *pbs)
 {
-	struct vgpu_ce_staged_pb *spb;
+	struct vgpu_ce_staged_pb *spb, *rb;
 	bool ok = true;
 
 	list_for_each_entry(spb, pbs, lnode) {
@@ -2509,6 +2535,14 @@ static bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_cha
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: pb writeback va=0x%llx dw=%u\n",
 					    m->vm_id, spb->pb_va, spb->dw);
 			ok = false;
+			list_for_each_entry(rb, pbs, lnode) {
+				if (rb == spb)
+					break;
+				if (rb->orig_pb)
+					(void)mdev_ce_rw_va(m, ch, rb->pb_va, rb->orig_pb,
+							    (size_t)rb->dw * 4u, true);
+			}
+			wmb();
 			break;
 		}
 	}
@@ -2518,38 +2552,27 @@ static bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_cha
 	return ok;
 }
 
-/* Write ONLY newly installed valid 8-byte words (old_w == 0 && (new_w & 7) != 0),
- * coalescing contiguous runs and NEVER writing 0x0 halves or unchanged words early
- * (Astra Round-2 #8). */
-static bool mdev_commit_staged_pre_monotonic(struct vgpu_rs_dev *d,
-					     const struct vgpu_ce_staged_pre *spre)
+/* Write ONLY newly installed valid 8-byte words via atomic live-VRAM zero-check
+ * under d->pramin_lock (Astra R2 #8 & R3 #8): never writes 0x0 halves or
+ * unchanged words, and never overwrites a slot that became non-zero since
+ * snapshot (defers cleanly to hardware CE on -EAGAIN). */
+static int mdev_commit_staged_pre_monotonic(struct vgpu_rs_dev *d,
+					    const struct vgpu_ce_staged_pre *spre)
 {
 	size_t off = 0;
 
 	while (off + 8u <= spre->len) {
-		size_t run_start;
 		u64 old_w = get_unaligned_le64(spre->old_data + off);
 		u64 new_w = get_unaligned_le64(spre->data + off);
 
-		if (old_w != 0ULL || (new_w & 7ULL) == 0ULL) {
-			off += 8u;
-			continue;
+		if (old_w == 0ULL && (new_w & 7ULL) != 0ULL) {
+			int wrc = vgpu_rs_phys_vram_write_if_zero_u64(d, spre->h_pa + off, new_w);
+			if (wrc != 0)
+				return wrc;
 		}
-		run_start = off;
 		off += 8u;
-		while (off + 8u <= spre->len) {
-			old_w = get_unaligned_le64(spre->old_data + off);
-			new_w = get_unaligned_le64(spre->data + off);
-			if (old_w != 0ULL || (new_w & 7ULL) == 0ULL)
-				break;
-			off += 8u;
-		}
-		if (vgpu_rs_phys_vram_rw(d, spre->h_pa + run_start,
-					 spre->data + run_start,
-					 off - run_start, true) != 0)
-			return false;
 	}
-	return true;
+	return 0;
 }
 
 struct vgpu_ce_retry_sem {
@@ -2717,36 +2740,52 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 				ok_all = false;
 				break;
 			}
-			s_rc = vgpu_ce_scan_pb_v1(m->ce_batch_state, &scan_ops, pb, dw, &dirty_u32);
-			if (s_rc != VGPU_OK) {
-				if (pb_heap)
-					kvfree(pb);
-				ok_all = false;
-				break;
-			}
-			if (dirty_u32) {
-				spb = kmalloc(sizeof(*spb), GFP_KERNEL);
-				if (!spb) {
+			{
+				u32 *orig_copy = kvmalloc_array(dw, sizeof(u32), GFP_KERNEL);
+				if (!orig_copy) {
 					if (pb_heap)
 						kvfree(pb);
 					ok_all = false;
 					break;
 				}
-				spb->pb_va = pb_va;
-				spb->dw = dw;
-				if (pb_heap) {
-					spb->pb = pb;
-					pb_heap = false;
-				} else {
-					spb->pb = kvmalloc_array(dw, sizeof(u32), GFP_KERNEL);
-					if (!spb->pb) {
-						kfree(spb);
+				memcpy(orig_copy, pb, (size_t)dw * 4u);
+				s_rc = vgpu_ce_scan_pb_v1(m->ce_batch_state, &scan_ops, pb, dw, &dirty_u32);
+				if (s_rc != VGPU_OK) {
+					kvfree(orig_copy);
+					if (pb_heap)
+						kvfree(pb);
+					ok_all = false;
+					break;
+				}
+				if (dirty_u32) {
+					spb = kmalloc(sizeof(*spb), GFP_KERNEL);
+					if (!spb) {
+						kvfree(orig_copy);
+						if (pb_heap)
+							kvfree(pb);
 						ok_all = false;
 						break;
 					}
-					memcpy(spb->pb, pb, (size_t)dw * 4u);
+					spb->pb_va = pb_va;
+					spb->dw = dw;
+					spb->orig_pb = orig_copy;
+					if (pb_heap) {
+						spb->pb = pb;
+						pb_heap = false;
+					} else {
+						spb->pb = kvmalloc_array(dw, sizeof(u32), GFP_KERNEL);
+						if (!spb->pb) {
+							kvfree(orig_copy);
+							kfree(spb);
+							ok_all = false;
+							break;
+						}
+						memcpy(spb->pb, pb, (size_t)dw * 4u);
+					}
+					list_add_tail(&spb->lnode, &staged_pbs);
+				} else {
+					kvfree(orig_copy);
 				}
-				list_add_tail(&spb->lnode, &staged_pbs);
 			}
 			if (pb_heap)
 				kvfree(pb);
@@ -2793,17 +2832,25 @@ static bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_c
 		}
 	}
 
-	/* Commit strictly monotonic pre-apply VRAM installs (skipping 0x0 halves &
-	 * unchanged words, Astra R2 #8); defer pushbuffer writebacks until
-	 * vgpu_chan_submit_commit_doorbell succeeds so a rejected ticket never
-	 * mutates pushbuffers (Astra R2 #10). */
+	/* Commit strictly monotonic pre-apply VRAM installs via atomic live-VRAM
+	 * zero-check (Astra R2 #8 & R3 #8); if a concurrent writer populated a slot
+	 * (-EAGAIN), defer remaining PT sync to hardware CE completion. Defer
+	 * pushbuffer writebacks until doorbell commit (Astra R2 #10 & R3 #10). */
 	if (ok_all) {
+		bool pre_deferred = false;
 		list_for_each_entry(spre, &staged_pres, lnode) {
-			if (!mdev_commit_staged_pre_monotonic(d, spre)) {
+			int wrc = mdev_commit_staged_pre_monotonic(d, spre);
+			if (wrc == -EAGAIN) {
+				pre_deferred = true;
+				break;
+			}
+			if (wrc != 0) {
 				ok_all = false;
 				break;
 			}
 		}
+		if (pre_deferred)
+			sum.batch_unapplied_pt = 1u;
 		if (ok_all && !list_empty(&staged_pres))
 			wmb();
 	}
@@ -2915,10 +2962,19 @@ static bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 		vgpu_tokenmap_purge_owner(m->tmap, m->vm_id, m->generation);
 	mutex_unlock(&m->map_lock);
 
-	/* Release unfinished golden-context ownership & PF capture buffers if this VM unloaded/crashed mid-init (Astra M4 & R2 #11). */
+	/* Only free unfinished PF golden capture buffers when ALL firmware root
+	 * clients were confirmed freed; otherwise quarantine buffers until module
+	 * unload after WPR2_HI=0 teardown to prevent DMA UAF (Astra Round-3 #11). */
 	mutex_lock(&g_golden_lock);
-	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id)
-		mdev_golden_reset_unlocked(m->parent);
+	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
+		if (all_ok) {
+			mdev_golden_reset_unlocked(m->parent);
+		} else {
+			g_golden_quarantined = true;
+			pr_warn("vgpu_rs[vm%u]: root cleanup failed during golden capture — quarantining PF buffers until unload\n",
+				m->vm_id);
+		}
+	}
 	mutex_unlock(&g_golden_lock);
 	return all_ok;
 }
@@ -3675,15 +3731,20 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 		bool all_ok = true;
 
 		mutex_lock(&g_golden_lock);
-		if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
-			for (gk = 0; gk < 3u; gk++) {
+		if (!g_golden_ctx_done && !g_golden_quarantined &&
+		    g_golden_owner_vm_id == m->vm_id) {
+			/* Only capture bid 10 (GLOBAL_BUNDLE_CB) and bid 11 (GLOBAL_PAGEPOOL);
+			 * bid 9 (PRIV_ACCESS_MAP) is zero on GA102 570.144 and never replayed. */
+			for (gk = 1u; gk < 3u; gk++) {
 				u64 sz = g_golden_bufs[gk].sz;
 				u32 nz = 0, w;
 				u32 *dw;
 				bool read_ok = false;
 
-				if (!sz || sz > (2ULL << 20) || !g_golden_bufs[gk].gpa)
+				if (!sz || sz > (2ULL << 20) || !g_golden_bufs[gk].gpa) {
+					all_ok = false;
 					continue;
+				}
 				expected_cnt++;
 				kvfree(g_golden_bufs[gk].data);
 				g_golden_bufs[gk].data = NULL;
@@ -3738,14 +3799,16 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 					all_ok = false;
 				}
 			}
-			/* Publish golden cache ONLY when a complete validated set succeeded (Astra #11). */
-			if (all_ok && expected_cnt > 0u && ok_cnt == expected_cnt &&
+			/* Publish golden cache ONLY when BOTH bid 10 & 11 succeeded (Astra #11).
+			 * On failure after PROMOTE_CTX ran on firmware, quarantine PF buffers
+			 * until unload rather than freeing firmware-visible DMA (Astra R3 #11). */
+			if (all_ok && expected_cnt == 2u && ok_cnt == 2u &&
 			    g_golden_bufs[1].snap_len > 0 && g_golden_bufs[2].snap_len > 0) {
 				g_golden_ctx_done = true;
 			} else {
-				pr_warn("vgpu_rs[vm%u]: incomplete PF golden snapshot (ok=%u/%u) — releasing ownership\n",
+				pr_warn("vgpu_rs[vm%u]: incomplete PF golden snapshot (ok=%u/%u) — quarantining PF buffers until unload\n",
 					m->vm_id, ok_cnt, expected_cnt);
-				mdev_golden_reset_unlocked(m->parent);
+				g_golden_quarantined = true;
 			}
 		}
 		mutex_unlock(&g_golden_lock);
@@ -3866,16 +3929,27 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 
 	for (waits = 0; waits < 1000u; waits++) {
 		mutex_lock(&g_golden_lock);
+		if (g_golden_quarantined) {
+			mutex_unlock(&g_golden_lock);
+			return VGPU_RPC_GOLDEN_TIMEOUT;
+		}
 		if (g_golden_ctx_done) {
+			void *orig_save[2] = { NULL, NULL };
+			u64 orig_gpa[2] = { 0, 0 };
+			bool orig_sys[2] = { false, false };
+			size_t orig_len[2] = { 0, 0 };
+			u32 saved_cnt = 0;
+
 			golden_emul = true;
-			/* Pass 1 (Astra Round-2 #11): validate BOTH distinct required IDs
-			 * (bid 10 & 11, no duplicates) and every destination BEFORE the first store. */
+			/* Pass 1 (Astra R2 & R3 #11): validate BOTH distinct required IDs
+			 * (bid 10 & 11, no duplicates) and read/snapshot EVERY 4 KiB page of
+			 * every destination BEFORE the first store so failure restores 100%. */
 			for (k = 0; k < cnt; k++) {
 				u16 bid = entries[k].bid;
 				if (bid == 10u || bid == 11u) {
 					u32 idx = bid - 9u;
 					bool is_sys = ((entries[k].pattr & 0x3u) != 0u);
-					u8 probe = 0;
+					void *sb;
 
 					if (bid == 10u) {
 						if (seen_b10)
@@ -3891,7 +3965,8 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 					    entries[k].gpa + entries[k].esz < entries[k].gpa ||
 					    !g_golden_bufs[idx].data ||
 					    g_golden_bufs[idx].nz_dw == 0u ||
-					    g_golden_bufs[idx].snap_len != (size_t)entries[k].esz) {
+					    g_golden_bufs[idx].snap_len != (size_t)entries[k].esz ||
+					    saved_cnt >= 2u) {
 						replay_ok = false;
 						break;
 					}
@@ -3901,18 +3976,27 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 						replay_ok = false;
 						break;
 					}
-					if (mdev_guest_mem_rw(m, entries[k].gpa, is_sys, &probe, 1, false) != 0 ||
-					    mdev_guest_mem_rw(m, entries[k].gpa + entries[k].esz - 1ULL,
-							      is_sys, &probe, 1, false) != 0) {
+					sb = kvmalloc((size_t)entries[k].esz, GFP_KERNEL);
+					if (!sb ||
+					    mdev_guest_mem_rw(m, entries[k].gpa, is_sys,
+							      sb, (size_t)entries[k].esz, false) != 0) {
+						kvfree(sb);
 						replay_ok = false;
 						break;
 					}
+					orig_save[saved_cnt] = sb;
+					orig_gpa[saved_cnt] = entries[k].gpa;
+					orig_sys[saved_cnt] = is_sys;
+					orig_len[saved_cnt] = (size_t)entries[k].esz;
+					saved_cnt++;
 				}
 			}
 			if (!seen_b10 || !seen_b11 || expected != 2u)
 				replay_ok = false;
-			/* Pass 2: perform stores ONLY when Pass 1 passed 100%. */
+			/* Pass 2: perform stores ONLY when Pass 1 read/validated all pages;
+			 * roll back prior written buffer on any write failure (Astra R3 #11). */
 			if (replay_ok) {
+				u32 widx = 0;
 				for (k = 0; k < cnt; k++) {
 					u16 bid = entries[k].bid;
 					if (bid == 10u || bid == 11u) {
@@ -3922,12 +4006,20 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 								      g_golden_bufs[idx].data,
 								      g_golden_bufs[idx].snap_len, true) == 0) {
 							copied++;
+							widx++;
 						} else {
+							u32 rj;
+							for (rj = 0; rj < widx && rj < saved_cnt; rj++)
+								(void)mdev_guest_mem_rw(m, orig_gpa[rj], orig_sys[rj],
+											orig_save[rj], orig_len[rj], true);
 							replay_ok = false;
+							break;
 						}
 					}
 				}
 			}
+			kvfree(orig_save[0]);
+			kvfree(orig_save[1]);
 			mutex_unlock(&g_golden_lock);
 			break;
 		}
@@ -3964,9 +4056,10 @@ static uint32_t mdev_rpc_golden_try_cb(void *vctx, uint32_t ch_ho,
 	return VGPU_RPC_GOLDEN_PROCEED;
 }
 
-/* Allocate a PF-owned capture buffer (unmapped from VM 1!) for golden bid 9..11
+/* Allocate a PF-owned capture buffer (unmapped from VM 1!) for golden bid 10/11
  * and return its physical address in *out_pf_pa so GSP-RM writes directly to
- * PF-owned memory with zero guest provenance (Astra Round-2 #11). */
+ * PF-owned memory with zero guest provenance (Astra R2 #11 & R3 #11).
+ * Rejects duplicate allocations for the same bid rather than freeing live DMA. */
 static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 				      uint64_t gpa, uint64_t hdma, uint64_t sz,
 				      uint64_t *out_pf_pa)
@@ -3978,24 +4071,25 @@ static int32_t mdev_rpc_golden_rec_cb(void *vctx, uint16_t bid, uint32_t is_sys,
 
 	if (out_pf_pa)
 		*out_pf_pa = 0ULL;
-	if (bid < 9u || bid > 11u)
+	if (bid != 10u && bid != 11u)
 		return 0;
 	idx = bid - 9u;
 	mutex_lock(&g_golden_lock);
+	if (g_golden_quarantined) {
+		rc = -EIO;
+		goto out_unlock;
+	}
 	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
 		if (!sz || sz > (2ULL << 20)) {
 			rc = -EINVAL;
 			goto out_unlock;
 		}
-		if (g_golden_bufs[idx].pf_cpu) {
-			dma_free_coherent(&d->pdev->dev, g_golden_bufs[idx].pf_sz,
-					  g_golden_bufs[idx].pf_cpu,
-					  g_golden_bufs[idx].pf_dma);
-			g_golden_bufs[idx].pf_cpu = NULL;
-			g_golden_bufs[idx].pf_dma = 0;
+		/* Never free a previously recorded PF capture buffer for the same bid
+		 * (prevents DMA UAF if a duplicate descriptor ever reached capture, Astra R3 #11). */
+		if (g_golden_bufs[idx].pf_cpu != NULL || g_golden_bufs[idx].pf_vram_pa != 0ULL) {
+			rc = -EEXIST;
+			goto out_unlock;
 		}
-		g_golden_bufs[idx].pf_vram_pa = 0;
-		g_golden_bufs[idx].pf_sz = 0;
 
 		if (is_sys != 0u) {
 			dma_addr_t pfdma = 0;
@@ -4038,13 +4132,23 @@ out_unlock:
 	return rc;
 }
 
-static void mdev_rpc_golden_abort_cb(void *vctx)
+static void mdev_rpc_golden_abort_cb(void *vctx, uint32_t firmware_visible)
 {
 	struct vgpu_rs_mdev *m = vctx;
 
 	mutex_lock(&g_golden_lock);
-	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id)
-		mdev_golden_reset_unlocked(m->parent);
+	if (!g_golden_ctx_done && g_golden_owner_vm_id == m->vm_id) {
+		if (firmware_visible != 0u) {
+			/* Request was already sent to GSP-RM: keep PF capture DMA buffers
+			 * allocated and quarantined until module unload after WPR2_HI=0
+			 * teardown so firmware can never DMA into freed pages (Astra R3 #11). */
+			g_golden_quarantined = true;
+			pr_warn("vgpu_rs[vm%u]: PROMOTE_CTX failed/ambiguous after firmware submit — quarantining PF golden buffers until unload\n",
+				m->vm_id);
+		} else {
+			mdev_golden_reset_unlocked(m->parent);
+		}
+	}
 	mutex_unlock(&g_golden_lock);
 }
 
@@ -4216,8 +4320,14 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 			m->vm_id, gpa, pdb_sys);
 		return -EIO;
 	}
-	if (m->pt_any_changed)
-		(void)mdev_flush_phys_mmu(m->parent);
+	if (m->pt_any_changed && mdev_flush_phys_mmu(m->parent) != 0) {
+		m->mmu_flush_pending = true;
+		m->teardown_quarantined = true;
+		mutex_unlock(&m->chan_lock);
+		pr_err("vgpu_rs[vm%u]: SET_PAGE_DIR MMU flush failed — rejecting publication\n",
+		       m->vm_id);
+		return -EIO;
+	}
 	mutex_unlock(&m->chan_lock);
 	*out_slot = slot_idx;
 	*out_mirror_dma = mirror_dma;
@@ -4837,13 +4947,18 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						}
 					}
 					spin_unlock_irqrestore(&m->pdb_lock, pflags);
-					if (!blocked)
-						vgpu_rs_phys_vram_rw(d, m->slice.base + cur,
-								     (u8 *)buf + off, 1, true);
+					if (!blocked) {
+						int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + cur,
+									       (u8 *)buf + off, 1, true);
+						if (vrc != 0)
+							return vrc;
+					}
 					off++;
 				}
 			} else {
-				vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
+				int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
+				if (vrc != 0)
+					return vrc;
 			}
 			/* Mark dirty AFTER physical PRAMIN write completes so a concurrent
 			 * mdev_sync_all_vas() cannot drain the dirty flag and cache stale
@@ -4876,7 +4991,9 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			}
 			return 0;
 		} else {
-			vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, false);
+			int vrc = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, false);
+			if (vrc != 0)
+				return vrc;
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 				const struct vgpu_guest_chan *ch = &m->chans[ci];
@@ -4897,7 +5014,7 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			return 0;
 		}
 	}
-	vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, write);
+	return vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, write);
 	return 0;
 }
 
@@ -5276,6 +5393,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 				bool need_pre_sync = false;
 				bool ring_db = false;
 				u32 pre_sync_ci = 0;
+				u64 pre_dma_gen = 0;
 				struct vgpu_doorbell_ticket pre_ticket;
 				bool have_ce_rollback = false;
 				u32 ce_orig_gp_put = 0;
@@ -5290,6 +5408,15 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 
 					memset(&rsem, 0, sizeof(rsem));
 					mutex_lock(&m->chan_lock);
+					/* Check release-state & admission BEFORE scanning CE or applying
+					 * any VRAM pre-copy side effect (Astra Round-3 #4). */
+					if (m->teardown_quarantined ||
+					    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE)) {
+						mutex_unlock(&m->chan_lock);
+						pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (admission closed / quarantined)\n",
+								    m->vm_id, host_tok);
+						break;
+					}
 					for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 						struct vgpu_guest_chan *ch = &m->chans[ci];
 						if (ch->active && ch->work_token == host_tok) {
@@ -5373,21 +5500,21 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 								safe = true;
 							}
 							if (safe) {
-								/* Synchronized release-state & admission gate under chan_lock (Astra R2 #4). */
+								/* Final synchronized release-state & admission gate under chan_lock (Astra R2 & R3 #4). */
 								bool vm_blocked = m->teardown_quarantined ||
 										  (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE);
 								bool committed = false;
 								u64 this_seq = ++m->submit_seq;
 
 								if (ce_pre_copied) {
-									/* Reserve unique pending transaction owner before dropping chan_lock;
-									 * pushbuffer writebacks & commit_doorbell run AFTER mdev_sync_all_vas
-									 * confirms flush (Astra R2 #10). */
+									/* Reserve unique pending transaction owner + pin unmap generation
+									 * before dropping chan_lock (Astra R2 #10 & R3 #10). */
 									pre_ticket.incarnation = ch->submit.incarnation;
 									pre_ticket.seq = this_seq;
 									pre_ticket.required_mirror_epoch = m->mirror_epoch;
 									pre_ticket.pre_sync_ok = 0u;
 									pre_ticket.vm_quarantined = vm_blocked ? 1u : 0u;
+									pre_dma_gen = m->dma_unmap_gen;
 									ch->pending_submit_seq = this_seq;
 									pre_sync_ci = ci;
 									need_pre_sync = true;
@@ -5395,20 +5522,31 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 									committed = true;
 								} else {
 									struct vgpu_doorbell_ticket tk;
+									bool pb_ok = false;
+
 									tk.incarnation = ch->submit.incarnation;
 									tk.seq = this_seq;
 									tk.required_mirror_epoch = m->mirror_epoch;
 									tk.pre_sync_ok = 1u;
 									tk.vm_quarantined = vm_blocked ? 1u : 0u;
-									if (vgpu_chan_submit_commit_doorbell(&ch->submit, &tk) == 1u &&
-									    mdev_commit_staged_pbs(m, ch, &staged_pbs)) {
+									/* Commit pushbuffer writebacks (with atomic orig_pb rollback)
+									 * BEFORE advancing Rust commit_doorbell (Astra R3 #10). */
+									if (!vm_blocked &&
+									    ch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
+									    ch->submit.incarnation == tk.incarnation &&
+									    tk.seq > ch->submit.last_committed_seq &&
+									    ch->submit.mirror_epoch >= tk.required_mirror_epoch)
+										pb_ok = mdev_commit_staged_pbs(m, ch, &staged_pbs);
+									else
+										mdev_free_staged_pbs(&staged_pbs);
+									if (pb_ok &&
+									    vgpu_chan_submit_commit_doorbell(&ch->submit, &tk) == 1u) {
 										if (ch->is_ce_chan || ch->is_phys_ce || ce_did_phys)
 											ch->ce_ever_rung = true;
 										atomic_set(&m->doorbell_seen, 1);
 										vgpu_rs_phys_write32(d, 0x00bb0090u, host_tok);
 										committed = true;
 									} else {
-										mdev_free_staged_pbs(&staged_pbs);
 										if (have_ce_rollback) {
 											ch->last_gp_put = ce_orig_gp_put;
 											ch->carry_non_ce_skip = ce_orig_regs.carry_non_ce_skip;
@@ -5511,13 +5649,24 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 								  (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE);
 						bool owns_pending = (pch->active &&
 								     pch->submit.incarnation == pre_ticket.incarnation &&
-								     pch->pending_submit_seq == pre_ticket.seq);
+								     pch->pending_submit_seq == pre_ticket.seq &&
+								     m->dma_unmap_gen == pre_dma_gen);
+						bool pb_ok = false;
+
 						pre_ticket.required_mirror_epoch = m->mirror_epoch;
 						pre_ticket.pre_sync_ok = (pre_rc == 0) ? 1u : 0u;
 						pre_ticket.vm_quarantined = vm_blocked ? 1u : 0u;
-						if (owns_pending && pch->work_token == host_tok &&
-						    vgpu_chan_submit_commit_doorbell(&pch->submit, &pre_ticket) == 1u &&
-						    mdev_commit_staged_pbs(m, pch, &staged_pbs)) {
+						if (owns_pending && !vm_blocked && pre_rc == 0 &&
+						    pch->work_token == host_tok &&
+						    pch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
+						    pch->submit.incarnation == pre_ticket.incarnation &&
+						    pre_ticket.seq > pch->submit.last_committed_seq &&
+						    pch->submit.mirror_epoch >= pre_ticket.required_mirror_epoch)
+							pb_ok = mdev_commit_staged_pbs(m, pch, &staged_pbs);
+						else
+							mdev_free_staged_pbs(&staged_pbs);
+						if (pb_ok &&
+						    vgpu_chan_submit_commit_doorbell(&pch->submit, &pre_ticket) == 1u) {
 							pch->pending_submit_seq = 0ULL;
 							if (pch->is_ce_chan || pch->is_phys_ce || wait_ce)
 								pch->ce_ever_rung = true;
@@ -5529,10 +5678,12 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 							vgpu_rs_phys_write32(d, 0x00bb0090u, host_tok);
 							pre_committed = true;
 						} else {
-							mdev_free_staged_pbs(&staged_pbs);
-							/* Roll back ONLY if we still hold the unique pending_submit_seq
-							 * owner token on this incarnation (Astra Round-2 #10). */
-							if (owns_pending) {
+							/* Roll back if we still hold this incarnation's pending token
+							 * (or if VFIO DMA unmap bumped dma_unmap_gen & cancelled it, Astra R3 #10). */
+							if (pch->active &&
+							    pch->submit.incarnation == pre_ticket.incarnation &&
+							    (pch->pending_submit_seq == pre_ticket.seq ||
+							     (pch->pending_submit_seq == 0ULL && m->dma_unmap_gen != pre_dma_gen))) {
 								pch->pending_submit_seq = 0ULL;
 								if (have_ce_rollback) {
 									pch->last_gp_put = ce_orig_gp_put;
@@ -6816,12 +6967,19 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 		m->pending_rmargs_gpa = 0;
 		atomic_set(&m->reset_pending, 1);
 		wake_up_interruptible(&m->gsp_wq);
-		/* Complete reset synchronously so caller never races worker cleanup (Astra #13). */
+		/* Complete reset synchronously and propagate quarantine failure (Astra #13 & R3 #4). */
 		if (m->gsp_thread) {
 			if (!wait_for_completion_timeout(&m->reset_done, msecs_to_jiffies(5000)))
 				return -ETIMEDOUT;
 		}
-		return 0;
+		{
+			bool reset_ok;
+			mutex_lock(&m->chan_lock);
+			reset_ok = !m->teardown_quarantined &&
+				   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+			mutex_unlock(&m->chan_lock);
+			return reset_ok ? 0 : -EIO;
+		}
 	}
 	if (cmd == VFIO_DEVICE_GET_REGION_INFO) {
 		struct vfio_region_info info;
@@ -6908,7 +7066,16 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	}
 	{
 		u32 ci;
-		bool pending_ce = mdev_drain_inflight_ce_pt(m);
+		bool pending_ce;
+
+		/* Bump dma_unmap_gen and invalidate all in-flight deferred CE tickets
+		 * BEFORE draining/unpinning so no deferred doorbell can later ring with
+		 * a stale relocated SYS DMA address (Astra Round-3 #10). */
+		m->dma_unmap_gen++;
+		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++)
+			m->chans[ci].pending_submit_seq = 0ULL;
+
+		pending_ce = mdev_drain_inflight_ce_pt(m);
 
 		if (m->fence_q) {
 			(void)mdev_retire_completed_fences_locked(m);
@@ -6947,7 +7114,13 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				}
 			}
 			if (host_hc && is_tsg) {
-				u8 req[36];
+				/* Exact NVIDIA 570.144 NVA06C_CTRL_PREEMPT_PARAMS layout (8 bytes,
+				 * ctrla06c.h:157-189, Astra Round-3 #10):
+				 *   offset 0: NvBool bWait (u8 = 1)
+				 *   offset 1: NvBool bManualTimeout (u8 = 1)
+				 *   offset 2..3: padding (0)
+				 *   offset 4: NvU32 timeoutUs (500000) */
+				u8 req[32];
 				u8 rsp[64];
 				u32 rpc_res = 0;
 				size_t rsp_len = 0;
@@ -6958,11 +7131,11 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				put_unaligned_le32(ch->hp, req + 4);
 				put_unaligned_le32(0xa06c0105u, req + 8); /* NVA06C_CTRL_CMD_PREEMPT */
 				put_unaligned_le32(0u, req + 12);
-				put_unaligned_le32(12u, req + 16);
+				put_unaligned_le32(8u, req + 16);       /* sizeof(NVA06C_CTRL_PREEMPT_PARAMS) = 8 */
 				put_unaligned_le32(0u, req + 20);
-				put_unaligned_le32(1u, req + 24);      /* bWait = true */
-				put_unaligned_le32(1u, req + 28);      /* bManualTimeout = true */
-				put_unaligned_le32(500000u, req + 32); /* timeoutUs = 500 ms */
+				req[24] = 1u;                           /* bWait = NV_TRUE */
+				req[25] = 1u;                           /* bManualTimeout = NV_TRUE */
+				put_unaligned_le32(500000u, req + 28);  /* timeoutUs = 500 ms */
 				prc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL,
 							   req, sizeof(req),
 							   &rpc_res, rsp, sizeof(rsp), &rsp_len);
@@ -6982,12 +7155,16 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 
 	{
 		struct vgpu_bar1_slot bslot;
+		bool bar1_wr_ok = true;
 		if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
 			memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
 			memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
-			(void)vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
-						   (size_t)bslot.pd0_bytes, true);
+			if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
+						 (size_t)bslot.pd0_bytes, true) != 0)
+				bar1_wr_ok = false;
 		}
+		if (!bar1_wr_ok)
+			m->teardown_quarantined = true;
 	}
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
@@ -7002,7 +7179,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	wmb();
 	{
 		unsigned long bflags;
-		bool flush_ok = (mdev_flush_phys_mmu(d) == 0);
+		bool flush_ok = (!m->teardown_quarantined && mdev_flush_phys_mmu(d) == 0);
 		spin_lock_irqsave(&m->bar1_sync_lock, bflags);
 		(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
@@ -7432,6 +7609,7 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	mutex_unlock(&g_singleton_lock);
 	mutex_lock(&g_golden_lock);
 	g_golden_ctx_done = false;
+	g_golden_quarantined = false;
 	g_golden_owner_vm_id = 0;
 	memset(g_golden_bufs, 0, sizeof(g_golden_bufs));
 	mutex_unlock(&g_golden_lock);
@@ -7482,6 +7660,7 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 	mutex_lock(&g_golden_lock);
 	mdev_golden_reset_unlocked(d);
 	g_golden_ctx_done = false;
+	g_golden_quarantined = false;
 	mutex_unlock(&g_golden_lock);
 	g_mdev_parent_dev = NULL;
 }

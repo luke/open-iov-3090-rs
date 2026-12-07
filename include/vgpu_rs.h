@@ -1177,7 +1177,7 @@ struct vgpu_rpc_med_ops {
     uint32_t (*ctrl_vas_copy_reserved_pdes)(void *ctx, uint64_t va_lo, struct vgpu_vas_reserve_level *levels, uint32_t cnt);
     uint32_t (*ctrl_golden_promote_try)(void *ctx, uint32_t ch_ho, const struct vgpu_promote_entry_meta *entries, uint32_t cnt);
     int32_t  (*ctrl_golden_promote_record)(void *ctx, uint16_t bid, uint32_t is_sys, uint64_t gpa, uint64_t hdma, uint64_t sz, uint64_t *out_pf_pa);
-    void     (*ctrl_golden_promote_abort)(void *ctx);
+    void     (*ctrl_golden_promote_abort)(void *ctx, uint32_t firmware_visible);
     void     (*ctrl_sync_vas)(void *ctx, uint32_t mark_bar1_pts_dirty);
     void     (*ctrl_query_unbound_tokens)(void *ctx);
     uint32_t (*ctrl_bind_work_token)(void *ctx, uint32_t hc, uint32_t ho, uint32_t host_tok, uint32_t *out_guest_tok);

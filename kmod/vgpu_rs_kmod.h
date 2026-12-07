@@ -174,6 +174,8 @@ u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
 void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
 int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 			 void *buf, size_t len, bool write);
+int vgpu_rs_phys_vram_write_if_zero_u64(struct vgpu_rs_dev *d, u64 phys_fb_off,
+					u64 new_val);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,

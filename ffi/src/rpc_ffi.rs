@@ -149,6 +149,7 @@ pub type VgpuRpcGoldenRecFn = unsafe extern "C" fn(
     sz: u64,
     out_pf_pa: *mut u64,
 ) -> i32;
+pub type VgpuRpcGoldenAbortFn = unsafe extern "C" fn(ctx: *mut c_void, firmware_visible: u32);
 pub type VgpuRpcSyncVasFn = unsafe extern "C" fn(ctx: *mut c_void, mark_bar1_pts_dirty: u32);
 pub type VgpuRpcBindTokFn = unsafe extern "C" fn(
     ctx: *mut c_void,
@@ -205,7 +206,7 @@ pub struct VgpuRpcMedOpsC {
     pub ctrl_vas_copy_reserved_pdes: Option<VgpuRpcVasCopyFn>,
     pub ctrl_golden_promote_try: Option<VgpuRpcGoldenTryFn>,
     pub ctrl_golden_promote_record: Option<VgpuRpcGoldenRecFn>,
-    pub ctrl_golden_promote_abort: Option<VgpuRpcSimpleVoidFn>,
+    pub ctrl_golden_promote_abort: Option<VgpuRpcGoldenAbortFn>,
     pub ctrl_sync_vas: Option<VgpuRpcSyncVasFn>,
     pub ctrl_query_unbound_tokens: Option<VgpuRpcSimpleVoidFn>,
     pub ctrl_bind_work_token: Option<VgpuRpcBindTokFn>,
@@ -240,7 +241,7 @@ struct CRpcOps {
     ctrl_vas_copy_reserved_pdes: VgpuRpcVasCopyFn,
     ctrl_golden_promote_try: VgpuRpcGoldenTryFn,
     ctrl_golden_promote_record: VgpuRpcGoldenRecFn,
-    ctrl_golden_promote_abort: VgpuRpcSimpleVoidFn,
+    ctrl_golden_promote_abort: VgpuRpcGoldenAbortFn,
     ctrl_sync_vas: VgpuRpcSyncVasFn,
     ctrl_query_unbound_tokens: VgpuRpcSimpleVoidFn,
     ctrl_bind_work_token: VgpuRpcBindTokFn,
@@ -480,9 +481,9 @@ impl RpcMedOps for CRpcOps {
         };
         (rc == 0).then_some(pf_pa)
     }
-    fn ctrl_golden_promote_abort(&mut self) {
+    fn ctrl_golden_promote_abort(&mut self, firmware_visible: bool) {
         // SAFETY: Valid C callback.
-        unsafe { (self.ctrl_golden_promote_abort)(self.ctx) };
+        unsafe { (self.ctrl_golden_promote_abort)(self.ctx, u32::from(firmware_visible)) };
     }
     fn ctrl_sync_vas(&mut self, mark_bar1_pts_dirty: bool) {
         // SAFETY: Valid C callback.

@@ -210,8 +210,12 @@ pub trait RpcMedOps {
         sz: u64,
     ) -> Option<u64>;
 
-    /// Release golden capture ownership if `PROMOTE_CTX` failed before completion.
-    fn ctrl_golden_promote_abort(&mut self);
+    /// Release or quarantine golden capture ownership if `PROMOTE_CTX` failed.
+    /// When `firmware_visible` is `true` (request already submitted to GSP-RM,
+    /// e.g. ambiguous transport failure or firmware rejection), firmware-visible
+    /// PF capture buffers MUST be quarantined and kept allocated until confirmed
+    /// GSP teardown rather than freed immediately (Astra Round-3 #11).
+    fn ctrl_golden_promote_abort(&mut self, firmware_visible: bool);
 
     /// Synchronize guest VAS (and optionally mark BAR1-mapped PTs dirty).
     fn ctrl_sync_vas(&mut self, mark_bar1_pts_dirty: bool);
@@ -1060,11 +1064,29 @@ fn handle_rm_control<O: RpcMedOps>(
                 k = k.saturating_add(1);
             }
             // Validate ALL PROMOTE_CTX destinations (slice bounds + inst_base exclusion
-            // + non-overflow) BEFORE golden replay or forwarding (Astra Round-2 #11).
+            // + non-overflow + distinct golden bid 10/11 IDs) BEFORE golden replay or
+            // first-capture allocation (Astra Round-2 #11 & Round-3 #11).
             let inst_cnt = ops.snapshot_insts(inst_snap);
+            let mut seen_b10 = false;
+            let mut seen_b11 = false;
             k = 0;
             while k < cnt_u {
                 if let Some(meta) = metas.get(k) {
+                    if ch_ho == 0xbaba_0045 {
+                        if meta.bid == 10 {
+                            if seen_b10 {
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            }
+                            seen_b10 = true;
+                        } else if meta.bid == 11 {
+                            if seen_b11 {
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            }
+                            seen_b11 = true;
+                        }
+                    }
                     if meta.gpa != 0 && meta.esz != 0 {
                         if (meta.pattr & 0x3u32) == 0 {
                             if validate_rpc_fb_buf(
@@ -1086,6 +1108,10 @@ fn handle_rm_control<O: RpcMedOps>(
                 k = k.saturating_add(1);
             }
             if ch_ho == 0xbaba_0045 && is_golden {
+                if !seen_b10 || !seen_b11 {
+                    ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                }
                 let mslice = metas.get(..cnt_u).unwrap_or(&[]);
                 match ops.ctrl_golden_promote_try(ch_ho, mslice) {
                     GoldenPromoteAction::TimeoutFail => {
@@ -1119,11 +1145,11 @@ fn handle_rm_control<O: RpcMedOps>(
                             meta.esz,
                             meta.pattr,
                         ) else {
-                            ops.ctrl_golden_promote_abort();
+                            ops.ctrl_golden_promote_abort(false);
                             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                             return;
                         };
-                        if ch_ho == 0xbaba_0045 && (9..=11).contains(&meta.bid) {
+                        if ch_ho == 0xbaba_0045 && (meta.bid == 10 || meta.bid == 11) {
                             let Some(pf_override) = ops.ctrl_golden_promote_record(
                                 meta.bid,
                                 (meta.pattr & 3) != 0,
@@ -1131,7 +1157,7 @@ fn handle_rm_control<O: RpcMedOps>(
                                 hdma_out,
                                 meta.esz,
                             ) else {
-                                ops.ctrl_golden_promote_abort();
+                                ops.ctrl_golden_promote_abort(false);
                                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                                 return;
                             };
@@ -1432,7 +1458,7 @@ fn handle_rm_control<O: RpcMedOps>(
     let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, tx_slice, rsp)
     else {
         if cmd == 0x2080_012b {
-            ops.ctrl_golden_promote_abort();
+            ops.ctrl_golden_promote_abort(true);
         }
         if sgl_claimed {
             ops.ctrl_singleton_finish(cmd, false, 0xdead);
@@ -1449,7 +1475,7 @@ fn handle_rm_control<O: RpcMedOps>(
     let ctrl_ok = rpc_confirmed_ok(rpc_res, rsp_slice, 12);
 
     if cmd == 0x2080_012b && !ctrl_ok {
-        ops.ctrl_golden_promote_abort();
+        ops.ctrl_golden_promote_abort(true);
     }
     if sgl_claimed {
         let sgl_st = if ctrl_ok {
@@ -2002,7 +2028,7 @@ mod tests {
         ) -> Option<u64> {
             Some(0)
         }
-        fn ctrl_golden_promote_abort(&mut self) {}
+        fn ctrl_golden_promote_abort(&mut self, _fw_vis: bool) {}
         fn ctrl_sync_vas(&mut self, _mark_bar1_pts_dirty: bool) {}
         fn ctrl_query_unbound_tokens(&mut self) {}
         fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, host_tok: u32) -> Option<u32> {
@@ -2206,7 +2232,7 @@ mod tests {
         ) -> Option<u64> {
             Some(0)
         }
-        fn ctrl_golden_promote_abort(&mut self) {}
+        fn ctrl_golden_promote_abort(&mut self, _fw_vis: bool) {}
         fn ctrl_sync_vas(&mut self, _force_dirty: bool) {}
         fn ctrl_query_unbound_tokens(&mut self) {}
         fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, _tok: u32) -> Option<u32> {
@@ -2323,6 +2349,10 @@ mod tests {
         {
             struct GoldenOrderOps {
                 golden_tries: usize,
+                golden_recs: usize,
+                golden_aborts: usize,
+                last_abort_fw_vis: bool,
+                try_action: GoldenPromoteAction,
                 inst_base: u64,
                 replied_res: u32,
             }
@@ -2397,7 +2427,7 @@ mod tests {
                     _e: &[PromoteEntryMeta],
                 ) -> GoldenPromoteAction {
                     self.golden_tries += 1;
-                    GoldenPromoteAction::EmulatedOk
+                    self.try_action
                 }
                 fn ctrl_golden_promote_record(
                     &mut self,
@@ -2407,9 +2437,13 @@ mod tests {
                     _d: u64,
                     _z: u64,
                 ) -> Option<u64> {
-                    Some(0)
+                    self.golden_recs += 1;
+                    Some(0xfeed_0000)
                 }
-                fn ctrl_golden_promote_abort(&mut self) {}
+                fn ctrl_golden_promote_abort(&mut self, fw_vis: bool) {
+                    self.golden_aborts += 1;
+                    self.last_abort_fw_vis = fw_vis;
+                }
                 fn ctrl_sync_vas(&mut self, _m: bool) {}
                 fn ctrl_query_unbound_tokens(&mut self) {}
                 fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, _ht: u32) -> Option<u32> {
@@ -2445,7 +2479,7 @@ mod tests {
             let _ = wr_u32(&mut prom_req, 0, 0x0001_0001);
             let _ = wr_u32(&mut prom_req, 4, 0x0002_0001);
             let _ = wr_u32(&mut prom_req, 8, 0x2080_012b);
-            let _ = wr_u32(&mut prom_req, 24 + 8, 0xbaba_0045); // ch_ho = golden GR channel
+            let _ = wr_u32(&mut prom_req, 24 + 16, 0xbaba_0045); // ch_ho = golden GR channel
             let _ = wr_u32(&mut prom_req, 24 + 40, 2); // entry_count = 2
             // Entry 0: bid=10, VID overlapping inst_base = 0x0005_0000!
             let _ = wr_u64(&mut prom_req, 72, 0x0005_0000);
@@ -2459,6 +2493,10 @@ mod tests {
             let _ = wr_u32(&mut prom_req, 104 + 28, 11);
             let mut gops = GoldenOrderOps {
                 golden_tries: 0,
+                golden_recs: 0,
+                golden_aborts: 0,
+                last_abort_fw_vis: false,
+                try_action: GoldenPromoteAction::EmulatedOk,
                 inst_base: 0x0005_0000,
                 replied_res: 0,
             };
@@ -2477,6 +2515,66 @@ mod tests {
                 "golden replay MUST NOT run before destination validation"
             );
             assert_ne!(gops.replied_res, 0);
+
+            // 5. Astra R3 #11: duplicate bid=10 in first-capture PROMOTE_CTX MUST be rejected
+            //    BEFORE allocating or recording any PF capture buffer (preventing DMA UAF)!
+            let mut dup_req = [0u8; 72 + 96];
+            let _ = wr_u32(&mut dup_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut dup_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut dup_req, 8, 0x2080_012b);
+            let _ = wr_u32(&mut dup_req, 24 + 16, 0xbaba_0045);
+            let _ = wr_u32(&mut dup_req, 24 + 40, 3);
+            for (idx, &(gpa, bid)) in [(0x10000u64, 10u32), (0x20000u64, 10u32), (0x30000u64, 11u32)].iter().enumerate() {
+                let o = 72 + idx * 32;
+                let _ = wr_u64(&mut dup_req, o, gpa);
+                let _ = wr_u64(&mut dup_req, o + 16, 0x1000);
+                let _ = wr_u32(&mut dup_req, o + 24, 1); // SYS
+                let _ = wr_u32(&mut dup_req, o + 28, bid);
+            }
+            let mut dops = GoldenOrderOps {
+                golden_tries: 0,
+                golden_recs: 0,
+                golden_aborts: 0,
+                last_abort_fw_vis: false,
+                try_action: GoldenPromoteAction::ProceedForward,
+                inst_base: 0x0009_0000,
+                replied_res: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut dops, &mut insts, RPC_FN_GSP_RM_CONTROL, 14, &dup_req, &mut tx, &mut rsp);
+            assert_eq!(dops.golden_tries, 0);
+            assert_eq!(dops.golden_recs, 0);
+            assert_ne!(dops.replied_res, 0);
+
+            // 6. Astra R3 #11: valid first-capture PROMOTE_CTX whose host_raw_rpc returns None
+            //    (ambiguous transport failure) MUST invoke ctrl_golden_promote_abort(true) so
+            //    firmware-visible buffers are quarantined rather than freed!
+            let mut cap_req = [0u8; 72 + 64];
+            let _ = wr_u32(&mut cap_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut cap_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut cap_req, 8, 0x2080_012b);
+            let _ = wr_u32(&mut cap_req, 24 + 16, 0xbaba_0045);
+            let _ = wr_u32(&mut cap_req, 24 + 40, 2);
+            let _ = wr_u64(&mut cap_req, 72, 0x10000);
+            let _ = wr_u64(&mut cap_req, 72 + 16, 0x1000);
+            let _ = wr_u32(&mut cap_req, 72 + 24, 1);
+            let _ = wr_u32(&mut cap_req, 72 + 28, 10);
+            let _ = wr_u64(&mut cap_req, 104, 0x20000);
+            let _ = wr_u64(&mut cap_req, 104 + 16, 0x1000);
+            let _ = wr_u32(&mut cap_req, 104 + 24, 1);
+            let _ = wr_u32(&mut cap_req, 104 + 28, 11);
+            let mut cops = GoldenOrderOps {
+                golden_tries: 0,
+                golden_recs: 0,
+                golden_aborts: 0,
+                last_abort_fw_vis: false,
+                try_action: GoldenPromoteAction::ProceedForward,
+                inst_base: 0x0009_0000,
+                replied_res: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut cops, &mut insts, RPC_FN_GSP_RM_CONTROL, 15, &cap_req, &mut tx, &mut rsp);
+            assert_eq!(cops.golden_recs, 2);
+            assert_eq!(cops.golden_aborts, 1);
+            assert!(cops.last_abort_fw_vis, "ambiguous transport failure must mark golden buffers firmware-visible/quarantined");
         }
     }
 }

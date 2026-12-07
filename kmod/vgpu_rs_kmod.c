@@ -879,6 +879,52 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 	return 0;
 }
 
+/* Atomically verify that the 8-byte aligned VRAM word at `phys_fb_off` is STILL
+ * 0ULL under `d->pramin_lock` before writing `new_val` + WC fence (Astra R3 #8).
+ * Returns 0 if written, -EAGAIN if live VRAM became non-zero, or -EINVAL/-EIO. */
+int vgpu_rs_phys_vram_write_if_zero_u64(struct vgpu_rs_dev *d, u64 phys_fb_off,
+					u64 new_val)
+{
+	unsigned long flags;
+	u64 win_base = phys_fb_off & ~0xfffffULL;
+	u32 win_off = (u32)(phys_fb_off - win_base);
+	u32 reg_val = (u32)(win_base >> 16);
+	u64 cur;
+
+	if (!d || !d->bar0_lo || !d->pramin_wc || (phys_fb_off & 7ULL) != 0ULL)
+		return -EINVAL;
+	if (phys_fb_off + 8ULL < phys_fb_off ||
+	    (d->fb_bytes && phys_fb_off + 8ULL > d->fb_bytes))
+		return -ERANGE;
+
+	spin_lock_irqsave(&d->pramin_lock, flags);
+	if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+		u32 rd_win;
+		mb();
+		writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		rd_win = readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+		rmb();
+		if (rd_win != reg_val) {
+			d->pramin_win_valid = false;
+			spin_unlock_irqrestore(&d->pramin_lock, flags);
+			return -EIO;
+		}
+		d->pramin_win_cur = reg_val;
+		d->pramin_win_valid = true;
+	}
+	cur = readq(d->pramin_wc + win_off);
+	if (cur != 0ULL) {
+		spin_unlock_irqrestore(&d->pramin_lock, flags);
+		return -EAGAIN;
+	}
+	writeq(new_val, d->pramin_wc + win_off);
+	mb();
+	(void)readl(d->pramin_wc + win_off);
+	rmb();
+	spin_unlock_irqrestore(&d->pramin_lock, flags);
+	return 0;
+}
+
 /* Real physical VRAM zero-fill over PRAMIN WC window + hardware readback verification.
  * Used before marking FbHeap blocks FreeClean at boot and on slice release (Astra #1). */
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)

@@ -682,12 +682,18 @@ impl PreCopyRangeLog {
             None => return false,
         };
         let mut i: usize = 0;
-        while i < self.count
+        let rc = if self.count < MAX_STAGED_PRECOPIES {
+            self.count
+        } else {
+            MAX_STAGED_PRECOPIES
+        };
+        while i < rc
             invariant
                 self.wf(),
                 !self.barrier,
-                i <= self.count,
-                self.count < MAX_STAGED_PRECOPIES,
+                rc == self.count,
+                i <= rc,
+                rc < MAX_STAGED_PRECOPIES,
                 len >= 8u64,
                 (h_pa & 7u64) == 0u64,
                 (len & 7u64) == 0u64,
@@ -699,7 +705,7 @@ impl PreCopyRangeLog {
                         (#[trigger] self.ranges@[k]).h_pa,
                         self.ranges@[k].len,
                     ),
-            decreases self.count - i,
+            decreases rc - i,
         {
             let r = self.ranges[i];
             let r_end = match r.h_pa.checked_add(r.len) {
@@ -712,11 +718,18 @@ impl PreCopyRangeLog {
             i += 1;
         }
         let mut d: usize = 0;
-        while d < self.deferred_cnt
+        let dc = if self.deferred_cnt < MAX_STAGED_PRECOPIES {
+            self.deferred_cnt
+        } else {
+            MAX_STAGED_PRECOPIES
+        };
+        while d < dc
             invariant
                 self.wf(),
                 !self.barrier,
-                d <= self.deferred_cnt,
+                dc == self.deferred_cnt,
+                d <= dc,
+                dc <= MAX_STAGED_PRECOPIES,
                 self.count < MAX_STAGED_PRECOPIES,
                 len >= 8u64,
                 (h_pa & 7u64) == 0u64,
@@ -736,7 +749,7 @@ impl PreCopyRangeLog {
                         (#[trigger] self.deferred@[k]).h_pa,
                         self.deferred@[k].len,
                     ),
-            decreases self.deferred_cnt - d,
+            decreases dc - d,
         {
             let r = self.deferred[d];
             let r_end = match r.h_pa.checked_add(r.len) {

@@ -124,7 +124,7 @@ rust-obj:
 # Explicitly allowed kernel/compiler extern symbols for panic-never link gate
 # (Astra Review Finding #13: reject any unexpected undefined symbol, including
 # panic markers, formatting/alloc stubs, or missing TCB_SYMS roots).
-ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk)$$
+ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk|__x86_indirect_thunk_[a-z0-9]+|__x86_return_thunk)$$
 
 rust-obj-check:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

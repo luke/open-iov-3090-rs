@@ -1749,6 +1749,12 @@ static int mdev_meta_pin_acquire(struct vgpu_rs_mdev *m, u64 gpa,
 		mutex_unlock(&m->pin_lock);
 		return rc < 0 ? rc : -EFAULT;
 	}
+	if (PageReserved(pg) || is_zone_device_page(pg)) {
+		vfio_unpin_pages(&m->vdev, iova, 1);
+		kfree(me);
+		mutex_unlock(&m->pin_lock);
+		return -EOPNOTSUPP;
+	}
 	me->iova = iova;
 	me->page = pg;
 	me->refcnt = 1u;
@@ -2173,7 +2179,7 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 		if (!node->meta_pin || !node->meta_pin->page ||
 		    sz > PAGE_SIZE || pg_off > PAGE_SIZE - sz)
 			return -EIO;
-		memcpy_from_page(dst_u64, node->meta_pin->page, pg_off, sz);
+		memcpy_from_page((char *)dst_u64, node->meta_pin->page, pg_off, sz);
 		rc = 0;
 	} else if (node->gcopy) {
 		if (!node->gcopy_valid || node->dirty) {
@@ -2356,7 +2362,7 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 		prc = mdev_meta_pin_acquire(m, pdb_pa, &root_me);
 		if (prc != 0)
 			return prc;
-		memcpy_from_page(g_pd3, root_me->page, pg_off, sizeof(g_pd3));
+		memcpy_from_page((char *)g_pd3, root_me->page, pg_off, sizeof(g_pd3));
 		mrc = mdev_run_vas_mirror_locked(m, pdb_pa, true, g_pd3, out_mres);
 		/* Release temporary snapshot ref: on success pd3_node holds refcnt>=1
 		 * continuously; on failure before node creation refcnt drops to 0. */

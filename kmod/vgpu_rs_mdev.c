@@ -229,6 +229,7 @@ struct vgpu_rs_mdev {
 	bool rpc_alloc_committed;  /* pin_lock-protected: channel published via alloc_chan_commit */
 	bool rpc_alloc_definitely_rejected; /* pin_lock-protected: firmware explicitly rejected ALLOC */
 	bool rpc_alloc_untracked;  /* pin_lock-protected: submitted ALLOC ended ambiguously (transport err / short reply) */
+	bool root_alloc_ambiguous; /* pin_lock-protected: ALLOC_ROOT itself ended ambiguously (PR #4 M2) */
 	u64 rpc_alloc_tx_id;       /* pin_lock-protected: monotonic ALLOC transaction ID for scoped wait (Astra R9 #10) */
 	u32 rpc_alloc_host_hc;
 	u32 rpc_alloc_hp;
@@ -3564,16 +3565,24 @@ static bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	struct vgpu_rs_dev *d = m->parent;
 	u32 *snap;
 	bool all_ok = true;
+	bool freed_any_root = false;
+	bool had_untracked = false;
+	bool root_ambig = false;
 	u32 i;
 
 	snap = kcalloc(ARRAY_SIZE(m->root_clients), sizeof(u32), GFP_KERNEL);
 	if (!snap)
 		return false;
 
-	/* Snapshot root_clients under chan_lock so concurrent ALLOC_ROOT publication
-	 * is strictly serialized with teardown/escalation (Astra R9 #10). */
+	/* Snapshot root_clients and unresolved-ownership flags under chan_lock -> pin_lock
+	 * so an empty root list NEVER masquerades as confirmed cleanup when an ambiguous
+	 * root/object allocation may still exist in firmware (PR #4 M2). */
 	mutex_lock(&m->chan_lock);
 	memcpy(snap, m->root_clients, sizeof(m->root_clients));
+	mutex_lock(&m->pin_lock);
+	root_ambig = m->root_alloc_ambiguous;
+	had_untracked = m->rpc_alloc_untracked;
+	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->chan_lock);
 
 	for (i = 0; i < ARRAY_SIZE(m->root_clients); i++) {
@@ -3591,6 +3600,7 @@ static bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 					break;
 				continue;
 			}
+			freed_any_root = true;
 			mutex_lock(&m->chan_lock);
 			if (m->root_clients[i] == hc)
 				m->root_clients[i] = 0;
@@ -3598,6 +3608,8 @@ static bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 		}
 	}
 	kfree(snap);
+	if (root_ambig || (had_untracked && !freed_any_root))
+		all_ok = false;
 	if (all_ok) {
 		mutex_lock(&m->chan_lock);
 		m->root_client_count = 0;
@@ -4341,9 +4353,16 @@ static uint32_t mdev_rpc_alloc_root_commit_cb(void *vctx, uint32_t guest_hc, uin
 	hrc = vgpu_handlemap_insert(m->hmap, m->vm_id, m->generation, guest_hc, host_hc, hcls);
 	mutex_unlock(&m->map_lock);
 	if (hrc != VGPU_OK || !guest_track_root_client(m, host_hc)) {
+		int frc;
+
 		pr_err("vgpu_rs[vm%u]: HandleMap/root tracking full for 0x%x — freeing\n",
 		       m->vm_id, host_hc);
-		vgpu_rs_host_free_object(m->parent, host_hc, host_hc, host_hc);
+		frc = vgpu_rs_host_free_object(m->parent, host_hc, host_hc, host_hc);
+		if (frc == 0) {
+			mutex_lock(&m->pin_lock);
+			m->rpc_alloc_definitely_rejected = true;
+			mutex_unlock(&m->pin_lock);
+		}
 		if (hrc == VGPU_OK) {
 			mutex_lock(&m->map_lock);
 			vgpu_handlemap_remove(m->hmap, m->vm_id, m->generation, guest_hc, NULL);
@@ -4351,6 +4370,9 @@ static uint32_t mdev_rpc_alloc_root_commit_cb(void *vctx, uint32_t guest_hc, uin
 		}
 		return 0u;
 	}
+	mutex_lock(&m->pin_lock);
+	m->rpc_alloc_committed = true;
+	mutex_unlock(&m->pin_lock);
 	return 1u;
 }
 
@@ -5335,15 +5357,21 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
 	if (fn == RPC_FN_GSP_RM_ALLOC) {
+		u32 alloc_hcls = (payload_len >= 16u) ? get_unaligned_le32(payload + 12) : 0xffffffffu;
+
 		mutex_lock(&m->pin_lock);
 		/* If firmware received pinned descriptors and outcome is neither
 		 * committed nor definitely rejected (transport err or malformed short
 		 * success reply), retain a recoverable ownership record until confirmed
-		 * FREE or hardware-backed VM escalation (Astra R8 #10). */
+		 * FREE or hardware-backed VM escalation (Astra R8 #10). Also latch
+		 * root_alloc_ambiguous if ALLOC_ROOT itself ended ambiguously (PR #4 M2). */
 		if (m->rpc_alloc_submitted && !m->rpc_alloc_committed &&
-		    !m->rpc_alloc_definitely_rejected &&
-		    (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf))
-			m->rpc_alloc_untracked = true;
+		    !m->rpc_alloc_definitely_rejected) {
+			if (alloc_hcls == 0u)
+				m->root_alloc_ambiguous = true;
+			if (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf)
+				m->rpc_alloc_untracked = true;
+		}
 		m->rpc_alloc_inflight = false;
 		m->rpc_alloc_submitted = false;
 		mutex_unlock(&m->pin_lock);
@@ -7179,11 +7207,157 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 	return 0;
 }
 
+enum vgpu_vm_iso_result {
+	VGPU_VM_ISO_ISOLATED = 0,
+	VGPU_VM_ISO_NEED_PF_STOP = 1,
+	VGPU_VM_ISO_PF_STOP_ACTIVE = 2,
+};
+
+/* Revoke a single VM's BAR1 PD0 slot and all mirrored VAS page tables, then
+ * issue a physical MMU flush and recheck the PF-stop latch.
+ * Caller MUST hold chan_lock -> pt_lock -> pin_lock (PR #4 M2). */
+static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_pt_node *pt;
+	struct vgpu_bar1_slot bslot;
+	bool bar1_wr_ok = true;
+	bool flush_ok;
+	unsigned long bflags;
+
+	lockdep_assert_held(&m->chan_lock);
+	lockdep_assert_held(&m->pt_lock);
+	lockdep_assert_held(&m->pin_lock);
+
+	if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
+		memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
+		memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
+		if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
+					 (size_t)bslot.pd0_bytes, true) != 0)
+			bar1_wr_ok = false;
+	}
+	if (!bar1_wr_ok)
+		m->teardown_quarantined = true;
+
+	bitmap_zero(m->bar1_4k_bloom, 65536);
+	m->bar1_2m_cnt = 0;
+	m->bar1_has_mapped_vram = false;
+	list_for_each_entry(pt, &m->pt_list, lnode) {
+		if (pt->cpu)
+			memset(pt->cpu, 0, 4096);
+		pt->dirty = true;
+		pt->child_dirty = true;
+		pt->hash_valid = false;
+	}
+	wmb();
+
+	flush_ok = (!READ_ONCE(d->pf_fatal_reset) &&
+		    READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING &&
+		    mdev_flush_phys_mmu(d) == 0);
+	spin_lock_irqsave(&m->bar1_sync_lock, bflags);
+	(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
+	spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
+	if (!flush_ok) {
+		if (m->rel_fsm)
+			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+		m->teardown_quarantined = true;
+	}
+	mdev_mark_pt_full_resync(m);
+
+	return bar1_wr_ok && flush_ok &&
+	       !READ_ONCE(d->pf_fatal_reset) &&
+	       READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+}
+
+/* Shared VM-local isolation sequence (PR #4 M2):
+ * Attempts to isolate ONLY this VM (close admission, drain doorbells/ALLOCs,
+ * synchronously FREE all VM root clients in GSP-RM, revoke BAR1/VAS mirrors,
+ * flush physical MMU) so a locally quarantined VM does not halt healthy
+ * sibling VMs. Escalates cleanly to PF-wide stop on any unconfirmed step or
+ * concurrent PF stop. Caller MUST hold NO per-mdev locks. */
+static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	bool roots_freed;
+	bool revoked_ok;
+	u32 ci;
+
+	if (!d)
+		return VGPU_VM_ISO_NEED_PF_STOP;
+
+	mutex_lock(&m->chan_lock);
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+		mutex_unlock(&m->chan_lock);
+		return VGPU_VM_ISO_PF_STOP_ACTIVE;
+	}
+	if (m->rel_fsm)
+		(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+	m->teardown_quarantined = true;
+	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+		if (m->chans[ci].pending_submit_seq != 0ULL)
+			m->chans[ci].pending_submit_canceled = true;
+	}
+	mutex_unlock(&m->chan_lock);
+
+	if (wait_event_timeout(m->doorbell_wq,
+			       READ_ONCE(m->active_doorbells) == 0u,
+			       msecs_to_jiffies(5000)) == 0 &&
+	    READ_ONCE(m->active_doorbells) != 0u)
+		return VGPU_VM_ISO_NEED_PF_STOP;
+
+	if (wait_event_timeout(m->alloc_wq,
+			       !READ_ONCE(m->rpc_alloc_inflight),
+			       msecs_to_jiffies(5000)) == 0 &&
+	    READ_ONCE(m->rpc_alloc_inflight))
+		return VGPU_VM_ISO_NEED_PF_STOP;
+
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+		return VGPU_VM_ISO_PF_STOP_ACTIVE;
+
+	roots_freed = guest_free_all_root_clients(m);
+	if (!roots_freed)
+		return VGPU_VM_ISO_NEED_PF_STOP;
+
+	mutex_lock(&m->chan_lock);
+	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+		struct vgpu_guest_chan *ch = &m->chans[ci];
+		unsigned long pflags;
+
+		if (!ch->active)
+			continue;
+		mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
+		(void)vgpu_chan_submit_deactivate(&ch->submit);
+		spin_lock_irqsave(&m->pdb_lock, pflags);
+		ch->active = false;
+		ch->inst_base = 0;
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	}
+	mutex_lock(&m->pt_lock);
+	mutex_lock(&m->pin_lock);
+	revoked_ok = mdev_revoke_vm_hw_mappings_locked(m);
+	mutex_unlock(&m->pin_lock);
+	mutex_unlock(&m->pt_lock);
+	mutex_unlock(&m->chan_lock);
+
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+		return VGPU_VM_ISO_PF_STOP_ACTIVE;
+	if (!revoked_ok)
+		return VGPU_VM_ISO_NEED_PF_STOP;
+
+	pr_info("vgpu_rs[vm%u]: isolated quarantined VM locally (siblings unaffected) before DMA release\n",
+		m->vm_id);
+	return VGPU_VM_ISO_ISOLATED;
+}
+
 /* Finalize any DMA mappings or pins left behind after a quarantined
  * mdev_quiesce_and_unpin() INSIDE vgpu_vfio_close() while VFIO is still
  * attached (allowing vfio_unpin_pages()) and holds a live THIS_MODULE ref.
- * Synchronizes with concurrent vgpu_vfio_dma_unmap() under chan_lock ->
- * pt_lock -> pin_lock so every entry is handled exactly once (Astra R12 #10). */
+ * Attempts VM-local isolation first so healthy siblings survive local VM
+ * quarantine, escalating to PF-wide stop only when local isolation is
+ * unconfirmed or PF stop is already active (Astra R12 #10 & PR #4 M2). */
 static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 {
 	struct vgpu_rs_dev *d = m->parent;
@@ -7192,8 +7366,9 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	struct vgpu_run_entry *re, *re_tmp;
 	struct vgpu_contig_entry *ce, *ce_tmp;
 	struct vgpu_ce_staged_pre *spre, *spre_tmp;
+	enum vgpu_vm_iso_result iso_res;
 	bool has_residual;
-	bool pf_stop_confirmed;
+	bool allow_dma_release;
 	bool owner_ok = true;
 
 	if (!d)
@@ -7212,20 +7387,43 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	if (!has_residual)
 		return;
 
-	pf_stop_confirmed = mdev_wait_or_run_pf_stop(d);
-	if (!pf_stop_confirmed) {
-		owner_ok = mdev_quarantine_ensure_owner(d);
-		WARN_ON_ONCE(!owner_ok);
+	iso_res = mdev_isolate_vm_local(m);
+	if (iso_res == VGPU_VM_ISO_ISOLATED) {
+		allow_dma_release = true;
+	} else {
+		allow_dma_release = mdev_wait_or_run_pf_stop(d);
+		if (!allow_dma_release) {
+			owner_ok = mdev_quarantine_ensure_owner(d);
+			WARN_ON_ONCE(!owner_ok);
+		}
 	}
 
 	mutex_lock(&m->chan_lock);
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
 
+	/* Final PF-stop recheck: if another sibling initiated PF stop between
+	 * VM-local isolation and lock acquisition, synchronize with PF stop! */
+	if (allow_dma_release && iso_res == VGPU_VM_ISO_ISOLATED &&
+	    (READ_ONCE(d->pf_fatal_reset) ||
+	     READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)) {
+		mutex_unlock(&m->pin_lock);
+		mutex_unlock(&m->pt_lock);
+		mutex_unlock(&m->chan_lock);
+		allow_dma_release = mdev_wait_or_run_pf_stop(d);
+		if (!allow_dma_release) {
+			owner_ok = mdev_quarantine_ensure_owner(d);
+			WARN_ON_ONCE(!owner_ok);
+		}
+		mutex_lock(&m->chan_lock);
+		mutex_lock(&m->pt_lock);
+		mutex_lock(&m->pin_lock);
+	}
+
 	list_for_each_entry_safe(pt, pt_tmp, &m->pt_list, lnode) {
 		hlist_del(&pt->hnode);
 		list_del(&pt->lnode);
-		if (pf_stop_confirmed) {
+		if (allow_dma_release) {
 			if (pt->cpu)
 				dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
 			kfree(pt->gcopy);
@@ -7259,7 +7457,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
 		hlist_del(&pe->hnode);
 		list_del(&pe->lnode);
-		if (pf_stop_confirmed) {
+		if (allow_dma_release) {
 			dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
 			mdev_release_drv_dma_pin(pe->page);
 			vfio_unpin_pages(&m->vdev, pe->iova, 1);
@@ -7278,7 +7476,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		u32 off = 0;
 		hlist_del(&re->hnode);
 		list_del(&re->lnode);
-		if (pf_stop_confirmed) {
+		if (allow_dma_release) {
 			dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
 			sg_free_table(&re->sgt);
 			if (re->pages && re->npages > 0u)
@@ -7306,7 +7504,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 
 	list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
 		list_del(&ce->lnode);
-		if (pf_stop_confirmed) {
+		if (allow_dma_release) {
 			if (ce->cpu)
 				dma_free_coherent(&d->pdev->dev, ce->size, ce->cpu, ce->dma);
 			kfree(ce);
@@ -8535,7 +8733,6 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_pin_entry *pe, *pe_tmp;
 	struct vgpu_run_entry *re, *re_tmp;
-	struct vgpu_pt_node *pt;
 	u64 end, rel_lo, rel_hi;
 	u64 alloc_wait_tx = 0ULL;
 	bool has_overlap = false;
@@ -8851,46 +9048,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
 
-	{
-		struct vgpu_bar1_slot bslot;
-		bool bar1_wr_ok = true;
-		if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
-			memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
-			memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
-			if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
-						 (size_t)bslot.pd0_bytes, true) != 0)
-				bar1_wr_ok = false;
-		}
-		if (!bar1_wr_ok) {
-			m->teardown_quarantined = true;
-			need_pf_halt = true;
-		}
-	}
-	bitmap_zero(m->bar1_4k_bloom, 65536);
-	m->bar1_2m_cnt = 0;
-	m->bar1_has_mapped_vram = false;
-	list_for_each_entry(pt, &m->pt_list, lnode) {
-		if (pt->cpu)
-			memset(pt->cpu, 0, 4096);
-		pt->dirty = true;
-		pt->child_dirty = true;
-		pt->hash_valid = false;
-	}
-	wmb();
-	{
-		unsigned long bflags;
-		bool flush_ok = (!READ_ONCE(d->pf_fatal_reset) && mdev_flush_phys_mmu(d) == 0);
-		spin_lock_irqsave(&m->bar1_sync_lock, bflags);
-		(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
-		spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
-		if (!flush_ok) {
-			if (m->rel_fsm)
-				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
-			need_pf_halt = true;
-		}
-	}
-	mdev_mark_pt_full_resync(m);
+	if (!mdev_revoke_vm_hw_mappings_locked(m))
+		need_pf_halt = true;
 
 	/* Catastrophic hardware escalation + concurrent sibling synchronization:
 	 * If this unmap requires PF halt OR any sibling has already entered PF stop

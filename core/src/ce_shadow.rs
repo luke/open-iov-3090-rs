@@ -471,32 +471,30 @@ impl CeShadowRing {
             return (ReserveStatus::TooLarge, ShadowReservation::empty());
         }
         if (self.lease_count as usize) >= CE_SHADOW_MAX_LEASES
-            || self.gpe_used > self.gpe_cap - 1 - need_gpes
+            || self.gpe_cap == 0
+            || self.gpe_used > self.gpe_cap.saturating_sub(1).saturating_sub(need_gpes)
         {
-            if self.total_stalls < u64::MAX {
-                self.total_stalls = self.total_stalls + 1;
-            }
+            self.total_stalls = self.total_stalls.saturating_add(1);
             return (ReserveStatus::RetryFull, ShadowReservation::empty());
         }
 
-        let pb_avail = self.pb_cap_dw - self.pb_used_dw;
-        let tail_rem = self.pb_cap_dw - self.pb_tail_dw;
+        let pb_avail = self.pb_cap_dw.saturating_sub(self.pb_used_dw);
+        let tail_rem = self.pb_cap_dw.saturating_sub(self.pb_tail_dw);
         let (pb_start_dw, pb_consumed_dw) = if need_dw <= tail_rem {
             if need_dw > pb_avail {
-                if self.total_stalls < u64::MAX {
-                    self.total_stalls = self.total_stalls + 1;
-                }
+                self.total_stalls = self.total_stalls.saturating_add(1);
                 return (ReserveStatus::RetryFull, ShadowReservation::empty());
             }
             (self.pb_tail_dw, need_dw)
         } else {
-            if tail_rem > pb_avail || need_dw > pb_avail - tail_rem {
-                if self.total_stalls < u64::MAX {
-                    self.total_stalls = self.total_stalls + 1;
-                }
+            if tail_rem > pb_avail || need_dw > pb_avail.saturating_sub(tail_rem) {
+                self.total_stalls = self.total_stalls.saturating_add(1);
                 return (ReserveStatus::RetryFull, ShadowReservation::empty());
             }
-            (0u32, tail_rem + need_dw)
+            let Some(consumed) = tail_rem.checked_add(need_dw) else {
+                return (ReserveStatus::TooLarge, ShadowReservation::empty());
+            };
+            (0u32, consumed)
         };
 
         let res = ShadowReservation {
@@ -608,29 +606,32 @@ impl CeShadowRing {
         let ghost old_cnt = self.lease_count;
 
         let new_pb_tail = if pend.pb_start_dw == self.pb_tail_dw {
-            let sum = self.pb_tail_dw + pend.pb_len_dw;
+            let sum = self.pb_tail_dw.saturating_add(pend.pb_len_dw);
             if sum == self.pb_cap_dw { 0u32 } else { sum }
         } else if pend.pb_len_dw == self.pb_cap_dw {
             0u32
         } else {
             pend.pb_len_dw
         };
-        let new_pb_used = self.pb_used_dw + pend.pb_consumed_dw;
+        let new_pb_used = self.pb_used_dw.saturating_add(pend.pb_consumed_dw);
 
-        let gpe_sum = self.gpe_tail + pend.gpe_cnt;
+        let gpe_sum = self.gpe_tail.saturating_add(pend.gpe_cnt);
         let new_gpe_tail = if gpe_sum >= self.gpe_cap {
-            gpe_sum - self.gpe_cap
+            gpe_sum.saturating_sub(self.gpe_cap)
         } else {
             gpe_sum
         };
-        let new_gpe_used = self.gpe_used + pend.gpe_cnt;
+        let new_gpe_used = self.gpe_used.saturating_add(pend.gpe_cnt);
 
-        let slot_sum = self.lease_head + self.lease_count;
+        let slot_sum = self.lease_head.saturating_add(self.lease_count);
         let slot = if slot_sum >= CE_SHADOW_MAX_LEASES as u32 {
-            (slot_sum - CE_SHADOW_MAX_LEASES as u32) as usize
+            slot_sum.saturating_sub(CE_SHADOW_MAX_LEASES as u32) as usize
         } else {
             slot_sum as usize
         };
+        if slot >= CE_SHADOW_MAX_LEASES {
+            return None;
+        }
 
         let lease = ShadowLease {
             active: true,
@@ -650,7 +651,7 @@ impl CeShadowRing {
         self.pb_used_dw = new_pb_used;
         self.gpe_tail = new_gpe_tail;
         self.gpe_used = new_gpe_used;
-        self.lease_count = self.lease_count + 1;
+        self.lease_count = self.lease_count.saturating_add(1);
         self.last_published_seq = submit_seq;
         self.phase = ShadowPhase::Idle;
         self.pending = ShadowReservation::empty();
@@ -661,10 +662,8 @@ impl CeShadowRing {
         if new_gpe_used > self.peak_gpe_used {
             self.peak_gpe_used = new_gpe_used;
         }
-        let copied_bytes = (pend.pb_len_dw as u64) * 4u64;
-        if self.total_copied_bytes <= u64::MAX - copied_bytes {
-            self.total_copied_bytes = self.total_copied_bytes + copied_bytes;
-        }
+        let copied_bytes = (pend.pb_len_dw as u64).saturating_mul(4u64);
+        self.total_copied_bytes = self.total_copied_bytes.saturating_add(copied_bytes);
 
         proof {
             assert(slot as int == fifo_slot(old_head, old_cnt as int));
@@ -743,6 +742,9 @@ impl CeShadowRing {
             return false;
         }
         let h_idx = self.lease_head as usize;
+        if h_idx >= CE_SHADOW_MAX_LEASES {
+            return false;
+        }
         let cur = self.leases[h_idx];
         if !cur.active
             || cur.vm_gen != vm_gen
@@ -756,10 +758,11 @@ impl CeShadowRing {
         let ghost prev_head = self.lease_head;
         let ghost prev_cnt = self.lease_count;
 
-        let new_head: u32 = if self.lease_head + 1 == CE_SHADOW_MAX_LEASES as u32 {
+        let next_head = self.lease_head.saturating_add(1);
+        let new_head: u32 = if next_head == CE_SHADOW_MAX_LEASES as u32 {
             0u32
         } else {
-            self.lease_head + 1
+            next_head
         };
         self.leases[h_idx] = ShadowLease::empty();
         proof {
@@ -783,22 +786,24 @@ impl CeShadowRing {
             assert(lease_at(prev_leases, prev_head, 0) == cur);
         }
 
-        let new_pb_used = self.pb_used_dw - cur.pb_consumed_dw;
-        let new_pb_head: u32 = if cur.pb_consumed_dw >= self.pb_cap_dw - self.pb_head_dw {
-            cur.pb_consumed_dw - (self.pb_cap_dw - self.pb_head_dw)
+        let new_pb_used = self.pb_used_dw.saturating_sub(cur.pb_consumed_dw);
+        let pb_rem = self.pb_cap_dw.saturating_sub(self.pb_head_dw);
+        let new_pb_head: u32 = if cur.pb_consumed_dw >= pb_rem {
+            cur.pb_consumed_dw.saturating_sub(pb_rem)
         } else {
-            self.pb_head_dw + cur.pb_consumed_dw
+            self.pb_head_dw.saturating_add(cur.pb_consumed_dw)
         };
 
-        let new_gpe_used = self.gpe_used - cur.gpe_cnt;
-        let new_gpe_head: u32 = if cur.gpe_cnt >= self.gpe_cap - self.gpe_head {
-            cur.gpe_cnt - (self.gpe_cap - self.gpe_head)
+        let new_gpe_used = self.gpe_used.saturating_sub(cur.gpe_cnt);
+        let gpe_rem = self.gpe_cap.saturating_sub(self.gpe_head);
+        let new_gpe_head: u32 = if cur.gpe_cnt >= gpe_rem {
+            cur.gpe_cnt.saturating_sub(gpe_rem)
         } else {
-            self.gpe_head + cur.gpe_cnt
+            self.gpe_head.saturating_add(cur.gpe_cnt)
         };
 
         self.lease_head = new_head;
-        self.lease_count = self.lease_count - 1;
+        self.lease_count = self.lease_count.saturating_sub(1);
         self.pb_head_dw = new_pb_head;
         self.pb_used_dw = new_pb_used;
         self.gpe_head = new_gpe_head;
@@ -874,14 +879,15 @@ impl CeShadowRing {
                 && final(self).gpe_used == old(self).gpe_used
             ),
     {
-        if self.lease_count == 0 {
+        let head_idx = self.lease_head as usize;
+        if self.lease_count == 0 || head_idx >= CE_SHADOW_MAX_LEASES {
             return RetireSummary {
                 retired_count: 0,
                 new_guest_gp_get: self.guest_gp_get,
-                remaining_leases: 0,
+                remaining_leases: self.lease_count,
             };
         }
-        let head_cur = self.leases[self.lease_head as usize];
+        let head_cur = self.leases[head_idx];
         if !head_cur.active
             || head_cur.vm_gen != vm_gen
             || head_cur.chan_inc != chan_inc
@@ -908,7 +914,7 @@ impl CeShadowRing {
             if !did {
                 break;
             }
-            retired = retired + 1;
+            retired = retired.saturating_add(1);
         }
         RetireSummary {
             retired_count: retired,

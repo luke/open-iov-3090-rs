@@ -26,8 +26,8 @@
 use vgpu_core::ce_precopy::{
     PbHeader, PreCopyRangeLog, ce_blocklinear_surface_bytes, ce_launch_spans, ce_plan_phys_vid,
     decode_pb_header, decode_pb_header_shadow, is_ce_class, precopy_remap_fill_kind,
-    shadow_ce_sem_va_check, shadow_host_sem_va_check, shadow_remap_comp_valid,
-    shadow_remap_is_const_only,
+    shadow_ce_sem_va_check, shadow_host_sem_va_check, shadow_launch_dma_valid,
+    shadow_remap_comp_valid, shadow_remap_is_const_only,
 };
 use vgpu_core::ce_shadow::{CE_SHADOW_MAX_PB_DW, CeShadowRing};
 use vgpu_core::gmmu_ga102::{
@@ -200,12 +200,24 @@ pub enum CeWalkResult {
     Error,
 }
 
+/// Per-operand address-domain relocation flags (`CeChanRegs::addr_domain_flags`).
+///
+/// When physical relocation rewrites `OFFSET_IN` or `OFFSET_OUT` in place to a
+/// host physical address, both corresponding bits are set so any subsequent
+/// virtual launch MUST write a fresh `(UPPER, LOWER)` pair before switching
+/// address domains (Astra PR #4 Round-3 #1).
+pub const CE_ADDR_DOM_IN_HI_RELOC: u8 = 1u8 << 0;
+pub const CE_ADDR_DOM_IN_LO_RELOC: u8 = 1u8 << 1;
+pub const CE_ADDR_DOM_OUT_HI_RELOC: u8 = 1u8 << 2;
+pub const CE_ADDR_DOM_OUT_LO_RELOC: u8 = 1u8 << 3;
+
 /// Persistent CE channel register state mirrored across GPFIFO submissions
 /// (committed back to `struct vgpu_guest_chan` ONLY when the entire batch passes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CeChanRegs {
     pub carry_non_ce_skip: u32,
     pub subch_mask: u8,
+    pub addr_domain_flags: u8,
     pub src_pm: u32,
     pub dst_pm: u32,
     pub in_hi: u32,
@@ -787,6 +799,13 @@ fn shadow_check_virt_footprint(
 
     // 1. Virtual SRC (when SRC_TYPE == VIRTUAL and copy is NOT proven source-independent)
     if (val & (1u32 << 12)) == 0 && !shadow_remap_is_const_only(val, st.regs.remap_comp) {
+        if (st.regs.addr_domain_flags & (CE_ADDR_DOM_IN_HI_RELOC | CE_ADDR_DOM_IN_LO_RELOC)) != 0 {
+            return st.fail(
+                CeFailReason::ShadowHoleBlocked,
+                u64::from(st.regs.in_hi),
+                u64::from(st.regs.in_lo),
+            );
+        }
         if (st.regs.in_hi & !0x1_ffffu32) != 0 {
             return st.fail(CeFailReason::ShadowHoleBlocked, u64::from(st.regs.in_hi), src_span);
         }
@@ -824,6 +843,14 @@ fn shadow_check_virt_footprint(
 
     // 2. Virtual DST (when DST_TYPE == VIRTUAL)
     if (val & (1u32 << 13)) == 0 {
+        if (st.regs.addr_domain_flags & (CE_ADDR_DOM_OUT_HI_RELOC | CE_ADDR_DOM_OUT_LO_RELOC)) != 0
+        {
+            return st.fail(
+                CeFailReason::ShadowHoleBlocked,
+                u64::from(st.regs.out_hi),
+                u64::from(st.regs.out_lo),
+            );
+        }
         if (st.regs.out_hi & !0x1_ffffu32) != 0 {
             return st.fail(CeFailReason::ShadowHoleBlocked, u64::from(st.regs.out_hi), dst_span);
         }
@@ -1103,18 +1130,22 @@ fn ce_handle_one_method<O: CeScanOps>(
             match mcur {
                 0x0400 => {
                     st.regs.in_hi = val;
+                    st.regs.addr_domain_flags &= !CE_ADDR_DOM_IN_HI_RELOC;
                     *in_hi_p = Some(pos);
                 }
                 0x0404 => {
                     st.regs.in_lo = val;
+                    st.regs.addr_domain_flags &= !CE_ADDR_DOM_IN_LO_RELOC;
                     *in_lo_p = Some(pos);
                 }
                 0x0408 => {
                     st.regs.out_hi = val;
+                    st.regs.addr_domain_flags &= !CE_ADDR_DOM_OUT_HI_RELOC;
                     *out_hi_p = Some(pos);
                 }
                 _ => {
                     st.regs.out_lo = val;
+                    st.regs.addr_domain_flags &= !CE_ADDR_DOM_OUT_LO_RELOC;
                     *out_lo_p = Some(pos);
                 }
             }
@@ -1143,11 +1174,7 @@ fn ce_handle_one_method<O: CeScanOps>(
             if pos_opt.is_none() && (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
                 return st.fail(CeFailReason::ImmdPhysLaunchBlocked, u64::from(val), 0);
             }
-            if st.is_shadowed
-                && ((val & 3u32) == 3u32
-                    || ((val >> 5) & 3u32) == 3u32
-                    || (val & 0xf0f0_0000u32) != 0u32)
-            {
+            if st.is_shadowed && !shadow_launch_dma_valid(val) {
                 return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
             }
             let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
@@ -1191,12 +1218,19 @@ fn ce_handle_one_method<O: CeScanOps>(
                 let Some(h_pa) = h_pa else {
                     return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
                 };
+                let h_hi = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                let h_lo = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
                 if let Some(s) = pb.get_mut(hp_idx) {
-                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                    *s = h_hi;
                 }
                 if let Some(s) = pb.get_mut(lp_idx) {
-                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
+                    *s = h_lo;
                 }
+                // Keep persistent scanner state equal to the exact emitted hardware
+                // words and require a fresh pair before switching back to virtual.
+                st.regs.in_hi = h_hi;
+                st.regs.in_lo = h_lo;
+                st.regs.addr_domain_flags |= CE_ADDR_DOM_IN_HI_RELOC | CE_ADDR_DOM_IN_LO_RELOC;
                 *dirty = true;
                 st.batch_did_phys = true;
             }
@@ -1221,12 +1255,19 @@ fn ce_handle_one_method<O: CeScanOps>(
                 let Some(h_pa) = h_pa else {
                     return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
                 };
+                let h_hi = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                let h_lo = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
                 if let Some(s) = pb.get_mut(hp_idx) {
-                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                    *s = h_hi;
                 }
                 if let Some(s) = pb.get_mut(lp_idx) {
-                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
+                    *s = h_lo;
                 }
+                // Keep persistent scanner state equal to the exact emitted hardware
+                // words and require a fresh pair before switching back to virtual.
+                st.regs.out_hi = h_hi;
+                st.regs.out_lo = h_lo;
+                st.regs.addr_domain_flags |= CE_ADDR_DOM_OUT_HI_RELOC | CE_ADDR_DOM_OUT_LO_RELOC;
                 *dirty = true;
                 st.batch_did_phys = true;
                 if st.regs.dst_pm == 0
@@ -1268,12 +1309,13 @@ fn ce_handle_one_method<O: CeScanOps>(
                     st.batch_sem_valid = true;
                 }
             }
-            if pos_opt.is_some() {
-                *in_hi_p = None;
-                *in_lo_p = None;
-                *out_hi_p = None;
-                *out_lo_p = None;
-            }
+            // End setter rewriting eligibility at EVERY consuming launch (including
+            // immediate launches) so earlier address setters can never be rewritten
+            // in place by a subsequent launch (Astra PR #4 Round-3 #1).
+            *in_hi_p = None;
+            *in_lo_p = None;
+            *out_hi_p = None;
+            *out_lo_p = None;
         }
         _ => {
             if st.is_shadowed {
@@ -1500,6 +1542,7 @@ mod tests {
         CeChanRegs {
             carry_non_ce_skip: 0,
             subch_mask: 1 << 4,
+            addr_domain_flags: 0,
             src_pm: 1,
             dst_pm: 0,
             in_hi: 0,
@@ -2281,5 +2324,116 @@ mod tests {
             ring_checked = true;
         }
         assert!(ring_checked);
+
+        // 13. LAUNCH_DMA bitfield decoding per NVIDIA 570.144 clc7b5.h (Astra PR #4 R3 #1):
+        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR) -> REJECT
+        //     - INTERRUPT_TYPE[6:5]=3 (invalid) -> REJECT
+        //     - VPRMODE[23:22]=1 -> REJECT
+        //     - Valid FLUSH_TYPE[25] | DISABLE_PLC[26] | SEMAPHORE_PAYLOAD_SIZE[27] -> ACCEPT
+        for &bad_launch in &[
+            (3u32 << 3) | (1u32 << 7) | (1u32 << 8) | 2u32,  // SEMAPHORE_TYPE = 3
+            (3u32 << 5) | (1u32 << 7) | (1u32 << 8) | 2u32,  // INTERRUPT_TYPE = 3
+            (1u32 << 22) | (1u32 << 7) | (1u32 << 8) | 2u32, // VPRMODE = VPR_VID2VID
+            (1u32 << 24) | (1u32 << 7) | (1u32 << 8) | 2u32, // RESERVED_START_OF_COPY
+        ] {
+            let mut st_l = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_l.is_shadowed = true;
+            let mut pb_l = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000,
+                0x0000_0002, 0x0000_0000,
+                64, 64, 64, 1,
+                inc_hdr(4, 0x0300, 1),
+                bad_launch,
+            ];
+            assert!(!ce_scan_pb_v1(&mut st_l, &mut ops, &mut pb_l).ok, "bad launch 0x{bad_launch:x} must reject");
+            assert_eq!(st_l.fail_reason, CeFailReason::IllegalMethod);
+        }
+        {
+            let mut st_ok = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_ok.is_shadowed = true;
+            let valid_launch = (1u32 << 25) | (1u32 << 26) | (1u32 << 27) | (1u32 << 7) | (1u32 << 8) | 2u32;
+            let mut pb_ok = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000,
+                0x0000_0002, 0x0000_0000,
+                64, 64, 64, 1,
+                inc_hdr(4, 0x0300, 1),
+                valid_launch,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_ok, &mut ops, &mut pb_ok).ok);
+        }
+
+        // 14. Physical relocation updates persistent scanner regs to exact emitted
+        //     hardware words AND rejects switching to a virtual launch without writing
+        //     a fresh (UPPER, LOWER) address pair (both same-PB and cross-PB boundaries).
+        {
+            let mut st_dom = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_dom.is_shadowed = true;
+            // PB 1: Physical DST VID copy (g_pa = 0x10_0000 -> relocated to slice.base + 0x10_0000)
+            let mut pb1 = [
+                inc_hdr(4, 0x0264, 1), 0, // DST_PHYS_MODE = VID
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000, // virtual SRC
+                0x0000_0000, 0x0010_0000, // guest phys DST
+                64, 64, 64, 1,
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 13) | (1u32 << 7) | (1u32 << 8) | 2u32, // DST_TYPE=PHYS, SRC_TYPE=VIRT
+            ];
+            let r1 = ce_scan_pb_v1(&mut st_dom, &mut ops, &mut pb1);
+            assert!(r1.ok && r1.dirty);
+            let expected_h_pa = sl.base + 0x0010_0000u64;
+            // Verify emitted PB words AND persistent scanner registers match exact host PA:
+            assert_eq!(pb1[5], u32::try_from(expected_h_pa >> 32).unwrap_or(0));
+            assert_eq!(pb1[6], u32::try_from(expected_h_pa & 0xffff_ffffu64).unwrap_or(0));
+            assert_eq!(st_dom.regs.out_hi, pb1[5]);
+            assert_eq!(st_dom.regs.out_lo, pb1[6]);
+            assert_ne!(st_dom.regs.addr_domain_flags & (CE_ADDR_DOM_OUT_HI_RELOC | CE_ADDR_DOM_OUT_LO_RELOC), 0);
+
+            // PB 2 (across PB boundary, persisting st_dom.regs): virtual DST launch
+            // reusing relocated OFFSET_OUT (or rewriting only LO) MUST REJECT!
+            let mut st_dom2 = CeBatchState::new(st_dom.regs, true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_dom2.is_shadowed = true;
+            let mut pb2_bad = [
+                inc_hdr(4, 0x040c, 1), 0x0000_1000, // only OUT_LO written, OUT_HI still relocated!
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 7) | (1u32 << 8) | 2u32, // virtual DST launch
+            ];
+            assert!(!ce_scan_pb_v1(&mut st_dom2, &mut ops, &mut pb2_bad).ok);
+            assert_eq!(st_dom2.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+            // PB 2b: writing a fresh (OUT_HI, OUT_LO) pair clears the domain flag & SUCCEEDS!
+            let mut st_dom3 = CeBatchState::new(st_dom.regs, true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_dom3.is_shadowed = true;
+            let mut pb2_ok = [
+                inc_hdr(4, 0x0408, 2), 0x0000_0002, 0x0000_1000,
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 7) | (1u32 << 8) | 2u32,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_dom3, &mut ops, &mut pb2_ok).ok);
+            assert_eq!(st_dom3.regs.addr_domain_flags, 0);
+        }
+
+        // 15. Immediate launch ends earlier address-setter rewrite eligibility so a
+        //     subsequent physical launch cannot rewrite a pre-immediate setter in place!
+        {
+            let mut st_im = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_im.is_shadowed = true;
+            let immd_launch = (4u32 << 29) | (((1u32 << 7) | (1u32 << 8) | 2u32) << 16) | (4u32 << 13) | (0x0300u32 >> 2);
+            let mut pb_im = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000,
+                0x0000_0000, 0x0010_0000,
+                64, 64, 64, 1,
+                immd_launch, // immediate virtual launch consumes earlier setters!
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 13) | (1u32 << 7) | (1u32 << 8) | 2u32, // phys DST without fresh setters -> MUST REJECT!
+            ];
+            assert!(!ce_scan_pb_v1(&mut st_im, &mut ops, &mut pb_im).ok);
+            assert_eq!(st_im.fail_reason, CeFailReason::PhysDstBlocked);
+            // Verify earlier OUT_HI/OUT_LO setters were NEVER rewritten in place!
+            assert_eq!(pb_im[3], 0x0000_0000);
+            assert_eq!(pb_im[4], 0x0010_0000);
+        }
     }
 }

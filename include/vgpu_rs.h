@@ -37,6 +37,7 @@ extern "C" {
 #define VGPU_ERR_DENIED         (-13)  /* -EACCES */
 #define VGPU_ERR_QUARANTINE     (-131) /* -ENOTRECOVERABLE */
 #define VGPU_ERR_AGAIN          (-11)  /* -EAGAIN */
+#define VGPU_ERR_PRE_SUBMIT_CANCELED (-125) /* -ECANCELED: canceled strictly before firmware submission */
 
 /* -------------------------------------------------------------------------
  * Policy & enum constants
@@ -1015,7 +1016,8 @@ uint8_t  vgpu_vas_mirror_node_level_v1(uint64_t va, uint8_t geom_level);
 struct vgpu_ce_chan_regs {
     uint32_t carry_non_ce_skip;
     uint8_t  subch_mask;
-    uint8_t  _pad[3];
+    uint8_t  addr_domain_flags; /* bit0:in_hi, bit1:in_lo, bit2:out_hi, bit3:out_lo relocated */
+    uint8_t  _pad[2];
     uint32_t src_pm;
     uint32_t dst_pm;
     uint32_t in_hi;

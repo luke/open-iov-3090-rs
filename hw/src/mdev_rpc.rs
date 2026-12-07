@@ -599,6 +599,31 @@ fn handle_alloc_memory<O: RpcMedOps>(
     }
 }
 
+/// Post a consistent local RPC rejection reply copied from the guest `req`,
+/// stamping BOTH the outer RPC result AND the inner RM status field
+/// (`offset 16` for `GSP_RM_ALLOC`, `offset 12` for `GSP_RM_CONTROL`) so guest
+/// drivers never mistake an error reply for `NV_OK` (Astra PR #4 Round-3).
+fn post_rpc_reject<O: RpcMedOps>(
+    ops: &mut O,
+    fn_num: u32,
+    status: u32,
+    rpc_seq: u32,
+    req: &[u8],
+    rsp: &mut [u8],
+    inner_status_off: usize,
+) {
+    let rej_len = req.len().min(rsp.len());
+    if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+        copy_bytes(dst, src);
+        if dst.len() >= inner_status_off.saturating_add(4) {
+            let _ = wr_u32(dst, inner_status_off, status);
+        }
+        ops.post_reply(fn_num, status, rpc_seq, dst);
+    } else {
+        ops.post_reply(fn_num, status, rpc_seq, req);
+    }
+}
+
 fn handle_rm_alloc<O: RpcMedOps>(
     cfg: &RpcVmCfg,
     ops: &mut O,
@@ -638,18 +663,8 @@ fn handle_rm_alloc<O: RpcMedOps>(
     if kind == AllocClassKind::DeniedChannel {
         // Explicitly deny unsupported GPFIFO channel classes (e.g. 0xc76f/0xc86f)
         // before any descriptor translation, shadow prep, or firmware submission
-        // (Astra PR #4 Round-2 #7). Stamp inner params->status too so guest RM
-        // never misinterprets an error reply as NV_OK.
-        let rej_len = req.len().min(rsp.len());
-        if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
-            copy_bytes(dst, src);
-            if dst.len() >= 20 {
-                let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
-            }
-            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
-        } else {
-            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
-        }
+        // (Astra PR #4 Round-2 #7).
+        post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
         return;
     }
 
@@ -706,16 +721,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
         // under a shadowed channel parent can NEVER bypass the guard or reach
         // firmware (Astra PR #4 Round-2 #7).
         if ops.is_shadowed_chan(hc, hp) && !shadow_chan_child_allowed(hcls) {
-            let rej_len = req.len().min(rsp.len());
-            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
-                copy_bytes(dst, src);
-                if dst.len() >= 20 {
-                    let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
-                }
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
-            } else {
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
-            }
+            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         }
 
@@ -845,7 +851,15 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     }
                     if shadow_hdl == 0 {
                         // Fail-closed: never allow an unshadowed physical-CE channel.
-                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        post_rpc_reject(
+                            ops,
+                            RPC_FN_GSP_RM_ALLOC,
+                            NV_ERR_GENERIC,
+                            rpc_seq,
+                            req,
+                            rsp,
+                            16,
+                        );
                         return;
                     }
                     let priv_dec = enforce_chan_alloc_flags(remapped_cflags, true);
@@ -972,32 +986,14 @@ fn handle_rm_alloc<O: RpcMedOps>(
                 // free shadow storage cleanly with ZERO ambiguity/PF escalation.
                 ops.alloc_chan_abort_shadow(shadow_hdl, true);
             }
-            let rej_len = req.len().min(rsp.len());
-            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
-                copy_bytes(dst, src);
-                if dst.len() >= 20 {
-                    let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
-                }
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
-            } else {
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
-            }
+            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         }
         RpcRawResult::SubmittedUnknown => {
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, false);
             }
-            let rej_len = req.len().min(rsp.len());
-            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
-                copy_bytes(dst, src);
-                if dst.len() >= 20 {
-                    let _ = wr_u32(dst, 16, NV_ERR_GENERIC);
-                }
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, dst);
-            } else {
-                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
-            }
+            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         }
     };
@@ -1039,7 +1035,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, false);
             }
-            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         };
         if inner_status != 0 {
@@ -1062,7 +1058,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
             if shadow_hdl != 0 {
                 ops.alloc_chan_abort_shadow(shadow_hdl, false);
             }
-            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         }
     }
@@ -1295,37 +1291,29 @@ fn handle_rm_control<O: RpcMedOps>(
 
     // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
     if cmd == 0x90f1_0106 {
+        const GA102_VA_LIMIT: u64 = 1u64 << 49;
         let (Some(va_lo), Some(va_hi), Some(num)) = (
             rd_u64(tx_slice, 24 + 16),
             rd_u64(tx_slice, 24 + 24),
             rd_u32(tx_slice, 24 + 32),
         ) else {
-            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         };
-        let va_span = if va_hi >= va_lo {
+        let va_span = if va_lo < GA102_VA_LIMIT && va_hi < GA102_VA_LIMIT && va_hi >= va_lo {
             va_hi.saturating_sub(va_lo).saturating_add(1u64)
         } else {
             0u64
         };
-        // Reject reservations targeting the host-only shadow VA hole (Astra PR #4 R2 #8).
+        // Reject out-of-49-bit-domain or shadow-hole reservations (Astra PR #4 R2/R3 #8).
         if va_span == 0u64 || va_overlaps_shadow_hole(va_lo, va_span) {
-            let rej_len = req.len().min(rsp.len());
-            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
-                copy_bytes(dst, src);
-                if dst.len() >= 16 {
-                    let _ = wr_u32(dst, 12, NV_ERR_GENERIC);
-                }
-                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, dst);
-            } else {
-                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
-            }
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
         let num_u = usize::try_from(num).unwrap_or(usize::MAX);
         let need = num_u.saturating_mul(24).saturating_add(64);
         if num_u > 6 || need > tx_slice.len() {
-            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
         let mut lvls = [VasReserveLevel::default(); 6];
@@ -3347,6 +3335,28 @@ mod tests {
             assert_eq!(ops6.raw_calls, 0, "over-capacity desc @{desc_off} must issue ZERO firmware calls");
             assert_eq!(ops6.abort_calls, 1);
             assert!(ops6.last_abort_def_rej);
+        }
+
+        // 7. COPY_SERVER_RESERVED_PDES (0x90f1_0106) rejects BOTH shadow-hole overlaps AND
+        //    any endpoint >= (1 << 49) (GA102 49-bit VA domain, Astra PR #4 R3 #8) with
+        //    ZERO firmware calls and stamped inner status!
+        for &(va_lo, va_hi) in &[
+            (0x00ff_e000_0000u64, 0x00ff_e01f_ffffu64), // directly inside shadow hole
+            (1u64 << 49, (1u64 << 49) + 0x1000u64),     // >= 49-bit VA domain (masks to PD3[0]!)
+            (0x0001_0000_0000u64, 1u64 << 49),          // hi endpoint >= 49-bit VA domain
+        ] {
+            let mut ctrl_req = [0u8; 256];
+            let _ = wr_u32(&mut ctrl_req, 0, 0x1001);
+            let _ = wr_u32(&mut ctrl_req, 4, 0x2001);
+            let _ = wr_u32(&mut ctrl_req, 8, 0x90f1_0106);
+            let _ = wr_u32(&mut ctrl_req, 16, 184);
+            let _ = wr_u64(&mut ctrl_req, 24 + 16, va_lo);
+            let _ = wr_u64(&mut ctrl_req, 24 + 24, va_hi);
+            let _ = wr_u32(&mut ctrl_req, 24 + 32, 1);
+            let mut ops7 = ShOps::base();
+            mdev_handle_rpc_v1(&cfg, &mut ops7, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &ctrl_req, &mut tx, &mut rsp);
+            assert_eq!(ops7.replied_res, NV_ERR_GENERIC, "0x90f1_0106 [{va_lo:#x}..{va_hi:#x}] must reject");
+            assert_eq!(ops7.raw_calls, 0);
         }
     }
 }

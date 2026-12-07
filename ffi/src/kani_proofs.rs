@@ -1491,7 +1491,8 @@ fn prove_ce_batch_finish_ffi_contract() {
     let regs = VgpuCeChanRegsC {
         carry_non_ce_skip: 0,
         subch_mask: 0x10,
-        pad: [0; 3],
+        addr_domain_flags: 0,
+        pad: [0; 2],
         src_pm: 1,
         dst_pm: 0,
         in_hi: 0,

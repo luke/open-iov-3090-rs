@@ -28,7 +28,8 @@ use crate::{VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_IN
 pub struct VgpuCeChanRegsC {
     pub carry_non_ce_skip: u32,
     pub subch_mask: u8,
-    pub pad: [u8; 3],
+    pub addr_domain_flags: u8,
+    pub pad: [u8; 2],
     pub src_pm: u32,
     pub dst_pm: u32,
     pub in_hi: u32,
@@ -71,6 +72,7 @@ impl From<VgpuCeChanRegsC> for CeChanRegs {
         Self {
             carry_non_ce_skip: c.carry_non_ce_skip,
             subch_mask: c.subch_mask,
+            addr_domain_flags: c.addr_domain_flags,
             src_pm: c.src_pm,
             dst_pm: c.dst_pm,
             in_hi: c.in_hi,
@@ -115,7 +117,8 @@ impl From<CeChanRegs> for VgpuCeChanRegsC {
         Self {
             carry_non_ce_skip: r.carry_non_ce_skip,
             subch_mask: r.subch_mask,
-            pad: [0; 3],
+            addr_domain_flags: r.addr_domain_flags,
+            pad: [0; 2],
             src_pm: r.src_pm,
             dst_pm: r.dst_pm,
             in_hi: r.in_hi,

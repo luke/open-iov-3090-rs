@@ -327,8 +327,9 @@ impl RpcMedOps for CRpcOps {
         };
         if rc == 0 {
             RpcRawResult::Replied(res, rlen)
-        } else if rc == -16 {
-            // -EBUSY: C host_raw_rpc aborted before submitting to firmware.
+        } else if rc == crate::VGPU_ERR_PRE_SUBMIT_CANCELED {
+            // Dedicated pre-submit cancellation code (-ECANCELED): C host_raw_rpc
+            // aborted strictly before submitting to firmware.
             RpcRawResult::NeverSubmitted
         } else {
             RpcRawResult::SubmittedUnknown

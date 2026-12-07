@@ -54,6 +54,9 @@ fi
 echo "    verified ${count}/${count} TCB_SYMS exports exist in ffi/src/*.rs"
 if [ "$(uname -s)" = "Linux" ] && [ "$(uname -m)" = "x86_64" ]; then
   make -C kmod rust-obj-check
+  if [ -f kmod/vgpu_rs.ko ]; then
+    make -C kmod elf-audit
+  fi
 elif [ "$STRICT_VERIFY" = "1" ]; then
-  echo "    (Linux x86_64 target-link rust-obj-check runs on build host via 'make -C kmod rust-obj-check')"
+  echo "    (Linux x86_64 target-link rust-obj-check & elf-audit run on build host via 'make -C kmod rust-obj-check elf-audit')"
 fi

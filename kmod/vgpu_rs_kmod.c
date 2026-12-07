@@ -33,6 +33,7 @@
 
 #include <linux/unaligned.h>
 #include "vgpu_rs_kmod.h"
+#include "vgpu_rs_fault_test.h"
 
 static char *bdf = "";
 module_param(bdf, charp, 0444);
@@ -1999,11 +2000,13 @@ static int __init vgpu_rs_init(void)
 	}
 
 	g_dev = d;
+	(void)vgpu_fault_test_init();
 	return 0;
 }
 
 static void __exit vgpu_rs_exit(void)
 {
+	vgpu_fault_test_exit();
 	cleanup_dev(g_dev);
 	g_dev = NULL;
 	pr_info("vgpu_rs: unloaded cleanly\n");

@@ -218,10 +218,40 @@ rust-obj-check-negatives:
 	echo "=== panic-never negative controls PASS (3/3: missing root, strong panic, weak undef) ==="
 
 modules:
+	rm -f vgpu_rs_kmod.o vgpu_rs_mdev.o vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+fault-test-modules:
+	rm -f vgpu_rs_kmod.o vgpu_rs_mdev.o vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
+	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_FAULT_TEST=1 modules
+
+elf-audit:
+	@test -f vgpu_rs.ko || { echo "ERROR: vgpu_rs.ko missing; run 'make modules' first" >&2; exit 1; }
+	@if readelf -sW vgpu_rs.ko | grep -Eiq 'vgpu_fault_|fault_test|fault_inject'; then \
+		echo "ELF AUDIT FAIL: fault-injection symbol found in production vgpu_rs.ko!" >&2; \
+		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_fault_|fault_test|fault_inject' >&2; \
+		exit 1; \
+	fi
+	@if readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Eiq 'fault_test|fault_inject|vgpu_fault|\<fault\>'; then \
+		echo "ELF AUDIT FAIL: fault parameter/modinfo found in production vgpu_rs.ko!" >&2; \
+		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>' >&2; \
+		exit 1; \
+	fi
+	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close'; then \
+		echo "ELF AUDIT FAIL: fault-injection string found in production vgpu_rs.ko .rodata!" >&2; \
+		exit 1; \
+	fi
+	@echo "=== ELF AUDIT PASS: production vgpu_rs.ko has 0 fault symbols, 0 fault params, 0 fault .rodata strings ==="
+	@if [ -f vgpu_rs_fault_test.ko ]; then \
+		if ! readelf -sW vgpu_rs_fault_test.ko | grep -q 'vgpu_fault_test_init'; then \
+			echo "ELF AUDIT FAIL: positive control failed (vgpu_fault_test_init missing in vgpu_rs_fault_test.ko)!" >&2; \
+			exit 1; \
+		fi; \
+		echo "=== ELF AUDIT POSITIVE CONTROL PASS: vgpu_rs_fault_test.ko contains vgpu_fault_test_init ==="; \
+	fi
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
-	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd
+	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd vgpu_rs_fault_test.ko
 
-.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules clean
+.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules elf-audit clean

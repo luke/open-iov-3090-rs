@@ -39,6 +39,7 @@
 
 #include "vgpu_rs_kmod.h"
 #include "vgpu_rs_ce_shadow.h"
+#include "vgpu_rs_fault_test.h"
 
 #define VGPU_MDEV_BAR0_SIZE             (16ULL << 20)
 #define VGPU_MDEV_BAR1_SIZE             (256ULL << 20) /* full 256 MiB PCI BAR1 required by Windows WDDM */
@@ -3842,6 +3843,7 @@ static u32 mdev_reap_shadow_chan_locked(struct vgpu_rs_mdev *m,
 	if (vgpu_ce_shadow_reap(ch->shadow, m->generation, ch->submit.incarnation, &ret) != VGPU_OK)
 		return 0u;
 	if (ret.retired_count > 0u) {
+		vgpu_fault_note_toctou_completed(m->vm_id, vgpu_ce_shadow_read_completed_seq(ch->shadow));
 		uaddr = ch->userd_active ? ch->userd_active : ch->userd_base;
 		if (uaddr)
 			(void)mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys,
@@ -4353,6 +4355,20 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			return;
 		}
 
+		/* Test-only post-seal TOCTOU probe: poison the GUEST's original PB with
+		 * NVC56F_ILLEGAL (method 0x0004) AFTER host shadow_pb is sealed and BEFORE
+		 * ringing hardware. If hardware ever re-fetched guest memory, GA102 would
+		 * immediately fault with ILLEGAL_METHOD; instead it runs only shadow_pb! */
+		if (snap_cnt > 0u && sc->snap_gpes[0].dw >= 2u &&
+		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_POST_SEAL_TOCTOU)) {
+			u32 poison[2] = { 0x20010001u, 0xdeadbeefu }; /* NVC56F_ILLEGAL */
+			if (mdev_ce_rw_va(m, ch, sc->snap_gpes[0].pb_va, poison, sizeof(poison), true) == 0) {
+				dma_wmb();
+				vgpu_fault_note_toctou_mutated(m->vm_id, this_seq);
+				wait_trusted = true;
+			}
+		}
+
 		if (!list_empty(&staged_pres)) {
 			sum.batch_pre_copied = 1u;
 			sum.batch_unapplied_pt = 1u;
@@ -4365,14 +4381,15 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 		tk.vm_quarantined = 0u;
 		wait_ci = ci;
 		wait_incarnation = ch->submit.incarnation;
-		wait_trusted = (sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u);
+		wait_trusted = wait_trusted || (sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u);
 		wait_unapplied_pt = (sum.batch_unapplied_pt != 0u ||
 				     (sum.batch_touched_pt != 0u && !sum.batch_pre_copied));
 
 		if (sum.batch_pre_copied ||
 		    m->mmu_flush_pending ||
 		    m->ce_reconcile_pending != 0u ||
-		    ch->submit.mirror_epoch < m->mirror_epoch) {
+		    ch->submit.mirror_epoch < m->mirror_epoch ||
+		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
 			need_pre_sync = true;
 			pre_dma_gen = m->dma_unmap_gen;
 			ch->pending_submit_seq = this_seq;
@@ -4422,6 +4439,8 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 			pre_rc = mdev_sync_all_vas(m);
 
 			mutex_lock(&m->chan_lock);
+			if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP))
+				m->dma_unmap_gen++;
 			if (wait_ci < ARRAY_SIZE(m->chans)) {
 				struct vgpu_guest_chan *pch = &m->chans[wait_ci];
 				bool owns = (pch->active && pch->shadow &&
@@ -4614,6 +4633,11 @@ static bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 	kfree(snap);
 	if (root_ambig || (had_untracked && !freed_any_root))
 		all_ok = false;
+	if (all_ok && vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_ROOT_FREE_FAIL)) {
+		/* Real roots were already freed on firmware; withhold confirmation to
+		 * exercise VM-local isolation -> PF-stop escalation cleanly. */
+		all_ok = false;
+	}
 	if (all_ok) {
 		mutex_lock(&m->chan_lock);
 		m->root_client_count = 0;
@@ -5412,6 +5436,8 @@ static int32_t mdev_rpc_alloc_chan_prep_shadow_cb(void *vctx,
 
 	if (!m || !d || !d->pdev || !out_prep)
 		return VGPU_ERR_INVAL;
+	if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SHADOW_EXHAUST))
+		return VGPU_ERR_BUF_TOO_SMALL;
 
 	if (guest_inst_base) {
 		init_inst = kmalloc(PAGE_SIZE, GFP_KERNEL);
@@ -8385,6 +8411,8 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m)
 	flush_ok = (!READ_ONCE(d->pf_fatal_reset) &&
 		    READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING &&
 		    mdev_flush_phys_mmu(d) == 0);
+	if (flush_ok && vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_MMU_FLUSH_FAIL))
+		flush_ok = false;
 	spin_lock_irqsave(&m->bar1_sync_lock, bflags);
 	(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
 	spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
@@ -8477,6 +8505,8 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 		return VGPU_VM_ISO_PF_STOP_ACTIVE;
 	if (!revoked_ok)
 		return VGPU_VM_ISO_NEED_PF_STOP;
+	if (vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_PF_STOP_SUPPRESS))
+		return VGPU_VM_ISO_NEED_PF_STOP;
 
 	pr_info("vgpu_rs[vm%u]: isolated quarantined VM locally (siblings unaffected) before DMA release\n",
 		m->vm_id);
@@ -8501,6 +8531,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	bool has_residual;
 	bool allow_dma_release;
 	bool owner_ok = true;
+	u64 discharged_pins = 0ULL;
 
 	if (!d)
 		return;
@@ -8522,8 +8553,18 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	iso_res = mdev_isolate_vm_local(m);
 	if (iso_res == VGPU_VM_ISO_ISOLATED) {
 		allow_dma_release = true;
+		vgpu_fault_note_iso_outcome(m->vm_id, true, false, false);
 	} else {
+		bool suppressed = false;
 		allow_dma_release = mdev_wait_or_run_pf_stop(d);
+		if (allow_dma_release &&
+		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_PF_STOP_SUPPRESS)) {
+			/* Real PF emergency stop ALREADY executed on hardware; suppress its
+			 * confirmation to test persistent quarantine retention + VFIO pin discharge. */
+			allow_dma_release = false;
+			suppressed = true;
+		}
+		vgpu_fault_note_iso_outcome(m->vm_id, false, true, suppressed);
 		if (!allow_dma_release) {
 			owner_ok = mdev_quarantine_ensure_owner(d);
 			WARN_ON_ONCE(!owner_ok);
@@ -8596,6 +8637,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 			kfree(pe);
 		} else {
 			vfio_unpin_pages(&m->vdev, pe->iova, 1);
+			discharged_pins++;
 			if (owner_ok)
 				mdev_quarantine_pin_entry(pe);
 		}
@@ -8616,6 +8658,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 			while (off < re->npages) {
 				u32 step = min_t(u32, re->npages - off, 512u);
 				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				discharged_pins += step;
 				off += step;
 			}
 			kfree(re->pages);
@@ -8624,6 +8667,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 			while (off < re->npages) {
 				u32 step = min_t(u32, re->npages - off, 512u);
 				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+				discharged_pins += step;
 				off += step;
 			}
 			if (owner_ok)
@@ -8646,6 +8690,8 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	}
 	m->contig_buf_count = 0;
 	mdev_dispose_all_shadows_locked(m, allow_dma_release, owner_ok);
+	if (!allow_dma_release)
+		vgpu_fault_note_quarantine_stats(vgpu_ce_shadow_quarantined_bytes(), discharged_pins);
 
 	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->pt_lock);
@@ -8660,6 +8706,16 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 		if (m->gsp_thread) {
 			kthread_stop(m->gsp_thread);
 			m->gsp_thread = NULL;
+		}
+		if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_FORCE_QUARANTINE_CLOSE) ||
+		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_ROOT_FREE_FAIL) ||
+		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_MMU_FLUSH_FAIL) ||
+		    vgpu_fault_peek(m->vm_id, m->generation, VGPU_FAULT_PF_STOP_SUPPRESS)) {
+			mutex_lock(&m->chan_lock);
+			if (m->rel_fsm)
+				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+			m->teardown_quarantined = true;
+			mutex_unlock(&m->chan_lock);
 		}
 		mdev_quiesce_and_unpin(m, false);
 		mdev_finalize_quarantined_close(m);
@@ -10634,6 +10690,9 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		if (scrub_started) {
 			ktime_t t0 = ktime_get();
 			zrc = vgpu_rs_phys_vram_zero(d, m->slice.base, m->slice.size);
+			if (zrc == 0 &&
+			    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SCRUB_READBACK_FAIL))
+				zrc = -EIO;
 			mutex_lock(&d->heap_lock);
 			vgpu_fbheap_scrub_done(d->fbheap, &t, fence,
 					       zrc == 0 ? 1 : 0,
@@ -10664,6 +10723,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		bool reusable = !m->teardown_quarantined &&
 				(!m->rel_fsm || vgpu_release_is_reusable(m->rel_fsm) == 1u);
 		mutex_unlock(&m->chan_lock);
+		vgpu_fault_note_vm_reusable(m->vm_id, reusable);
 		if (reusable) {
 			mutex_lock(&d->mdev_lock);
 			if (m->vm_id >= 1u && m->vm_id <= VGPU_MDEV_MAX_VMS)
@@ -10706,6 +10766,75 @@ static struct mdev_driver vgpu_rs_mdev_driver = {
 	},
 };
 
+#ifdef VGPU_FAULT_TEST
+static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
+{
+	struct vgpu_rs_dev *d = ctx;
+	LIST_HEAD(pins);
+	LIST_HEAD(runs);
+	LIST_HEAD(pts);
+	LIST_HEAD(contigs);
+	struct vgpu_pin_entry *pe, *pe_tmp;
+	struct vgpu_run_entry *re, *re_tmp;
+	struct vgpu_pt_node *pt, *pt_tmp;
+	struct vgpu_contig_entry *ce, *ce_tmp;
+	struct pci_dev *qpdev = NULL;
+	bool put_mod = false;
+	unsigned long flags;
+
+	if (!d || READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_CONFIRMED)
+		return -EBUSY;
+
+	spin_lock_irqsave(&g_dma_quarantine_lock, flags);
+	list_splice_init(&g_dma_quarantined_pins, &pins);
+	list_splice_init(&g_dma_quarantined_runs, &runs);
+	list_splice_init(&g_dma_quarantined_pts, &pts);
+	list_splice_init(&g_dma_quarantined_contigs, &contigs);
+	qpdev = g_dma_quarantine_pdev;
+	g_dma_quarantine_pdev = NULL;
+	put_mod = g_dma_quarantine_mod_pinned;
+	g_dma_quarantine_mod_pinned = false;
+	spin_unlock_irqrestore(&g_dma_quarantine_lock, flags);
+
+	vgpu_ce_shadow_test_reclaim_quarantined();
+
+	list_for_each_entry_safe(pt, pt_tmp, &pts, lnode) {
+		list_del(&pt->lnode);
+		if (pt->cpu)
+			dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
+		kfree(pt->gcopy);
+		kfree(pt);
+	}
+	list_for_each_entry_safe(pe, pe_tmp, &pins, lnode) {
+		list_del(&pe->lnode);
+		dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+		mdev_release_drv_dma_pin(pe->page);
+		kfree(pe);
+	}
+	list_for_each_entry_safe(re, re_tmp, &runs, lnode) {
+		list_del(&re->lnode);
+		dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+		sg_free_table(&re->sgt);
+		if (re->pages && re->npages > 0u)
+			unpin_user_pages(re->pages, re->npages);
+		kfree(re->pages);
+		kfree(re);
+	}
+	list_for_each_entry_safe(ce, ce_tmp, &contigs, lnode) {
+		list_del(&ce->lnode);
+		if (ce->cpu)
+			dma_free_coherent(&d->pdev->dev, ce->size, ce->cpu, ce->dma);
+		kfree(ce);
+	}
+	if (qpdev)
+		pci_dev_put(qpdev);
+	if (put_mod)
+		module_put(THIS_MODULE);
+	pr_info("vgpu_rs_fault_test: reclaimed confirmed-stopped suppressed quarantine for clean test unload\n");
+	return 0;
+}
+#endif
+
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 {
 	int rc;
@@ -10746,6 +10875,9 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		return rc;
 	}
 	d->mdev_parent_registered = true;
+#ifdef VGPU_FAULT_TEST
+	vgpu_fault_test_set_reclaim_cb(mdev_test_reclaim_suppressed_quarantine, d);
+#endif
 	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: 1g x20, 2g x10, 4g x5, 8g x2; max %u VMs)\n",
 		pci_name(d->pdev), VGPU_MDEV_MAX_VMS);
 	return 0;
@@ -10755,6 +10887,7 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
+	vgpu_fault_test_set_reclaim_cb(NULL, NULL);
 	/* Unregister mdev parent & driver FIRST so all mdev users drain.
 	 * Golden DMA disposal is deferred to vgpu_rs_mdev_release_golden() AFTER
 	 * run_teardown_if_needed() confirms WPR2_HI==0 & GSP halt (Astra R4 #11). */

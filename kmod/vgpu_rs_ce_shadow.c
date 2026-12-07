@@ -269,6 +269,25 @@ void vgpu_ce_shadow_quarantine_handoff(struct vgpu_ce_shadow_chan *sc)
 	spin_unlock_irqrestore(&g_shadow_quarantine_lock, flags);
 }
 
+#ifdef VGPU_FAULT_TEST
+void vgpu_ce_shadow_test_reclaim_quarantined(void)
+{
+	LIST_HEAD(tmp);
+	struct vgpu_ce_shadow_chan *sc, *sc_tmp;
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_shadow_quarantine_lock, flags);
+	list_splice_init(&g_shadow_quarantined_list, &tmp);
+	g_shadow_quarantined_bytes = 0;
+	spin_unlock_irqrestore(&g_shadow_quarantine_lock, flags);
+
+	list_for_each_entry_safe(sc, sc_tmp, &tmp, lnode) {
+		list_del_init(&sc->lnode);
+		vgpu_ce_shadow_free_isolated(sc);
+	}
+}
+#endif
+
 int vgpu_ce_shadow_pb_copy_in(struct vgpu_ce_shadow_chan *sc,
 			      u32 start_dw, const u32 *src, u32 dw)
 {

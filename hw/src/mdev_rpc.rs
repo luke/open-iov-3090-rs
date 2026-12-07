@@ -1267,6 +1267,7 @@ fn handle_rm_control<O: RpcMedOps>(
     let _ = wr_u32(tx_slice, 4, host_ho);
 
     let mut saved_vas = [VasReserveLevel::default(); 6];
+    let mut saved_vas_sz = [0u64; 6];
     let mut saved_vas_cnt: usize = 0;
 
     let mut saved_p_hc: u32 = 0;
@@ -1292,7 +1293,9 @@ fn handle_rm_control<O: RpcMedOps>(
     // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
     if cmd == 0x90f1_0106 {
         const GA102_VA_LIMIT: u64 = 1u64 << 49;
-        let (Some(va_lo), Some(va_hi), Some(num)) = (
+        const HOST_PT_ALLOC_BYTES: u64 = 4096u64;
+        let (Some(page_size), Some(va_lo), Some(va_hi), Some(num)) = (
+            rd_u64(tx_slice, 24 + 8),
             rd_u64(tx_slice, 24 + 16),
             rd_u64(tx_slice, 24 + 24),
             rd_u32(tx_slice, 24 + 32),
@@ -1305,35 +1308,64 @@ fn handle_rm_control<O: RpcMedOps>(
         } else {
             0u64
         };
-        // Reject out-of-49-bit-domain or shadow-hole reservations (Astra PR #4 R2/R3 #8).
-        if va_span == 0u64 || va_overlaps_shadow_hole(va_lo, va_span) {
+        let page_mask = page_size.saturating_sub(1u64);
+        let page_sz_ok = page_size >= 4096u64
+            && page_size.is_power_of_two()
+            && (va_lo & page_mask) == 0u64
+            && (va_span & page_mask) == 0u64;
+        // Reject out-of-49-bit-domain, unaligned, or shadow-hole reservations (Astra PR #4 R2/R3/R5).
+        if va_span == 0u64 || !page_sz_ok || va_overlaps_shadow_hole(va_lo, va_span) {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
         let num_u = usize::try_from(num).unwrap_or(usize::MAX);
         let need = num_u.saturating_mul(24).saturating_add(64);
-        if num_u > 6 || need > tx_slice.len() {
+        if num_u == 0 || num_u > 4 || need > tx_slice.len() {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
-        let mut lvls = [VasReserveLevel::default(); 6];
+        let mut lvls = [VasReserveLevel::default(); 4];
+        let mut prev_ps: u8 = 0;
         let mut k = 0usize;
         while k < num_u {
             let off = 64usize.saturating_add(k.saturating_mul(24));
-            let (Some(gpa), Some(ap), Some(&ps)) = (
+            let (Some(gpa), Some(sz), Some(ap), Some(&ps)) = (
                 rd_u64(tx_slice, off),
+                rd_u64(tx_slice, off.saturating_add(8)),
                 rd_u32(tx_slice, off.saturating_add(16)),
                 tx_slice.get(off.saturating_add(20)),
             ) else {
-                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
                 return;
             };
+            // Validate full-width 32-bit aperture, strictly adjacent GA102 GMMU v2
+            // directory levels (47->38->29->21), non-zero aligned PA, and byte size
+            // bounded by the 4 KiB host mirror node allocation BEFORE calling C
+            // (Astra PR #4 Round-5 #4).
+            let ps_ok = matches!(ps, 47u8 | 38u8 | 29u8 | 21u8);
+            let adj_ok = if k == 0 {
+                true
+            } else {
+                matches!((prev_ps, ps), (47u8, 38u8) | (38u8, 29u8) | (29u8, 21u8))
+            };
+            let ap_ok = matches!(ap, 1u32 | 4u32 | 5u32);
+            let align_mask = if ps == 47u8 { 0x1fu64 } else { 0xfffu64 };
+            let pa_ok = gpa != 0u64 && (gpa & align_mask) == 0u64;
+            let sz_ok = (32u64..=HOST_PT_ALLOC_BYTES).contains(&sz) && (sz & 0x1fu64) == 0u64;
+            if !ps_ok || !adj_ok || !ap_ok || !pa_ok || !sz_ok {
+                post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
+                return;
+            }
+            prev_ps = ps;
             if let Some(s) = saved_vas.get_mut(k) {
                 *s = VasReserveLevel {
                     pa: gpa,
                     ap,
                     page_shift: ps,
                 };
+            }
+            if let Some(ss) = saved_vas_sz.get_mut(k) {
+                *ss = sz;
             }
             if let Some(l) = lvls.get_mut(k) {
                 *l = VasReserveLevel {
@@ -1357,7 +1389,13 @@ fn handle_rm_control<O: RpcMedOps>(
         while k < num_u {
             let off = 64usize.saturating_add(k.saturating_mul(24));
             if let Some(l) = lvl_slice.get(k) {
+                let host_sz = saved_vas_sz
+                    .get(k)
+                    .copied()
+                    .unwrap_or(HOST_PT_ALLOC_BYTES)
+                    .min(HOST_PT_ALLOC_BYTES);
                 let _ = wr_u64(tx_slice, off, l.pa);
+                let _ = wr_u64(tx_slice, off.saturating_add(8), host_sz);
                 let _ = wr_u32(tx_slice, off.saturating_add(16), l.ap);
             }
             k = k.saturating_add(1);
@@ -1873,6 +1911,9 @@ fn handle_rm_control<O: RpcMedOps>(
             let off = 64usize.saturating_add(k.saturating_mul(24));
             if let Some(sv) = saved_vas.get(k) {
                 let _ = wr_u64(rsp_slice, off, sv.pa);
+                if let Some(&ss) = saved_vas_sz.get(k) {
+                    let _ = wr_u64(rsp_slice, off.saturating_add(8), ss);
+                }
                 let _ = wr_u32(rsp_slice, off.saturating_add(16), sv.ap);
             }
             k = k.saturating_add(1);
@@ -3089,6 +3130,8 @@ mod tests {
             inner_st: u32,
             rsp_len: usize,
             shadow_chan_ho: u32,
+            vas_cb_calls: u32,
+            vas_cb_ok: bool,
         }
         impl ShOps {
             fn base() -> Self {
@@ -3111,6 +3154,8 @@ mod tests {
                     inner_st: 0,
                     rsp_len: 328,
                     shadow_chan_ho: 0x3002,
+                    vas_cb_calls: 0,
+                    vas_cb_ok: false,
                 }
             }
         }
@@ -3198,7 +3243,18 @@ mod tests {
             fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::FailBusy }
             fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
-            fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+            fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, lvls: &mut [VasReserveLevel]) -> bool {
+                self.vas_cb_calls += 1;
+                if !self.vas_cb_ok {
+                    return false;
+                }
+                for (idx, l) in lvls.iter_mut().enumerate() {
+                    let idx_u64 = u64::try_from(idx).unwrap_or(0);
+                    l.pa = 0x9000_0000u64.saturating_add(idx_u64.saturating_mul(0x1000u64));
+                    l.ap = 4;
+                }
+                true
+            }
             fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
             fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
             fn ctrl_golden_promote_abort(&mut self, _: bool) {}
@@ -3338,27 +3394,79 @@ mod tests {
             assert!(ops6.last_abort_def_rej);
         }
 
-        // 7. COPY_SERVER_RESERVED_PDES (0x90f1_0106) rejects BOTH shadow-hole overlaps AND
-        //    any endpoint >= (1 << 49) (GA102 49-bit VA domain, Astra PR #4 R3 #8) with
-        //    ZERO firmware calls and stamped inner status!
-        for &(va_lo, va_hi) in &[
-            (0x00ff_e000_0000u64, 0x00ff_e01f_ffffu64), // directly inside shadow hole
-            (1u64 << 49, (1u64 << 49) + 0x1000u64),     // >= 49-bit VA domain (masks to PD3[0]!)
-            (0x0001_0000_0000u64, 1u64 << 49),          // hi endpoint >= 49-bit VA domain
-        ] {
-            let mut ctrl_req = [0u8; 256];
-            let _ = wr_u32(&mut ctrl_req, 0, 0x1001);
-            let _ = wr_u32(&mut ctrl_req, 4, 0x2001);
-            let _ = wr_u32(&mut ctrl_req, 8, 0x90f1_0106);
-            let _ = wr_u32(&mut ctrl_req, 16, 184);
-            let _ = wr_u64(&mut ctrl_req, 24 + 16, va_lo);
-            let _ = wr_u64(&mut ctrl_req, 24 + 24, va_hi);
-            let _ = wr_u32(&mut ctrl_req, 24 + 32, 1);
-            let mut ops7 = ShOps::base();
-            mdev_handle_rpc_v1(&cfg, &mut ops7, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &ctrl_req, &mut tx, &mut rsp);
-            assert_eq!(ops7.replied_res, NV_ERR_GENERIC, "0x90f1_0106 [{va_lo:#x}..{va_hi:#x}] must reject");
-            assert_eq!(rd_u32(&rsp, 12), Some(NV_ERR_GENERIC), "inner CONTROL status must be stamped");
-            assert_eq!(ops7.raw_calls, 0);
+        // 7. COPY_SERVER_RESERVED_PDES (0x90f1_0106) rejects shadow-hole overlaps,
+        //    endpoints >= (1 << 49), high-bit apertures, skipped levels, oversized
+        //    descriptors, and unaligned VA ranges with ZERO callback/firmware calls
+        //    and stamped inner status (Astra PR #4 R3 #8 & R5 #4)!
+        {
+            let mk_vas_req = |page_sz: u64, va_lo: u64, va_hi: u64, lvls: &[(u64, u64, u32, u8)]| -> [u8; 256] {
+                let mut r = [0u8; 256];
+                let _ = wr_u32(&mut r, 0, 0x1001);
+                let _ = wr_u32(&mut r, 4, 0x2001);
+                let _ = wr_u32(&mut r, 8, 0x90f1_0106);
+                let _ = wr_u32(&mut r, 16, 184);
+                let _ = wr_u64(&mut r, 24 + 8, page_sz);
+                let _ = wr_u64(&mut r, 24 + 16, va_lo);
+                let _ = wr_u64(&mut r, 24 + 24, va_hi);
+                let _ = wr_u32(&mut r, 24 + 32, u32::try_from(lvls.len()).unwrap_or(0));
+                for (i, &(pa, sz, ap, ps)) in lvls.iter().enumerate() {
+                    let off = 64usize.saturating_add(i.saturating_mul(24));
+                    let _ = wr_u64(&mut r, off, pa);
+                    let _ = wr_u64(&mut r, off.saturating_add(8), sz);
+                    let _ = wr_u32(&mut r, off.saturating_add(16), ap);
+                    if let Some(slot) = r.get_mut(off.saturating_add(20)) {
+                        *slot = ps;
+                    }
+                }
+                r
+            };
+
+            let bad_cases: [(&str, [u8; 256]); 7] = [
+                ("shadow hole", mk_vas_req(0x20_0000, 0x00ff_e000_0000, 0x00ff_e01f_ffff, &[(0x1000, 32, 4, 47)])),
+                ("lo >= 49b", mk_vas_req(0x1000, 1u64 << 49, (1u64 << 49) + 0xfff, &[(0x1000, 32, 4, 47)])),
+                ("hi >= 49b", mk_vas_req(0x1000, 0x0001_0000_0000, 1u64 << 49, &[(0x1000, 32, 4, 47)])),
+                ("unaligned va_lo", mk_vas_req(0x20_0000, 0x1000, 0x001f_ffff, &[(0x1000, 32, 4, 47)])),
+                ("high-bit aperture", mk_vas_req(0x20_0000, 0x0020_0000, 0x003f_ffff, &[(0x1000, 32, 0x0001_0004, 47)])),
+                ("skipped level 47->29", mk_vas_req(0x20_0000, 0x0020_0000, 0x003f_ffff, &[(0x1000, 32, 4, 47), (0x2000, 4096, 4, 29)])),
+                ("oversized level > 4096", mk_vas_req(0x20_0000, 0x0020_0000, 0x003f_ffff, &[(0x1000, 8192, 4, 47)])),
+            ];
+            for (name, ctrl_req) in bad_cases {
+                let mut ops7 = ShOps { vas_cb_ok: true, ..ShOps::base() };
+                mdev_handle_rpc_v1(&cfg, &mut ops7, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &ctrl_req, &mut tx, &mut rsp);
+                assert_eq!(ops7.replied_res, NV_ERR_GENERIC, "0x90f1_0106 {name} must reject");
+                assert_eq!(rd_u32(&rsp, 12), Some(NV_ERR_GENERIC), "inner CONTROL status must be stamped for {name}");
+                assert_eq!(ops7.vas_cb_calls, 0, "{name} must NOT invoke mirror callback");
+                assert_eq!(ops7.raw_calls, 0, "{name} must issue ZERO firmware calls");
+            }
+
+            // Valid strictly-adjacent 47->38->29->21 descriptor succeeds, bounds wire size <= 4096,
+            // and restores original guest PA/size/aperture in the reply!
+            let good_req = mk_vas_req(
+                0x20_0000,
+                0x0020_0000,
+                0x003f_ffff,
+                &[
+                    (0x1000, 32, 4, 47),
+                    (0x2000, 4096, 4, 38),
+                    (0x3000, 4096, 1, 29),
+                    (0x4000, 4096, 5, 21),
+                ],
+            );
+            let mut ops7_ok = ShOps { rsp_len: 256, vas_cb_ok: true, ..ShOps::base() };
+            mdev_handle_rpc_v1(&cfg, &mut ops7_ok, &mut insts, RPC_FN_GSP_RM_CONTROL, 8, &good_req, &mut tx, &mut rsp);
+            assert_eq!(ops7_ok.replied_res, 0);
+            assert_eq!(ops7_ok.vas_cb_calls, 1);
+            assert_eq!(ops7_ok.raw_calls, 1);
+            // Wire buffer sent host mirror addresses and bounded sizes <= 4096:
+            assert_eq!(rd_u64(&tx, 64), Some(0x9000_0000));
+            assert_eq!(rd_u64(&tx, 64 + 8), Some(32));
+            assert_eq!(rd_u64(&tx, 64 + 24 + 8), Some(4096));
+            // Guest reply restored original guest PAs, sizes, and apertures:
+            assert_eq!(rd_u64(&rsp, 64), Some(0x1000));
+            assert_eq!(rd_u64(&rsp, 64 + 8), Some(32));
+            assert_eq!(rd_u32(&rsp, 64 + 16), Some(4));
+            assert_eq!(rd_u64(&rsp, 64 + 72), Some(0x4000));
+            assert_eq!(rd_u32(&rsp, 64 + 72 + 16), Some(5));
         }
     }
 }

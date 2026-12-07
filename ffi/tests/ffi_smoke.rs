@@ -28,12 +28,15 @@ use vgpu_ffi::{
     VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_OK,
     VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
     VGPU_VOL_FORCE1, VgpuAllowlistDecision, VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard,
-    VgpuCeHit, VgpuCeScanOpsC, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan,
-    VgpuQueueOps, VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load,
-    vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs,
-    vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
-    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_guard_init, vgpu_ce_guard_step,
-    vgpu_ce_scan_pb_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
+    VgpuCeHit, VgpuCeScanOpsC, VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuClockOps,
+    VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan, VgpuQueueOps, VgpuWprLayout, vgpu_allowlist_decide,
+    vgpu_boot_booter_load, vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init,
+    vgpu_boot_preboot_rpcs, vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done,
+    vgpu_boot_wpr_layout, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_guard_init,
+    vgpu_ce_guard_step, vgpu_ce_scan_pb_v1, vgpu_ce_shadow_build_comp_pb_v1,
+    vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1, vgpu_ce_shadow_publish_v1,
+    vgpu_ce_shadow_rebuild_gpe_v1, vgpu_ce_shadow_reserve_v1, vgpu_ce_shadow_retire_v1,
+    vgpu_ce_shadow_seal_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
     vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
 };
 use vgpu_hw::ga102::{
@@ -707,4 +710,72 @@ fn ce_shadow_addr_domain_flags_persist_across_ffi_batches() {
         );
     }
     assert_eq!(sum2.regs.addr_domain_flags, 0);
+}
+
+#[test]
+fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs() {
+    let mut ring_buf = [0u64; 1024];
+    let ring = ring_buf.as_mut_ptr().cast::<c_void>();
+    unsafe {
+        assert_eq!(vgpu_ce_shadow_init_v1(ring, 64, 16, 16), VGPU_OK);
+    }
+
+    // Batch 1: guest writes 4 sticky semaphore regs, host appends 9-dword trailer
+    // terminating STRICTLY on SEM_EXECUTE (zero words follow the retirement signal).
+    let mut res1: VgpuCeShadowReservationC = unsafe { core::mem::zeroed() };
+    let mut comp_pb = [0u32; 9];
+    let mut comp_dw = 0u32;
+    let mut g0 = 0u32;
+    let mut g1 = 0u32;
+    let mut hw_put = 0u32;
+    let mut ret: VgpuCeShadowRetireC = unsafe { core::mem::zeroed() };
+    unsafe {
+        assert_eq!(vgpu_ce_shadow_reserve_v1(ring, 16 + 9, 2, 1, &raw mut res1), VGPU_OK);
+        assert_eq!(
+            vgpu_ce_shadow_build_comp_pb_v1(comp_pb.as_mut_ptr(), 9, 1, &raw mut comp_dw),
+            VGPU_OK
+        );
+        assert_eq!(comp_dw, 9);
+        assert_eq!(comp_pb[3], 0x2005_0017);
+        assert_eq!(comp_pb[8], 0x0110_0001); // SEM_EXECUTE is the final word!
+        assert_eq!(
+            vgpu_ce_shadow_rebuild_gpe_v1(ring, res1.res_id, 0, 0, 16, comp_dw, &raw mut g0, &raw mut g1),
+            VGPU_OK
+        );
+        assert_eq!((g1 >> 10) & 0x001f_ffff, 9); // Final GPE length == 9 dwords -> ends on SEM_EXECUTE!
+        assert_eq!(vgpu_ce_shadow_seal_v1(ring), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_publish_v1(ring, 1, 1, 1, &raw mut hw_put), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_retire_v1(ring, 1, 1, 1, &raw mut ret), VGPU_OK);
+        assert_eq!(ret.retired_count, 1);
+    }
+
+    // Batch 2 (immediate ring reuse): next reservation charges the 5-dword host prefix
+    // restoring all 4 sticky guest semaphore registers before the batch's first guest method.
+    let mut res2: VgpuCeShadowReservationC = unsafe { core::mem::zeroed() };
+    let mut restore_pb = [0u32; 5];
+    let mut restore_dw = 0u32;
+    unsafe {
+        assert_eq!(vgpu_ce_shadow_reserve_v1(ring, 5 + 8 + 9, 3, 2, &raw mut res2), VGPU_OK);
+        assert_eq!(
+            vgpu_ce_shadow_build_restore_pb_v1(
+                restore_pb.as_mut_ptr(),
+                5,
+                0x1111_2220,
+                0x0000_00aa,
+                0xdead_beef,
+                0xcafe_babe,
+                &raw mut restore_dw,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(restore_dw, 5);
+        assert_eq!(restore_pb, [0x2004_0017, 0x1111_2220, 0x0000_00aa, 0xdead_beef, 0xcafe_babe]);
+        assert_eq!(
+            vgpu_ce_shadow_rebuild_gpe_v1(ring, res2.res_id, 0, 0, 0, restore_dw, &raw mut g0, &raw mut g1),
+            VGPU_OK
+        );
+        assert_eq!((g1 >> 10) & 0x001f_ffff, 5);
+        assert_eq!(vgpu_ce_shadow_seal_v1(ring), VGPU_OK);
+        assert_eq!(vgpu_ce_shadow_publish_v1(ring, 1, 1, 2, &raw mut hw_put), VGPU_OK);
+    }
 }

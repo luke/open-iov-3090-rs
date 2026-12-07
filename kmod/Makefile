@@ -76,7 +76,7 @@ SYMS := \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
 	vgpu_ce_shadow_retire_v1 vgpu_ce_shadow_reset_isolated_v1 \
 	vgpu_ce_shadow_stats_v1 vgpu_ce_shadow_rebuild_gpe_v1 \
-	vgpu_ce_shadow_build_comp_pb_v1 \
+	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_restore_pb_v1 \
 	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
@@ -125,7 +125,7 @@ TCB_SYMS := \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
 	vgpu_ce_shadow_retire_v1 vgpu_ce_shadow_reset_isolated_v1 \
 	vgpu_ce_shadow_stats_v1 vgpu_ce_shadow_rebuild_gpe_v1 \
-	vgpu_ce_shadow_build_comp_pb_v1 \
+	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_restore_pb_v1 \
 	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \

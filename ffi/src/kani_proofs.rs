@@ -18,7 +18,8 @@ use super::ce_ffi::{
     VgpuCeShadowStatsC, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1,
     vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1,
     vgpu_ce_precopy_monotonic_valid_v1, vgpu_ce_precopy_remap_kind_v1,
-    vgpu_ce_shadow_abort_unpublished_v1, vgpu_ce_shadow_build_comp_pb_v1, vgpu_ce_shadow_init_v1,
+    vgpu_ce_shadow_abort_unpublished_v1, vgpu_ce_shadow_build_comp_pb_v1,
+    vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
     vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_v1, vgpu_ce_shadow_reserve_v1,
     vgpu_ce_shadow_reset_isolated_v1, vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1,
     vgpu_ce_shadow_size_v1, vgpu_ce_shadow_stats_v1,
@@ -1834,33 +1835,41 @@ fn prove_ce_shadow_rebuild_gpe_and_comp_pb_v1() {
         let r_hi: u32 = kani::any();
         let r_pay_lo: u32 = kani::any();
         let r_pay_hi: u32 = kani::any();
-        let mut pb = [0u32; 14];
+        let mut pb = [0u32; 9];
         let mut written: u32 = 0;
-        let crc = vgpu_ce_shadow_build_comp_pb_v1(
-            pb.as_mut_ptr(),
-            14,
-            seq,
-            r_lo,
-            r_hi,
-            r_pay_lo,
-            r_pay_hi,
-            &mut written,
-        );
+        let crc = vgpu_ce_shadow_build_comp_pb_v1(pb.as_mut_ptr(), 9, seq, &mut written);
         if seq == 0 {
             assert_eq!(crc, VGPU_ERR_DENIED);
         } else {
             assert_eq!(crc, VGPU_OK);
-            assert_eq!(written, 14);
+            assert_eq!(written, 9);
+            assert_eq!(pb[3], 0x2005_0017u32);
             assert_eq!(pb[4], (SHADOW_COMP_VA & 0xffff_fffcu64) as u32);
             assert_eq!(pb[5], ((SHADOW_COMP_VA >> 32) & 0xffu64) as u32);
-            assert_eq!(pb[8], 0x0110_0001u32); // RELEASE | WFI | 64BIT
             assert_eq!((u64::from(pb[7]) << 32) | u64::from(pb[6]), seq);
-            // Full 64-bit guest sticky semaphore payload restored.
-            assert_eq!(pb[10], r_lo);
-            assert_eq!(pb[11], r_hi);
-            assert_eq!(pb[12], r_pay_lo);
-            assert_eq!(pb[13], r_pay_hi);
+            // SEM_EXECUTE MUST be the final word of the completion PB (zero trailing commands).
+            assert_eq!(pb[8], 0x0110_0001u32); // RELEASE | WFI | 64BIT
         }
+        let mut rpb = [0u32; 5];
+        let mut rwritten: u32 = 0;
+        assert_eq!(
+            vgpu_ce_shadow_build_restore_pb_v1(
+                rpb.as_mut_ptr(),
+                5,
+                r_lo,
+                r_hi,
+                r_pay_lo,
+                r_pay_hi,
+                &mut rwritten,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(rwritten, 5);
+        assert_eq!(rpb[0], 0x2004_0017u32);
+        assert_eq!(rpb[1], r_lo);
+        assert_eq!(rpb[2], r_hi);
+        assert_eq!(rpb[3], r_pay_lo);
+        assert_eq!(rpb[4], r_pay_hi);
     }
 }
 

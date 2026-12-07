@@ -1252,7 +1252,8 @@ uint32_t vgpu_rpc_is_tracked_alloc_class_v1(uint32_t hcls);
 /* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
 #define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u
 #define VGPU_CE_SHADOW_MAX_LEASES     64u
-#define VGPU_CE_SHADOW_COMP_PB_DW     14u
+#define VGPU_CE_SHADOW_COMP_PB_DW     9u
+#define VGPU_CE_SHADOW_RESTORE_PB_DW  5u
 #define VGPU_CE_SHADOW_VA_HOLE_BASE   0x00FFE0000000ULL
 #define VGPU_CE_SHADOW_VA_HOLE_END    0x010000000000ULL
 #define VGPU_CE_SHADOW_GPFIFO_VA      0x00FFE0000000ULL
@@ -1298,7 +1299,8 @@ int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_
 int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
 int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
 int32_t  vgpu_ce_shadow_rebuild_gpe_v1(const void *storage, uint64_t res_id, uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t rel_off_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
-int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
+int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t *out_written_dw);
+int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
 
 #ifdef __cplusplus
 }

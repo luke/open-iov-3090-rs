@@ -214,6 +214,11 @@ struct vgpu_rs_mdev {
 	struct hlist_head run_ht[256];
 	struct list_head run_list;
 	u32 run_count;
+	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
+	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
+	struct hlist_head meta_pin_ht[256];
+	struct list_head meta_pin_list;
+	u32 meta_pin_count;
 
 	/* Per-VM handle namespace base, Verus HandleMap/TokenMap, & tracked root clients */
 	u32 handle_prefix;
@@ -370,6 +375,7 @@ struct vgpu_rs_mdev {
 		bool inst_protected;
 		bool is_golden_emul;
 		bool is_shadowed;
+		bool shadow_sem_restore_pending; /* emit 5-dw sticky host_sem prefix on next shadow batch (Astra PR4 R5 #1) */
 		struct vgpu_ce_shadow_chan *shadow;
 		struct vgpu_chan_submit_state submit;
 		struct {
@@ -510,10 +516,19 @@ struct vgpu_pin_entry {
 	dma_addr_t dma;
 };
 
+struct vgpu_meta_pin_entry {
+	struct hlist_node hnode;
+	struct list_head lnode;
+	u64 iova;
+	struct page *page;
+	u32 refcnt;
+};
+
 struct vgpu_pt_node {
 	struct hlist_node hnode;
 	struct list_head lnode;
 	struct vgpu_pt_node *parent;
+	struct vgpu_meta_pin_entry *meta_pin; /* read-only 4 KiB VFIO pin when guest_sys */
 	u64 guest_pa;
 	bool guest_sys;
 	u8 level; /* 3=PD3, 2=PD2, 1=PD1, 0=PD0, 4=PT_SMALL, 5=PT_BIG */
@@ -1229,6 +1244,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_pin_entry *pe, *pe_tmp;
+	struct vgpu_meta_pin_entry *me, *me_tmp;
 	struct vgpu_run_entry *re, *re_tmp;
 	struct vgpu_pt_node *pt, *pt_tmp;
 	struct vgpu_contig_entry *ce, *ce_tmp;
@@ -1395,6 +1411,13 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		kfree(ce);
 	}
 	m->contig_buf_count = 0;
+	list_for_each_entry_safe(me, me_tmp, &m->meta_pin_list, lnode) {
+		hlist_del(&me->hnode);
+		list_del(&me->lnode);
+		vfio_unpin_pages(&m->vdev, me->iova, 1);
+		kfree(me);
+	}
+	m->meta_pin_count = 0;
 	mutex_unlock(&m->pin_lock);
 	if (m->rel_fsm && vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_VAS_FREED) {
 		if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_MARK_SYS_UNPINNED, 1) != VGPU_OK) {
@@ -1682,33 +1705,112 @@ static u32 mdev_pt_hash(u64 guest_pa, bool guest_sys, u8 level)
 	return (u32)(((guest_pa >> 12) ^ (guest_pa >> 20) ^ ((u64)level << 4) ^ (u64)guest_sys) & 255u);
 }
 
+static u32 mdev_meta_pin_hash(u64 iova)
+{
+	return (u32)(((iova >> 12) ^ (iova >> 20)) & 255u);
+}
+
+/* Acquire a shared, read-only 4 KiB external VFIO pin for a guest SYS page-table
+ * metadata page (NO device DMA mapping, NO 2 MiB coalescing, NO IOMMU_WRITE).
+ * Safe under canonical pt_lock -> pin_lock order (Astra PR #4 Round-5 #2/#3). */
+static int mdev_meta_pin_acquire(struct vgpu_rs_mdev *m, u64 gpa,
+				 struct vgpu_meta_pin_entry **out_me)
+{
+	u64 iova = gpa & ~0xfffULL;
+	u32 bkt = mdev_meta_pin_hash(iova);
+	struct vgpu_meta_pin_entry *me;
+	struct page *pg = NULL;
+	int rc;
+
+	mutex_lock(&m->pin_lock);
+	if (m->unmap_inval_active &&
+	    mdev_interval_overlaps(iova, iova + PAGE_SIZE,
+				   m->unmap_inval_lo, m->unmap_inval_hi)) {
+		mutex_unlock(&m->pin_lock);
+		return -EAGAIN;
+	}
+	hlist_for_each_entry(me, &m->meta_pin_ht[bkt], hnode) {
+		if (me->iova == iova) {
+			me->refcnt++;
+			if (out_me)
+				*out_me = me;
+			mutex_unlock(&m->pin_lock);
+			return 0;
+		}
+	}
+	me = kzalloc(sizeof(*me), GFP_KERNEL);
+	if (!me) {
+		mutex_unlock(&m->pin_lock);
+		return -ENOMEM;
+	}
+	rc = vfio_pin_pages(&m->vdev, iova, 1, IOMMU_READ, &pg);
+	if (rc != 1 || !pg) {
+		kfree(me);
+		mutex_unlock(&m->pin_lock);
+		return rc < 0 ? rc : -EFAULT;
+	}
+	me->iova = iova;
+	me->page = pg;
+	me->refcnt = 1u;
+	hlist_add_head(&me->hnode, &m->meta_pin_ht[bkt]);
+	list_add_tail(&me->lnode, &m->meta_pin_list);
+	m->meta_pin_count++;
+	if (out_me)
+		*out_me = me;
+	mutex_unlock(&m->pin_lock);
+	return 0;
+}
+
+static void mdev_meta_pin_release(struct vgpu_rs_mdev *m, u64 gpa)
+{
+	u64 iova = gpa & ~0xfffULL;
+	u32 bkt = mdev_meta_pin_hash(iova);
+	struct vgpu_meta_pin_entry *me;
+
+	mutex_lock(&m->pin_lock);
+	hlist_for_each_entry(me, &m->meta_pin_ht[bkt], hnode) {
+		if (me->iova == iova) {
+			if (me->refcnt > 1u) {
+				me->refcnt--;
+			} else {
+				hlist_del(&me->hnode);
+				list_del(&me->lnode);
+				vfio_unpin_pages(&m->vdev, me->iova, 1);
+				kfree(me);
+				if (m->meta_pin_count > 0u)
+					m->meta_pin_count--;
+			}
+			break;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+}
+
 static struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 						 u64 guest_pa, bool guest_sys, u8 level)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	u32 bkt = mdev_pt_hash(guest_pa, guest_sys, level);
 	struct vgpu_pt_node *node;
+	struct vgpu_meta_pin_entry *meta_pin = NULL;
 	void *cpu;
 	dma_addr_t dma = 0;
-
-	/* Before publishing ANY mirror node backed by a guest SYS directory/PT page,
-	 * acquire (or verify) a tracked external VFIO pin on its 4 KiB metadata page
-	 * under canonical pt_lock -> pin_lock order. Linux 7.0 vfio_iommu_type1 only
-	 * delivers .dma_unmap callbacks for mappings with a nonempty external pin list,
-	 * so this guarantees revocation callbacks even if a guest SYS directory lives
-	 * in its own VFIO mapping with no payload pins (Astra PR #4 Round-4 #4). */
-	if (guest_sys) {
-		u64 meta_dma = 0ULL;
-		if (mdev_pin_gpa(m, guest_pa & ~0xfffULL, &meta_dma) != 0)
-			return NULL;
-	}
 
 	hlist_for_each_entry(node, &m->pt_ht[bkt], hnode) {
 		if (node->guest_pa == guest_pa &&
 		    node->guest_sys == guest_sys &&
-		    node->level == level)
+		    node->level == level) {
+			if (guest_sys && !node->meta_pin) {
+				if (mdev_meta_pin_acquire(m, guest_pa, &meta_pin) != 0)
+					return NULL;
+				node->meta_pin = meta_pin;
+			}
 			return node;
+		}
 	}
+	/* Check node capacity and allocate host mirror resources BEFORE acquiring
+	 * any read-only VFIO metadata pin so rejected nodes leave the VFIO pin
+	 * count completely unchanged (Astra PR #4 Round-5 #3). */
 	if (m->pt_node_count >= VGPU_PT_MAX_NODES)
 		return NULL;
 	node = kzalloc(sizeof(*node), GFP_KERNEL);
@@ -1719,10 +1821,18 @@ static struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 		kfree(node);
 		return NULL;
 	}
+	if (guest_sys) {
+		if (mdev_meta_pin_acquire(m, guest_pa, &meta_pin) != 0) {
+			dma_free_coherent(&d->pdev->dev, 4096, cpu, dma);
+			kfree(node);
+			return NULL;
+		}
+	}
 	memset(cpu, 0, 4096);
 	node->guest_pa = guest_pa;
 	node->guest_sys = guest_sys;
 	node->level = level;
+	node->meta_pin = meta_pin;
 	node->cpu = cpu;
 	node->dma = dma;
 	node->gcopy = !guest_sys ? kmalloc(level == 5 ? 256u : 4096u, GFP_KERNEL) : NULL;
@@ -2058,7 +2168,14 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 
 	if (!node)
 		return -EINVAL;
-	if (!node->guest_sys && node->gcopy) {
+	if (node->guest_sys) {
+		size_t pg_off = (size_t)(node->guest_pa & 0xfffULL);
+		if (!node->meta_pin || !node->meta_pin->page ||
+		    sz > PAGE_SIZE || pg_off > PAGE_SIZE - sz)
+			return -EIO;
+		memcpy_from_page(dst_u64, node->meta_pin->page, pg_off, sz);
+		rc = 0;
+	} else if (node->gcopy) {
 		if (!node->gcopy_valid || node->dirty) {
 			if (mdev_guest_mem_rw(m, node->guest_pa, false, node->gcopy, sz, false))
 				return -EIO;
@@ -2068,7 +2185,7 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 		memcpy(dst_u64, node->gcopy, sz);
 		rc = 0;
 	} else {
-		rc = mdev_guest_mem_rw(m, node->guest_pa, node->guest_sys, dst_u64, sz, false);
+		rc = mdev_guest_mem_rw(m, node->guest_pa, false, dst_u64, sz, false);
 	}
 	if (rc == 0 && !node->guest_sys &&
 	    mdev_apply_ce_pre_overlays_locked(m, node->guest_pa, dst_u64, count_u64)) {
@@ -2213,6 +2330,53 @@ static int mdev_flush_phys_mmu(struct vgpu_rs_dev *d)
 	return 0;
 }
 
+/* Unified PD3 root snapshot & mirror helper called under m->pt_lock by BOTH
+ * mdev_sync_chan_vas() and mdev_mirror_pd3_root(). For guest SYS roots, this
+ * acquires the read-only 4 KiB external VFIO metadata pin FIRST, reads the
+ * 32-byte PD3 directly from that pinned struct page, and mirrors/publishes
+ * under the SAME pt_lock so type1 can never swap the backing between read and
+ * pin (Astra PR #4 Round-5 #2). */
+static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
+					       u64 pdb_pa, bool pdb_sys,
+					       struct vgpu_vas_mirror_result *out_mres)
+{
+	u64 g_pd3[4] = { 0, 0, 0, 0 };
+	int mrc;
+
+	lockdep_assert_held(&m->pt_lock);
+	memset(out_mres, 0, sizeof(*out_mres));
+
+	if (pdb_sys) {
+		struct vgpu_meta_pin_entry *root_me = NULL;
+		size_t pg_off = (size_t)(pdb_pa & 0xfffULL);
+		int prc;
+
+		if (pg_off > PAGE_SIZE - sizeof(g_pd3))
+			return -EINVAL;
+		prc = mdev_meta_pin_acquire(m, pdb_pa, &root_me);
+		if (prc != 0)
+			return prc;
+		memcpy_from_page(g_pd3, root_me->page, pg_off, sizeof(g_pd3));
+		mrc = mdev_run_vas_mirror_locked(m, pdb_pa, true, g_pd3, out_mres);
+		/* Release temporary snapshot ref: on success pd3_node holds refcnt>=1
+		 * continuously; on failure before node creation refcnt drops to 0. */
+		mdev_meta_pin_release(m, pdb_pa);
+		if (mrc != VGPU_OK || !out_mres->ok)
+			return -ENOMEM;
+		return 0;
+	}
+
+	if (mdev_guest_mem_rw(m, pdb_pa, false, g_pd3, sizeof(g_pd3), false))
+		return -EIO;
+	/* Cover PD3 root entries with the host-RAM monotonic overlay (Astra R5 #8). */
+	if (mdev_apply_ce_pre_overlays_locked(m, pdb_pa, g_pd3, 4u))
+		atomic_set(&m->pt_vram_dirty, 1);
+	mrc = mdev_run_vas_mirror_locked(m, pdb_pa, false, g_pd3, out_mres);
+	if (mrc != VGPU_OK || !out_mres->ok)
+		return -ENOMEM;
+	return 0;
+}
+
 static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch)
 {
 	struct vgpu_rs_dev *d = m->parent;
@@ -2220,11 +2384,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	u32 pdb_lo, pdb_hi, target;
 	u64 pdb_pa;
 	bool pdb_sys;
-	u64 g_pd3[4] = { 0, 0, 0, 0 };
 	u32 new_pdb[2];
 	u8 snap_pdb[8];
 	unsigned long pflags;
 	bool pdb_valid;
+	int snap_rc;
 
 	if (!ch || !ch->active || !ch->inst_base)
 		return 0;
@@ -2292,17 +2456,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 	}
 
-	if (mdev_guest_mem_rw(m, pdb_pa, pdb_sys, g_pd3, sizeof(g_pd3), false))
-		return -EIO;
-
-	memset(&mres, 0, sizeof(mres));
 	mutex_lock(&m->pt_lock);
-	/* Cover PD3 root entries with the exact same host-RAM monotonic overlay (Astra R5 #8). */
-	if (!pdb_sys && mdev_apply_ce_pre_overlays_locked(m, pdb_pa, g_pd3, 4u))
-		atomic_set(&m->pt_vram_dirty, 1);
-	if (mdev_run_vas_mirror_locked(m, pdb_pa, pdb_sys, g_pd3, &mres) != VGPU_OK || !mres.ok) {
+	snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, pdb_pa, pdb_sys, &mres);
+	if (snap_rc != 0) {
 		mutex_unlock(&m->pt_lock);
-		return -ENOMEM;
+		return snap_rc;
 	}
 	{
 		u64 install_pd3_dma = mres.pd3_dma;
@@ -2407,19 +2565,14 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 static int mdev_mirror_pd3_root(struct vgpu_rs_mdev *m, u64 gpa, bool pdb_sys,
 				u64 *out_dma, u32 *vid_cnt, u32 *sys_cnt)
 {
-	u64 g_pd3[4] = { 0, 0, 0, 0 };
 	struct vgpu_vas_mirror_result mres;
+	int snap_rc;
 
-	if (mdev_guest_mem_rw(m, gpa, pdb_sys, g_pd3, sizeof(g_pd3), false))
-		return -EIO;
-	memset(&mres, 0, sizeof(mres));
 	mutex_lock(&m->pt_lock);
-	/* Cover SET_PAGE_DIR PD3 root entries with the host-RAM monotonic overlay (Astra R5 #8). */
-	if (!pdb_sys && mdev_apply_ce_pre_overlays_locked(m, gpa, g_pd3, 4u))
-		atomic_set(&m->pt_vram_dirty, 1);
-	if (mdev_run_vas_mirror_locked(m, gpa, pdb_sys, g_pd3, &mres) != VGPU_OK || !mres.ok) {
+	snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, gpa, pdb_sys, &mres);
+	if (snap_rc != 0) {
 		mutex_unlock(&m->pt_lock);
-		return -ENOMEM;
+		return snap_rc;
 	}
 	if (out_dma)
 		*out_dma = mres.pd3_dma;
@@ -4178,6 +4331,9 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	else
 		mdev_shadow_apply_regs_locked(m, ch, sum, guest_gp_put, NULL, 0u, false);
 	ch->ce_ever_rung = true;
+	/* Next shadow batch MUST emit the 5-dword prefix restoring sticky guest
+	 * host_sem_* registers before its first guest method (Astra PR4 R5 #1). */
+	ch->shadow_sem_restore_pending = true;
 	sc->staged_valid = false;
 	if (sum->batch_touched_pt || sum->batch_did_phys) {
 		ch->ce_dirty_put = guest_gp_put;
@@ -4317,13 +4473,17 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		bool committed = false;
 		bool wait_trusted = false;
 		bool wait_unapplied_pt = false;
+		bool need_restore = false;
 		bool ok_all = true;
 		struct vgpu_ce_chan_regs init_regs;
 		struct vgpu_ce_shadow_reservation res;
 		struct vgpu_ce_scan_cb_ctx cb_ctx;
 		struct vgpu_ce_scan_ops scan_ops;
+		u32 restore_pb[VGPU_CE_SHADOW_RESTORE_PB_DW];
+		u32 restore_dw = 0;
 		u32 comp_pb[VGPU_CE_SHADOW_COMP_PB_DW];
 		u32 comp_dw = 0;
+		u32 overhead_dw = 0;
 		u64 ce_t0;
 		int32_t rrc;
 
@@ -4428,6 +4588,9 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		}
 
 		ce_t0 = ktime_get_ns();
+		need_restore = ch->shadow_sem_restore_pending;
+		overhead_dw = VGPU_CE_SHADOW_COMP_PB_DW +
+			      (need_restore ? VGPU_CE_SHADOW_RESTORE_PB_DW : 0u);
 
 		/* Snapshot all guest GPEs ONCE before reserving or copying pushbuffers. */
 		cur = ch->last_gp_put;
@@ -4463,8 +4626,8 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					break;
 				}
 			} else {
-				if (total_dw > VGPU_CE_SHADOW_PB_CAP_DW - VGPU_CE_SHADOW_COMP_PB_DW ||
-				    dw > VGPU_CE_SHADOW_PB_CAP_DW - VGPU_CE_SHADOW_COMP_PB_DW - total_dw) {
+				if (total_dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw ||
+				    dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw - total_dw) {
 					ok_all = false;
 					break;
 				}
@@ -4486,8 +4649,8 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			return;
 		}
 
-		total_dw += VGPU_CE_SHADOW_COMP_PB_DW;
-		need_gpes = nonempty_cnt + 1u;
+		total_dw += overhead_dw;
+		need_gpes = nonempty_cnt + 1u + (need_restore ? 1u : 0u);
 
 		/* Reserve contiguous unpublished span in Verus-verified CeShadowRing. */
 		if (ring_pressure_waits == 0u &&
@@ -4556,9 +4719,22 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 		scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
 
-		/* ONE-COPY: read each guest PB ONCE, validate & relocate in place, write
-		 * those exact validated bytes into unpublished host shadow_pb span! */
+		/* ONE-COPY: emit optional 5-dword sticky host_sem restore prefix first
+		 * (charged to this reservation), then read each guest PB ONCE, validate &
+		 * relocate in place, and write into unpublished host shadow_pb span! */
 		pb_cursor = res.pb_start_dw;
+		if (need_restore) {
+			if (vgpu_ce_shadow_build_restore_pb_v1(restore_pb, VGPU_CE_SHADOW_RESTORE_PB_DW,
+							       ch->host_sem_lo, ch->host_sem_hi,
+							       ch->host_sem_pay, ch->host_sem_pay_hi,
+							       &restore_dw) != VGPU_OK ||
+			    restore_dw != VGPU_CE_SHADOW_RESTORE_PB_DW ||
+			    vgpu_ce_shadow_pb_copy_in(sc, pb_cursor, restore_pb, restore_dw) != 0) {
+				ok_all = false;
+			} else {
+				pb_cursor += restore_dw;
+			}
+		}
 		for (j = 0; j < snap_cnt && ok_all; j++) {
 			struct vgpu_ce_shadow_snap_gpe *g = &sc->snap_gpes[j];
 			uint32_t dirty_u32 = 0u;
@@ -4672,13 +4848,11 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			continue;
 		}
 
-		/* Allocate strictly monotonic sequence & build host completion PB + GPEs. */
+		/* Allocate strictly monotonic sequence & build 9-dword host completion PB
+		 * terminating strictly on SEM_EXECUTE (zero trailing commands, Astra PR4 R5 #1). */
 		this_seq = ++m->submit_seq;
 		if (vgpu_ce_shadow_build_comp_pb_v1(comp_pb, VGPU_CE_SHADOW_COMP_PB_DW,
-						    this_seq,
-						    sum.regs.host_sem_lo, sum.regs.host_sem_hi,
-						    sum.regs.host_sem_pay, sum.regs.host_sem_pay_hi,
-						    &comp_dw) != VGPU_OK ||
+						    this_seq, &comp_dw) != VGPU_OK ||
 		    comp_dw != VGPU_CE_SHADOW_COMP_PB_DW ||
 		    vgpu_ce_shadow_pb_copy_in(sc, pb_cursor, comp_pb, comp_dw) != 0) {
 			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
@@ -4688,7 +4862,18 @@ static void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		}
 
 		gpe_out_idx = res.gpe_start;
-		for (j = 0; j < snap_cnt; j++) {
+		if (need_restore) {
+			u32 rg0 = 0, rg1 = 0;
+			if (vgpu_ce_shadow_rebuild_gpe_v1(sc->ring, res.res_id,
+							  0u, 0u, 0u,
+							  restore_dw, &rg0, &rg1) != VGPU_OK ||
+			    vgpu_ce_shadow_gpe_write(sc, gpe_out_idx, rg0, rg1) != 0) {
+				ok_all = false;
+			} else {
+				gpe_out_idx = (gpe_out_idx + 1u) % VGPU_CE_SHADOW_GPE_CAP;
+			}
+		}
+		for (j = 0; j < snap_cnt && ok_all; j++) {
 			struct vgpu_ce_shadow_snap_gpe *g = &sc->snap_gpes[j];
 			u32 hg0 = 0, hg1 = 0;
 
@@ -6419,19 +6604,24 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 	if (cnt == 0u || cnt > 4u)
 		return 0u;
 	/* Pre-validate ALL level descriptors before acquiring or mutating any
-	 * mirror page-table node: strictly descending GMMU v2 page_shifts
-	 * (47->38->29->21), valid apertures (VID/SYS_COH/SYS_NONCOH), and
-	 * non-zero properly aligned guest PAs (Astra PR #4 Round-3 #8 & Round-4 M2). */
+	 * mirror page-table node: strictly ADJACENT GA102 GMMU v2 page_shifts
+	 * (47->38->29->21), full-width 32-bit apertures (VID/SYS_COH/SYS_NONCOH),
+	 * and non-zero properly aligned guest PAs (Astra PR #4 Round-3/4/5). */
 	for (k = 0; k < cnt; k++) {
 		u8 ps = levels[k].page_shift;
-		u8 ap = levels[k].ap;
+		u32 ap = levels[k].ap;
 		u64 pa = levels[k].pa;
 		u64 align_mask = (ps == 47u) ? 0x1fULL : 0xfffULL;
 
 		if (ps != 47u && ps != 38u && ps != 29u && ps != 21u)
 			return 0u;
-		if (k > 0u && ps >= levels[k - 1u].page_shift)
-			return 0u;
+		if (k > 0u) {
+			u8 prev_ps = levels[k - 1u].page_shift;
+			if (!((prev_ps == 47u && ps == 38u) ||
+			      (prev_ps == 38u && ps == 29u) ||
+			      (prev_ps == 29u && ps == 21u)))
+				return 0u;
+		}
 		if (ap != 1u && ap != 4u && ap != 5u)
 			return 0u;
 		if (pa == 0ULL || (pa & align_mask) != 0ULL)
@@ -9136,7 +9326,8 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 
 		if (!ents)
 			continue;
-		if (pt->guest_sys && pt->guest_pa >= rel_lo && pt->guest_pa < rel_hi) {
+		if (pt->guest_sys && (pt->guest_pa & ~0xfffULL) >= rel_lo &&
+		    (pt->guest_pa & ~0xfffULL) < rel_hi) {
 			memset(ents, 0, 4096);
 			pt->gcopy_valid = false;
 			pt->dirty = true;
@@ -9364,6 +9555,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_pt_node *pt, *pt_tmp;
 	struct vgpu_pin_entry *pe, *pe_tmp;
+	struct vgpu_meta_pin_entry *me, *me_tmp;
 	struct vgpu_run_entry *re, *re_tmp;
 	struct vgpu_contig_entry *ce, *ce_tmp;
 	struct vgpu_ce_staged_pre *spre, *spre_tmp;
@@ -9382,6 +9574,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	has_residual = !list_empty(&m->pt_list) ||
 		       !list_empty(&m->pin_list) ||
 		       !list_empty(&m->run_list) ||
+		       !list_empty(&m->meta_pin_list) ||
 		       !list_empty(&m->contig_list) ||
 		       mdev_has_any_shadow_locked(m);
 	mutex_unlock(&m->pin_lock);
@@ -9436,6 +9629,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	list_for_each_entry_safe(pt, pt_tmp, &m->pt_list, lnode) {
 		hlist_del(&pt->hnode);
 		list_del(&pt->lnode);
+		pt->meta_pin = NULL;
 		if (allow_dma_release) {
 			if (pt->cpu)
 				dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
@@ -9529,6 +9723,16 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		}
 	}
 	m->contig_buf_count = 0;
+	/* Metadata pins are pure CPU read-only VFIO pins (zero GPU DMA mapping),
+	 * so always discharge them cleanly on close (Astra PR #4 Round-5 #3). */
+	list_for_each_entry_safe(me, me_tmp, &m->meta_pin_list, lnode) {
+		hlist_del(&me->hnode);
+		list_del(&me->lnode);
+		vfio_unpin_pages(&m->vdev, me->iova, 1);
+		discharged_pins++;
+		kfree(me);
+	}
+	m->meta_pin_count = 0;
 	mdev_dispose_all_shadows_locked(m, allow_dma_release, owner_ok);
 	if (!allow_dma_release)
 		vgpu_fault_note_quarantine_stats(vgpu_ce_shadow_quarantined_bytes(), discharged_pins);
@@ -10773,6 +10977,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	struct vgpu_rs_mdev *m = container_of(vdev, struct vgpu_rs_mdev, vdev);
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_pin_entry *pe, *pe_tmp;
+	struct vgpu_meta_pin_entry *me, *me_tmp;
 	struct vgpu_run_entry *re, *re_tmp;
 	u64 end, rel_lo, rel_hi;
 	u64 alloc_wait_tx = 0ULL;
@@ -10825,17 +11030,28 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 				rel_hi = r_end;
 		}
 	}
-	/* Also check unpinned guest_sys PT pages read via vfio_dma_rw so removing
-	 * a SYS-backed upper directory or PT page NEVER takes the early return
-	 * (Astra PR #4 Round-3 #2). */
+	/* Also check dedicated read-only SYS PT metadata pins and any guest_sys PT
+	 * nodes so removing a SYS-backed upper directory or PT page NEVER takes the
+	 * early return (Astra PR #4 Round-3 #2 & Round-5 #2/#3). */
+	list_for_each_entry(me, &m->meta_pin_list, lnode) {
+		if (me->iova >= iova && me->iova < end) {
+			u64 m_end = me->iova + PAGE_SIZE;
+			has_overlap = true;
+			if (me->iova < rel_lo)
+				rel_lo = me->iova;
+			if (m_end > rel_hi)
+				rel_hi = m_end;
+		}
+	}
 	{
 		struct vgpu_pt_node *pt;
 		list_for_each_entry(pt, &m->pt_list, lnode) {
-			if (pt->guest_sys && pt->guest_pa >= iova && pt->guest_pa < end) {
-				u64 pt_end = pt->guest_pa + PAGE_SIZE;
+			u64 pt_pg = pt->guest_pa & ~0xfffULL;
+			if (pt->guest_sys && pt_pg >= iova && pt_pg < end) {
+				u64 pt_end = pt_pg + PAGE_SIZE;
 				has_overlap = true;
-				if (pt->guest_pa < rel_lo)
-					rel_lo = pt->guest_pa;
+				if (pt_pg < rel_lo)
+					rel_lo = pt_pg;
 				if (pt_end > rel_hi)
 					rel_hi = pt_end;
 			}
@@ -11216,6 +11432,28 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					m->run_count--;
 			}
 		}
+		/* Detach & discharge read-only 4 KiB SYS PT metadata pins overlapping
+		 * [iova..end) cleanly under chan_lock -> pt_lock -> pin_lock (zero GPU
+		 * DMA mapping exists on metadata pins, Astra PR #4 Round-5 #2/#3). */
+		{
+			struct vgpu_pt_node *pt;
+			list_for_each_entry(pt, &m->pt_list, lnode) {
+				if (pt->meta_pin &&
+				    pt->meta_pin->iova >= iova &&
+				    pt->meta_pin->iova < end)
+					pt->meta_pin = NULL;
+			}
+		}
+		list_for_each_entry_safe(me, me_tmp, &m->meta_pin_list, lnode) {
+			if (me->iova >= iova && me->iova < end) {
+				hlist_del(&me->hnode);
+				list_del(&me->lnode);
+				vfio_unpin_pages(&m->vdev, me->iova, 1);
+				kfree(me);
+				if (m->meta_pin_count > 0u)
+					m->meta_pin_count--;
+			}
+		}
 	}
 	m->unmap_inval_active = false;
 	mutex_unlock(&m->pin_lock);
@@ -11343,6 +11581,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	INIT_LIST_HEAD(&m->shadow_unresolved_free);
 	atomic_set(&m->shadow_chan_cnt, 0);
 	INIT_LIST_HEAD(&m->pt_list);
+	INIT_LIST_HEAD(&m->meta_pin_list);
 	INIT_LIST_HEAD(&m->ce_pre_overlays);
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
@@ -11360,6 +11599,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 			INIT_HLIST_HEAD(&m->pin_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->run_ht); hi++)
 			INIT_HLIST_HEAD(&m->run_ht[hi]);
+		for (hi = 0; hi < ARRAY_SIZE(m->meta_pin_ht); hi++)
+			INIT_HLIST_HEAD(&m->meta_pin_ht[hi]);
 		for (hi = 0; hi < ARRAY_SIZE(m->pt_ht); hi++)
 			INIT_HLIST_HEAD(&m->pt_ht[hi]);
 	}
@@ -11632,6 +11873,7 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	mutex_lock(&m->pin_lock);
 	WARN_ON_ONCE(!list_empty(&m->pin_list) ||
 		     !list_empty(&m->run_list) ||
+		     !list_empty(&m->meta_pin_list) ||
 		     !list_empty(&m->contig_list));
 	mutex_unlock(&m->pin_lock);
 

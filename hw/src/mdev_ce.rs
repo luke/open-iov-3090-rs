@@ -67,8 +67,20 @@ pub enum CeFailReason {
 }
 
 /// Number of 32-bit dwords in a host-generated `NVC56F` completion PB segment
-/// (`SYS_MEMBAR` + 64-bit WFI semaphore release + guest sticky host_sem restore).
-pub const CE_COMPLETION_PB_DW: usize = 14;
+/// (`SYS_MEMBAR` + 64-bit WFI semaphore release). `SEM_EXECUTE` is strictly the
+/// final word of the final GPE in every lease so observing the sequence in host
+/// `comp_cpu` guarantees the GPU has finished fetching the entire lease before
+/// ring reuse (Astra PR #4 Round-5 #1).
+pub const CE_COMPLETION_PB_DW: usize = 9;
+
+/// Number of 32-bit dwords in a host-generated `NVC56F` prefix PB segment that
+/// restores the guest's 4 sticky semaphore registers (`SEM_ADDR_LO`,
+/// `SEM_ADDR_HI`, `SEM_PAYLOAD_LO`, `SEM_PAYLOAD_HI`) at the start of the NEXT
+/// shadow batch (charged to that next reservation).
+pub const CE_RESTORE_PB_DW: usize = 5;
+
+/// Canonical `NVC56F_SEM_EXECUTE` word (`OPERATION_RELEASE | RELEASE_WFI_EN | 64BIT`).
+pub const CE_COMPLETION_SEM_EXECUTE_WORD: u32 = 0x0110_0001u32;
 
 /// Validate a guest `NVC56F` GPFIFO entry and rebuild it pointing exclusively at
 /// the reservation-relative host shadow pushbuffer span
@@ -147,16 +159,15 @@ pub fn ce_validate_and_rebuild_gpe_reserved(
 /// 3. Restore guest sticky `SEM_ADDR_LO/HI` + `SEM_PAYLOAD_LO/HI` without executing.
 ///
 /// Completion destination is fixed internally to `SHADOW_COMP_VA` so callers
-/// cannot redirect completion writes to any other GPU VA.
+/// Build the 9-dword host-generated `NVC56F` completion trailer into `out`.
+///
+/// The completion address is fixed to canonical `SHADOW_COMP_VA` so a caller
+/// cannot redirect completion writes to any other GPU VA. `SEM_EXECUTE` is
+/// unconditionally the final word (`out[CE_COMPLETION_PB_DW - 1]`) with ZERO
+/// trailing commands so observing `submit_seq` guarantees GA102 has finished
+/// fetching every word of the lease before the PB span is recycled.
 #[must_use]
-pub fn ce_build_completion_pb(
-    out: &mut [u32],
-    submit_seq: u64,
-    restore_sem_lo: u32,
-    restore_sem_hi: u32,
-    restore_sem_pay_lo: u32,
-    restore_sem_pay_hi: u32,
-) -> Option<usize> {
+pub fn ce_build_completion_pb(out: &mut [u32], submit_seq: u64) -> Option<usize> {
     if out.len() < CE_COMPLETION_PB_DW || submit_seq == 0u64 {
         return None;
     }
@@ -169,25 +180,47 @@ pub fn ce_build_completion_pb(
     let words: [u32; CE_COMPLETION_PB_DW] = [
         // INC_METHOD, subch 0, count 2, addr = 0x0030 >> 2 = 0x00c (MEM_OP_C, MEM_OP_D)
         0x2002_000cu32,
-        0x0000_0000u32,         // NVC56F_MEM_OP_C_MEMBAR_TYPE_SYS_MEMBAR
-        5u32 << 27,             // NVC56F_MEM_OP_D_OPERATION_MEMBAR
+        0x0000_0000u32, // NVC56F_MEM_OP_C_MEMBAR_TYPE_SYS_MEMBAR
+        5u32 << 27,     // NVC56F_MEM_OP_D_OPERATION_MEMBAR
         // INC_METHOD, subch 0, count 5, addr = 0x005c >> 2 = 0x017 (SEM_ADDR_LO..SEM_EXECUTE)
         0x2005_0017u32,
         lo,
         hi,
         seq_lo,
         seq_hi,
-        0x0110_0001u32,         // OPERATION_RELEASE(1) | RELEASE_WFI_EN(1<<20) | 64BIT(1<<24)
-        // INC_METHOD, subch 0, count 4, addr = 0x005c >> 2 = 0x017 (restore sticky guest SEM regs)
+        CE_COMPLETION_SEM_EXECUTE_WORD, // FINAL word of the final GPE in every lease!
+    ];
+    let dst = out.get_mut(..CE_COMPLETION_PB_DW)?;
+    dst.copy_from_slice(&words);
+    Some(CE_COMPLETION_PB_DW)
+}
+
+/// Build the 5-dword host-generated `NVC56F` prefix that restores the guest's
+/// 4 sticky semaphore registers (`SEM_ADDR_LO`, `SEM_ADDR_HI`,
+/// `SEM_PAYLOAD_LO`, `SEM_PAYLOAD_HI`) before the next shadow batch executes
+/// its first guest method (charged to that next reservation).
+#[must_use]
+pub fn ce_build_sem_restore_pb(
+    out: &mut [u32],
+    restore_sem_lo: u32,
+    restore_sem_hi: u32,
+    restore_sem_pay_lo: u32,
+    restore_sem_pay_hi: u32,
+) -> Option<usize> {
+    if out.len() < CE_RESTORE_PB_DW {
+        return None;
+    }
+    let words: [u32; CE_RESTORE_PB_DW] = [
+        // INC_METHOD, subch 0, count 4, addr = 0x005c >> 2 = 0x017 (SEM_ADDR_LO..SEM_PAYLOAD_HI)
         0x2004_0017u32,
         restore_sem_lo,
         restore_sem_hi,
         restore_sem_pay_lo,
         restore_sem_pay_hi,
     ];
-    let dst = out.get_mut(..CE_COMPLETION_PB_DW)?;
+    let dst = out.get_mut(..CE_RESTORE_PB_DW)?;
     dst.copy_from_slice(&words);
-    Some(CE_COMPLETION_PB_DW)
+    Some(CE_RESTORE_PB_DW)
 }
 
 /// Tri-state channel VA walk outcome so the CE scanner distinguishes confirmed
@@ -2020,27 +2053,27 @@ mod tests {
             Some((0xe001_0000, 0x8000_02ff | (16u32 << 10)))
         );
 
-        // 6. Completion PB builder fixes SHADOW_COMP_VA internally and restores full 64-bit payload.
+        // 6. Completion PB builder fixes SHADOW_COMP_VA internally and terminates
+        //    STRICTLY on SEM_EXECUTE (zero trailing words); next-batch prefix restores
+        //    all 4 sticky semaphore registers.
         let mut cpb = [0u32; CE_COMPLETION_PB_DW];
-        let n = ce_build_completion_pb(
-            &mut cpb,
-            0x1234_5678_9abc_def0,
-            0x100,
-            0x2,
-            0x42,
-            0x8765_4321,
-        );
+        let n = ce_build_completion_pb(&mut cpb, 0x1234_5678_9abc_def0);
         assert_eq!(n, Some(CE_COMPLETION_PB_DW));
+        assert_eq!(cpb.len(), 9);
         assert_eq!(cpb[0], 0x2002_000c);
+        assert_eq!(cpb[3], 0x2005_0017);
         assert_eq!(cpb[4], 0xe01f_f000);
         assert_eq!(cpb[5], 0x0000_00ff);
         assert_eq!(cpb[6], 0x9abc_def0);
         assert_eq!(cpb[7], 0x1234_5678);
-        assert_eq!(cpb[8], 0x0110_0001);
-        assert_eq!(cpb[10], 0x100);
-        assert_eq!(cpb[11], 0x2);
-        assert_eq!(cpb[12], 0x42);
-        assert_eq!(cpb[13], 0x8765_4321);
+        assert_eq!(cpb[CE_COMPLETION_PB_DW - 1], CE_COMPLETION_SEM_EXECUTE_WORD);
+
+        let mut rpb = [0u32; CE_RESTORE_PB_DW];
+        assert_eq!(
+            ce_build_sem_restore_pb(&mut rpb, 0x100, 0x2, 0x42, 0x8765_4321),
+            Some(CE_RESTORE_PB_DW)
+        );
+        assert_eq!(rpb, [0x2004_0017, 0x100, 0x2, 0x42, 0x8765_4321]);
 
         // 7. MEM_OP_D (0x0034) allowlist: TARGETED (0x0a) -> INVALIDATE (0x09) + PDB_ALL=1;
         //    ACCESS_COUNTER_CLR (0x16) and missing MEM_OP_C are rejected on shadowed CE channels.
@@ -2222,19 +2255,23 @@ mod tests {
         assert_eq!(st_sub1.regs.host_sem_pay, 0xaaaa_bbbb);
         assert_eq!(st_sub1.regs.host_sem_pay_hi, 0xcccc_dddd);
         let mut cpb = [0u32; CE_COMPLETION_PB_DW];
+        assert_eq!(ce_build_completion_pb(&mut cpb, 1), Some(CE_COMPLETION_PB_DW));
+        assert_eq!(cpb[CE_COMPLETION_PB_DW - 1], CE_COMPLETION_SEM_EXECUTE_WORD);
+        let mut rpb = [0u32; CE_RESTORE_PB_DW];
         assert_eq!(
-            ce_build_completion_pb(
-                &mut cpb,
-                1,
+            ce_build_sem_restore_pb(
+                &mut rpb,
                 st_sub1.regs.host_sem_lo,
                 st_sub1.regs.host_sem_hi,
                 st_sub1.regs.host_sem_pay,
                 st_sub1.regs.host_sem_pay_hi,
             ),
-            Some(CE_COMPLETION_PB_DW)
+            Some(CE_RESTORE_PB_DW)
         );
-        assert_eq!(cpb[12], 0xaaaa_bbbb);
-        assert_eq!(cpb[13], 0xcccc_dddd);
+        assert_eq!(rpb[1], 0x0000_4000);
+        assert_eq!(rpb[2], 0x0000_0001);
+        assert_eq!(rpb[3], 0xaaaa_bbbb);
+        assert_eq!(rpb[4], 0xcccc_dddd);
         // Second submission inherits exact sticky regs and executes without re-writing PAYLOAD_HI:
         let mut st_sub2 = CeBatchState::new(st_sub1.regs, true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
         st_sub2.is_shadowed = true;

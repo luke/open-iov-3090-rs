@@ -17,7 +17,8 @@ use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus};
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
     CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
-    CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult, ce_build_completion_pb,
+    CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
+    ce_build_completion_pb, ce_build_sem_restore_pb,
     ce_scan_pb_v1, ce_validate_and_rebuild_gpe_reserved,
 };
 
@@ -1008,22 +1009,18 @@ pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
     VGPU_OK
 }
 
-/// Emit the 14-dword host-generated `NVC56F` completion PB (`SYS_MEMBAR` +
-/// 64-bit WFI semaphore release to canonical `SHADOW_COMP_VA` + full guest
-/// sticky `host_sem` LO/HI restore) into `out_pb`.
+/// Emit the 9-dword host-generated `NVC56F` completion trailer (`SYS_MEMBAR` +
+/// 64-bit WFI semaphore release to canonical `SHADOW_COMP_VA`) into `out_pb`.
+/// `SEM_EXECUTE` is strictly the final word with zero trailing commands so
+/// observing `submit_seq` guarantees GA102 has finished fetching the entire lease.
 ///
 /// # Safety
 /// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
     out_pb: *mut u32,
     out_cap_dw: u32,
     submit_seq: u64,
-    restore_sem_lo: u32,
-    restore_sem_hi: u32,
-    restore_sem_pay_lo: u32,
-    restore_sem_pay_hi: u32,
     out_written_dw: *mut u32,
 ) -> i32 {
     let Ok(cap) = usize::try_from(out_cap_dw) else {
@@ -1039,9 +1036,49 @@ pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
     }
     // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
     let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
-    let Some(n) = ce_build_completion_pb(
+    let Some(n) = ce_build_completion_pb(buf, submit_seq) else {
+        return VGPU_ERR_DENIED;
+    };
+    let Ok(n_u32) = u32::try_from(n) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_written_dw` validated non-null and aligned.
+    unsafe { ptr::write(out_written_dw, n_u32) };
+    VGPU_OK
+}
+
+/// Emit the 5-dword host-generated `NVC56F` next-batch prefix that restores the
+/// guest's 4 sticky semaphore registers (`SEM_ADDR_LO..SEM_PAYLOAD_HI`) before
+/// the next batch's first guest method (charged to that next reservation).
+///
+/// # Safety
+/// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_ce_shadow_build_restore_pb_v1(
+    out_pb: *mut u32,
+    out_cap_dw: u32,
+    restore_sem_lo: u32,
+    restore_sem_hi: u32,
+    restore_sem_pay_lo: u32,
+    restore_sem_pay_hi: u32,
+    out_written_dw: *mut u32,
+) -> i32 {
+    let Ok(cap) = usize::try_from(out_cap_dw) else {
+        return VGPU_ERR_INVAL;
+    };
+    if out_pb.is_null()
+        || !out_pb.is_aligned()
+        || out_written_dw.is_null()
+        || !out_written_dw.is_aligned()
+        || cap < CE_RESTORE_PB_DW
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
+    let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
+    let Some(n) = ce_build_sem_restore_pb(
         buf,
-        submit_seq,
         restore_sem_lo,
         restore_sem_hi,
         restore_sem_pay_lo,

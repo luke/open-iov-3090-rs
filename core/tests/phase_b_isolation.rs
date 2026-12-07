@@ -770,15 +770,16 @@ fn ce_shadow_ring_and_channel_priv_policy() {
     assert_ne!(d_unsh.host_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0);
     assert_ne!(d_unsh.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, 0);
 
-    // Shadowed channel clears guest USERD index/page bits and allows phys CE iff bit 7 == 0.
+    // Shadowed channel preserves VM-remapped USERD/ChID bank bits and allows phys CE iff bit 7 == 0.
     let d_sh = enforce_chan_alloc_flags(NVOS04_FLAGS_USERD_INDEX_MASK, true);
     assert!(d_sh.phys_ce_allowed);
-    assert_eq!(d_sh.host_flags & NVOS04_FLAGS_USERD_INDEX_MASK, 0);
-    assert_ne!(d_sh.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, 0);
+    assert_eq!(d_sh.host_flags, NVOS04_FLAGS_USERD_INDEX_MASK);
 
-    assert!(chan_requests_phys_ce(0, 0x09));
-    assert!(!chan_requests_phys_ce(NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0x09));
+    assert!(chan_requests_phys_ce(0, 0x0b));
+    assert!(!chan_requests_phys_ce(NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0x0b));
+    assert!(!chan_requests_phys_ce(0, 0x0c)); // COPY1 is unshadowed / denied phys CE
     assert!(!chan_requests_phys_ce(0, 0x01)); // GR0 is not CE
+    assert!(!chan_requests_phys_ce(0, 0x00)); // untyped compute is denied phys CE
 
     // CeShadowRing wrap, backpressure, stale/duplicate rejection, and isolation reset.
     let mut ring = CeShadowRing::init(128, 16, 16).unwrap();

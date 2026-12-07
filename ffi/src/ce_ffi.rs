@@ -16,8 +16,9 @@ use vgpu_core::ce_precopy::{
 use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus};
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
-    CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_MAX_CHAN_INSTS, CeBatchState, CeChanRegs,
-    CeFailReason, CeScanOps, CeWalkResult, ce_scan_pb_v1,
+    CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
+    CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult, ce_build_completion_pb,
+    ce_scan_pb_v1, ce_validate_and_rebuild_gpe,
 };
 
 use crate::{VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -189,6 +190,8 @@ fn fail_reason_to_u32(r: CeFailReason) -> u32 {
         CeFailReason::PhysSrcBlocked => 7,
         CeFailReason::PhysDstBlocked => 8,
         CeFailReason::WalkFailed => 9,
+        CeFailReason::ShadowHoleBlocked => 10,
+        CeFailReason::IllegalMethod => 11,
     }
 }
 
@@ -408,7 +411,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
         r.line_cnt = 1;
     }
     st.regs = r;
-    st.is_ce_chan = is_ce_chan != 0;
+    st.is_ce_chan = (is_ce_chan & 1u32) != 0;
+    st.is_shadowed = (is_ce_chan & 2u32) != 0;
     st.fence_pending = fence_pending != 0;
     st.slice = VramSlice {
         base: slice_base,
@@ -914,5 +918,84 @@ pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
             },
         );
     }
+    VGPU_OK
+}
+
+/// Validate a guest GPFIFO entry and rebuild a host GPE pointing strictly to
+/// `(host_pb_va, host_dw)` inside the host-owned shadow PB ring.
+///
+/// # Safety
+/// `out_gpe0` and `out_gpe1` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    host_pb_va: u64,
+    host_dw: u32,
+    out_gpe0: *mut u32,
+    out_gpe1: *mut u32,
+) -> i32 {
+    if out_gpe0.is_null()
+        || !out_gpe0.is_aligned()
+        || out_gpe1.is_null()
+        || !out_gpe1.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    let Some((g0, g1)) = ce_validate_and_rebuild_gpe(guest_gpe0, guest_gpe1, host_pb_va, host_dw)
+    else {
+        return VGPU_ERR_DENIED;
+    };
+    // SAFETY: `out_gpe0` validated non-null and aligned.
+    unsafe { ptr::write(out_gpe0, g0) };
+    // SAFETY: `out_gpe1` validated non-null and aligned.
+    unsafe { ptr::write(out_gpe1, g1) };
+    VGPU_OK
+}
+
+/// Emit the 14-dword host-generated `NVC56F` completion PB (`SYS_MEMBAR` +
+/// 64-bit WFI semaphore release + guest sticky `host_sem` restore) into `out_pb`.
+///
+/// # Safety
+/// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
+    out_pb: *mut u32,
+    out_cap_dw: u32,
+    comp_va: u64,
+    submit_seq: u64,
+    restore_sem_lo: u32,
+    restore_sem_hi: u32,
+    restore_sem_pay: u32,
+    out_written_dw: *mut u32,
+) -> i32 {
+    let Ok(cap) = usize::try_from(out_cap_dw) else {
+        return VGPU_ERR_INVAL;
+    };
+    if out_pb.is_null()
+        || !out_pb.is_aligned()
+        || out_written_dw.is_null()
+        || !out_written_dw.is_aligned()
+        || cap < CE_COMPLETION_PB_DW
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
+    let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
+    let Some(n) = ce_build_completion_pb(
+        buf,
+        comp_va,
+        submit_seq,
+        restore_sem_lo,
+        restore_sem_hi,
+        restore_sem_pay,
+    ) else {
+        return VGPU_ERR_DENIED;
+    };
+    let Ok(n_u32) = u32::try_from(n) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_written_dw` validated non-null and aligned.
+    unsafe { ptr::write(out_written_dw, n_u32) };
     VGPU_OK
 }

@@ -46,8 +46,12 @@ pub const CE_SHADOW_DEFAULT_PB_DW: u32 = 262_144u32;
 /// Upper bound on host shadow pushbuffer ring size in 32-bit dwords (`4 MiB`).
 pub const CE_SHADOW_MAX_PB_DW: u32 = 1_048_576u32;
 
-/// Upper bound on GPFIFO entries supported by the shadow ring.
+/// Upper bound on host shadow GPFIFO entries supported by the shadow ring.
 pub const CE_SHADOW_MAX_GPE_CAP: u32 = 4096u32;
+
+/// Upper bound on guest-visible GPFIFO entries tracked by the cursor model
+/// (Windows WDDM paging CE channels allocate 16,384..65,536 guest GPEs).
+pub const CE_SHADOW_MAX_GUEST_GPE_CAP: u32 = 65_536u32;
 
 /// Lifecycle phase of the single in-progress (unpublished) transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,7 +319,7 @@ impl CeShadowRing {
     pub open spec fn well_formed(&self) -> bool {
         &&& 1 <= self.pb_cap_dw && self.pb_cap_dw <= CE_SHADOW_MAX_PB_DW
         &&& 2 <= self.gpe_cap && self.gpe_cap <= CE_SHADOW_MAX_GPE_CAP
-        &&& 1 <= self.guest_gpe_cap && self.guest_gpe_cap <= CE_SHADOW_MAX_GPE_CAP
+        &&& 1 <= self.guest_gpe_cap && self.guest_gpe_cap <= CE_SHADOW_MAX_GUEST_GPE_CAP
         &&& self.pb_head_dw < self.pb_cap_dw
         &&& self.pb_tail_dw < self.pb_cap_dw
         &&& self.pb_used_dw <= self.pb_cap_dw
@@ -396,7 +400,7 @@ impl CeShadowRing {
             ),
             (pb_cap_dw == 0 || pb_cap_dw > CE_SHADOW_MAX_PB_DW
                 || gpe_cap < 2 || gpe_cap > CE_SHADOW_MAX_GPE_CAP
-                || guest_gpe_cap == 0 || guest_gpe_cap > CE_SHADOW_MAX_GPE_CAP)
+                || guest_gpe_cap == 0 || guest_gpe_cap > CE_SHADOW_MAX_GUEST_GPE_CAP)
                 ==> r.is_none(),
     {
         if pb_cap_dw == 0
@@ -404,7 +408,7 @@ impl CeShadowRing {
             || gpe_cap < 2
             || gpe_cap > CE_SHADOW_MAX_GPE_CAP
             || guest_gpe_cap == 0
-            || guest_gpe_cap > CE_SHADOW_MAX_GPE_CAP
+            || guest_gpe_cap > CE_SHADOW_MAX_GUEST_GPE_CAP
         {
             return None;
         }

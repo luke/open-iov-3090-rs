@@ -540,31 +540,40 @@ pub struct ChanPrivDecision {
 }
 
 /// Determine whether a guest channel allocation requests physical-mode CE
-/// capability (bit 7 `DENY_PHYSICAL_MODE_CE` is 0, and the engine type is a CE
-/// or untyped/host-copy engine that may bind CE).
+/// capability on GA102: `COPY0` (`eng_type == 0x0b`) with bit 7
+/// (`DENY_PHYSICAL_MODE_CE`) clear.
 ///
-/// Note: Bit 23 (`SKIP_SCRUBBER`) is intentionally NOT trusted as the security
-/// boundary (PR #4 Astra scoping).
+/// Verified across both Linux 570.144 and Windows 572.83:
+/// - Only `COPY0` (`0x0b`) channels issue physical-mode CE work (RM kernel CE
+///   `ho=0x2` and WDDM KMD paging CE).
+/// - All other engines (`GR`, compute `0x0`, `COPY1..COPY9`, `NVDEC`, `NVENC`,
+///   `NVJPG`, `OFA`) are unconditionally forced `DENY_PHYSICAL_MODE_CE |
+///   DENY_AUTH_LEVEL_PRIV` in hardware.
+/// - Bit 23 (`SKIP_SCRUBBER`) is intentionally NOT trusted as the security
+///   boundary (PR #4 Astra scoping).
 pub fn chan_requests_phys_ce(guest_flags: u32, eng_type: u32) -> (req: bool)
     ensures
         (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32 ==> !req,
+        eng_type != 0x0bu32 ==> !req,
 {
     if (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32 {
         return false;
     }
-    // Engine type 0 (untyped / legacy), COPY0..COPY9 (`0x09..=0x12`), or
-    // kernel-internal channels that did not deny physical CE.
-    eng_type == 0u32 || (eng_type >= 0x09u32 && eng_type <= 0x12u32)
+    eng_type == 0x0bu32
 }
 
-/// Enforce host channel privilege policy on outgoing `NV_CHANNEL_ALLOC_PARAMS.flags`:
+/// Enforce host channel privilege policy on outgoing `NV_CHANNEL_ALLOC_PARAMS.flags`
+/// (called AFTER `remap_chan_upg` has remapped the VM's disjoint ChID bank):
 /// - On EVERY unshadowed channel (`!is_shadowed`), unconditionally sets
 ///   `NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE` (bit 7) AND
 ///   `NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV` (bit 22), proving hardware denies
-///   physical-mode CE on every unshadowed route.
-/// - On a host-shadowed channel (`is_shadowed`), clears guest `USERD_INDEX_*` /
-///   `USERD_INDEX_PAGE_*` bits so hardware uses the host-owned 4 KiB `hw_userd`
-///   at index 0, and still forces `DENY_AUTH_LEVEL_PRIV` (bit 22).
+///   physical-mode CE and privileged host methods on every unshadowed route.
+/// - On a host-shadowed channel (`is_shadowed`), preserves the VM-remapped
+///   `USERD_INDEX_*` / `USERD_INDEX_PAGE_*` ChID bank bits (GSP-RM uses
+///   `userdMem.base` directly for the host-owned 4 KiB `hw_userd` DMA page and
+///   uses `USERD_INDEX_PAGE_VALUE * 8 + USERD_INDEX_VALUE` for ChID allocation;
+///   every command word including `MEM_OP_D` is validated in immutable
+///   host-owned shadow storage).
 pub fn enforce_chan_alloc_flags(
     guest_flags: u32,
     is_shadowed: bool,
@@ -576,23 +585,14 @@ pub fn enforce_chan_alloc_flags(
             && (d.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV) != 0u32
         ),
         is_shadowed ==> (
-            (d.host_flags & NVOS04_FLAGS_USERD_INDEX_MASK) == 0u32
-            && (d.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV) != 0u32
+            d.host_flags == guest_flags
             && d.phys_ce_allowed == ((guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) == 0u32)
         ),
 {
     if is_shadowed {
-        let out = (guest_flags & !NVOS04_FLAGS_USERD_INDEX_MASK)
-            | NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV;
         let allow = (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) == 0u32;
-        proof {
-            assert((((guest_flags & !0x003f_ff00u32) | (1u32 << 22u32)) & 0x003f_ff00u32) == 0u32)
-                by (bit_vector);
-            assert((((guest_flags & !0x003f_ff00u32) | (1u32 << 22u32)) & (1u32 << 22u32)) != 0u32)
-                by (bit_vector);
-        }
         ChanPrivDecision {
-            host_flags: out,
+            host_flags: guest_flags,
             phys_ce_allowed: allow,
         }
     } else {

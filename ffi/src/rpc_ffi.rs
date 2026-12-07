@@ -14,8 +14,8 @@ use vgpu_core::rpc_med::{
 };
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_rpc::{
-    ChanAllocCommit, EnginePreAction, GoldenPromoteAction, PromoteEntryMeta, RPC_MAX_CHAN_INSTS,
-    RpcMedOps, RpcVmCfg, SingletonClaim, VasReserveLevel, mdev_handle_rpc_v1,
+    ChanAllocCommit, ChanShadowPrep, EnginePreAction, GoldenPromoteAction, PromoteEntryMeta,
+    RPC_MAX_CHAN_INSTS, RpcMedOps, RpcVmCfg, SingletonClaim, VasReserveLevel, mdev_handle_rpc_v1,
 };
 
 use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -45,6 +45,18 @@ pub struct VgpuRpcVmCfgC {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VgpuChanShadowPrepC {
+    pub shadow_hdl: u64,
+    pub gp_offset: u64,
+    pub gp_entries: u32,
+    pub pad: u32,
+    pub userd_dma: u64,
+    pub mthdbuf_dma: u64,
+    pub inst_dma: u64,
+}
+
+#[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct VgpuChanAllocCommitC {
     pub hc: u32,
@@ -63,6 +75,9 @@ pub struct VgpuChanAllocCommitC {
     pub inst_base: u64,
     pub errn_base: u64,
     pub userd_base: u64,
+    pub is_shadowed: u32,
+    pub pad2: u32,
+    pub shadow_hdl: u64,
 }
 
 #[repr(C)]
@@ -120,6 +135,16 @@ pub type VgpuRpcAllocRootCommitFn =
     unsafe extern "C" fn(ctx: *mut c_void, guest_hc: u32, host_hc: u32, hcls: u32) -> u32;
 pub type VgpuRpcAllocChanCommitFn =
     unsafe extern "C" fn(ctx: *mut c_void, info: *const VgpuChanAllocCommitC);
+pub type VgpuRpcAllocChanPrepShadowFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    guest_gp_entries: u32,
+    guest_inst_base: u64,
+    guest_inst_is_sys: u32,
+    guest_mthdbuf_sz: u64,
+    out_prep: *mut VgpuChanShadowPrepC,
+) -> i32;
+pub type VgpuRpcAllocChanAbortShadowFn =
+    unsafe extern "C" fn(ctx: *mut c_void, shadow_hdl: u64, definitely_rejected: u32);
 pub type VgpuRpcTripleU32Fn =
     unsafe extern "C" fn(ctx: *mut c_void, a: u32, b: u32, c: u32);
 pub type VgpuRpcEnginePreFn =
@@ -216,6 +241,9 @@ pub struct VgpuRpcMedOpsC {
     pub set_pd_prepare_and_mirror: Option<VgpuRpcSetPdPrepFn>,
     pub set_pd_commit: Option<VgpuRpcSetPdCommitFn>,
     pub unset_pd_commit: Option<VgpuRpcPairVoidFn>,
+    pub alloc_chan_prep_shadow: Option<VgpuRpcAllocChanPrepShadowFn>,
+    pub alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
+    pub is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
 }
 
 struct CRpcOps {
@@ -251,6 +279,9 @@ struct CRpcOps {
     set_pd_prepare_and_mirror: VgpuRpcSetPdPrepFn,
     set_pd_commit: VgpuRpcSetPdCommitFn,
     unset_pd_commit: VgpuRpcPairVoidFn,
+    alloc_chan_prep_shadow: Option<VgpuRpcAllocChanPrepShadowFn>,
+    alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
+    is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
 }
 
 impl RpcMedOps for CRpcOps {
@@ -344,6 +375,53 @@ impl RpcMedOps for CRpcOps {
         // SAFETY: Valid C callback.
         unsafe { (self.alloc_chan_has_slot)(self.ctx) != 0 }
     }
+    fn alloc_chan_prep_shadow(
+        &mut self,
+        guest_gp_entries: u32,
+        guest_inst_base: u64,
+        guest_inst_is_sys: bool,
+        guest_mthdbuf_sz: u64,
+    ) -> Option<ChanShadowPrep> {
+        let f = self.alloc_chan_prep_shadow?;
+        let mut out = VgpuChanShadowPrepC::default();
+        // SAFETY: Valid C callback; `out` is aligned and writable.
+        let rc = unsafe {
+            f(
+                self.ctx,
+                guest_gp_entries,
+                guest_inst_base,
+                u32::from(guest_inst_is_sys),
+                guest_mthdbuf_sz,
+                &raw mut out,
+            )
+        };
+        if rc == 0 {
+            Some(ChanShadowPrep {
+                shadow_hdl: out.shadow_hdl,
+                gp_offset: out.gp_offset,
+                gp_entries: out.gp_entries,
+                userd_dma: out.userd_dma,
+                mthdbuf_dma: out.mthdbuf_dma,
+                inst_dma: out.inst_dma,
+            })
+        } else {
+            None
+        }
+    }
+    fn alloc_chan_abort_shadow(&mut self, shadow_hdl: u64, definitely_rejected: bool) {
+        if let Some(f) = self.alloc_chan_abort_shadow {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx, shadow_hdl, u32::from(definitely_rejected)) };
+        }
+    }
+    fn is_shadowed_chan(&mut self, hc: u32, chan_ho: u32) -> bool {
+        if let Some(f) = self.is_shadowed_chan {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx, hc, chan_ho) != 0 }
+        } else {
+            false
+        }
+    }
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
         let c = VgpuChanAllocCommitC {
             hc: info.hc,
@@ -362,6 +440,9 @@ impl RpcMedOps for CRpcOps {
             inst_base: info.inst_base,
             errn_base: info.errn_base,
             userd_base: info.userd_base,
+            is_shadowed: u32::from(info.is_shadowed),
+            pad2: 0,
+            shadow_hdl: info.shadow_hdl,
         };
         // SAFETY: `&raw const c` is valid for the duration of the callback.
         unsafe { (self.alloc_chan_commit)(self.ctx, &raw const c) };
@@ -730,6 +811,9 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
         set_pd_prepare_and_mirror,
         set_pd_commit,
         unset_pd_commit,
+        alloc_chan_prep_shadow: c_ops.alloc_chan_prep_shadow,
+        alloc_chan_abort_shadow: c_ops.alloc_chan_abort_shadow,
+        is_shadowed_chan: c_ops.is_shadowed_chan,
     };
 
     mdev_handle_rpc_v1(

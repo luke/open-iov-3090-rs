@@ -27,6 +27,7 @@ use vgpu_core::ce_precopy::{
     PbHeader, PreCopyRangeLog, ce_launch_spans, ce_plan_phys_vid, decode_pb_header, is_ce_class,
     precopy_remap_fill_kind,
 };
+use vgpu_core::gmmu_ga102::{SHADOW_VA_HOLE_END, va_overlaps_shadow_hole};
 use vgpu_core::types::VramSlice;
 
 /// Maximum dirty PT pages recorded per GPFIFO batch (matches `m->ce_batch_dirty_pages`).
@@ -56,6 +57,97 @@ pub enum CeFailReason {
     PhysSrcBlocked = 7,
     PhysDstBlocked = 8,
     WalkFailed = 9,
+    ShadowHoleBlocked = 10,
+    IllegalMethod = 11,
+}
+
+/// Number of 32-bit dwords in a host-generated `NVC56F` completion PB segment
+/// (`SYS_MEMBAR` + 64-bit WFI semaphore release + guest sticky host_sem restore).
+pub const CE_COMPLETION_PB_DW: usize = 14;
+
+/// Validate a guest GPFIFO entry and rebuild a host GPE targeting the host-owned
+/// shadow pushbuffer span `(host_pb_va, host_dw)`.
+/// Validate a guest `NVC56F` GPFIFO entry and rebuild it pointing exclusively at
+/// host-owned shadow pushbuffer VA `host_pb_va` with length `host_dw` dwords.
+///
+/// Rejects conditional (`GP_ENTRY0[0]`), priv/reserved (`GP_ENTRY0[1]`), and
+/// reserved `GP_ENTRY1[8]`, as well as zero/oversized/misaligned/out-of-range
+/// spans. Preserves `GP_ENTRY1_LEVEL` (`bit 9`, linear `MAIN`/`SUBROUTINE`
+/// segment marker used by Windows WDDM) and `GP_ENTRY1_SYNC` (`bit 31`).
+#[must_use]
+pub fn ce_validate_and_rebuild_gpe(
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    host_pb_va: u64,
+    host_dw: u32,
+) -> Option<(u32, u32)> {
+    if (guest_gpe0 & 3u32) != 0u32 {
+        return None;
+    }
+    if (guest_gpe1 & (1u32 << 8)) != 0u32 {
+        return None;
+    }
+    if host_dw == 0u32 || host_dw > 65536u32 {
+        return None;
+    }
+    if (host_pb_va & 3u64) != 0u64 || host_pb_va >= SHADOW_VA_HOLE_END {
+        return None;
+    }
+    let ctrl_bits = guest_gpe1 & ((1u32 << 31) | (1u32 << 9));
+    let gpe0 = u32::try_from(host_pb_va & 0xffff_fffcu64).ok()?;
+    let hi8 = u32::try_from((host_pb_va >> 32) & 0xffu64).ok()?;
+    let gpe1 = hi8 | ((host_dw & 0x1f_ffffu32) << 10) | ctrl_bits;
+    Some((gpe0, gpe1))
+}
+
+/// Emit a host-generated `NVC56F` completion pushbuffer segment into `out`:
+/// 1. `MEM_OP_C(SYS_MEMBAR)` + `MEM_OP_D(MEMBAR)` — orders preceding CE DMA writes.
+/// 2. `SEM_ADDR_LO/HI(comp_va)` + `SEM_PAYLOAD_LO/HI(submit_seq)` +
+///    `SEM_EXECUTE(RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_64BIT)`.
+/// 3. Restore guest sticky `SEM_ADDR_LO/HI` + `SEM_PAYLOAD_LO/HI` without executing.
+#[must_use]
+pub fn ce_build_completion_pb(
+    out: &mut [u32],
+    comp_va: u64,
+    submit_seq: u64,
+    restore_sem_lo: u32,
+    restore_sem_hi: u32,
+    restore_sem_pay: u32,
+) -> Option<usize> {
+    if out.len() < CE_COMPLETION_PB_DW
+        || (comp_va & 7u64) != 0u64
+        || comp_va >= SHADOW_VA_HOLE_END
+        || submit_seq == 0u64
+    {
+        return None;
+    }
+    let lo = u32::try_from(comp_va & 0xffff_fffcu64).ok()?;
+    let hi = u32::try_from((comp_va >> 32) & 0xffu64).ok()?;
+    let seq_lo = u32::try_from(submit_seq & 0xffff_ffffu64).ok()?;
+    let seq_hi = u32::try_from(submit_seq >> 32).ok()?;
+
+    let words: [u32; CE_COMPLETION_PB_DW] = [
+        // INC_METHOD, subch 0, count 2, addr = 0x0030 >> 2 = 0x00c (MEM_OP_C, MEM_OP_D)
+        0x2002_000cu32,
+        0x0000_0000u32,         // NVC56F_MEM_OP_C_MEMBAR_TYPE_SYS_MEMBAR
+        5u32 << 27,             // NVC56F_MEM_OP_D_OPERATION_MEMBAR
+        // INC_METHOD, subch 0, count 5, addr = 0x005c >> 2 = 0x017 (SEM_ADDR_LO..SEM_EXECUTE)
+        0x2005_0017u32,
+        lo,
+        hi,
+        seq_lo,
+        seq_hi,
+        0x0110_0001u32,         // OPERATION_RELEASE(1) | RELEASE_WFI_EN(1<<20) | 64BIT(1<<24)
+        // INC_METHOD, subch 0, count 4, addr = 0x005c >> 2 = 0x017 (restore sticky guest SEM regs)
+        0x2004_0017u32,
+        restore_sem_lo,
+        restore_sem_hi,
+        restore_sem_pay,
+        0u32,
+    ];
+    let dst = out.get_mut(..CE_COMPLETION_PB_DW)?;
+    dst.copy_from_slice(&words);
+    Some(CE_COMPLETION_PB_DW)
 }
 
 /// Tri-state channel VA walk outcome so the CE scanner distinguishes confirmed
@@ -104,6 +196,7 @@ pub struct CeChanRegs {
 pub struct CeBatchState {
     pub regs: CeChanRegs,
     pub is_ce_chan: bool,
+    pub is_shadowed: bool,
     pub fence_pending: bool,
     pub slice: VramSlice,
     pub insts: [u64; CE_MAX_CHAN_INSTS],
@@ -158,6 +251,7 @@ impl CeBatchState {
         Self {
             regs: r,
             is_ce_chan,
+            is_shadowed: false,
             fence_pending,
             slice,
             insts,
@@ -319,6 +413,9 @@ fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val
         Some((_, d)) => d,
         None => u64::MAX,
     };
+    if dst_va != 0 && va_overlaps_shadow_hole(dst_va, dspan) {
+        return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, dspan);
+    }
     if dst_va != 0 && dspan <= 0x1_0000u64 {
         let Some(end) = dst_va.checked_add(dspan) else {
             st.precopy_log.mark_barrier();
@@ -387,6 +484,9 @@ fn handle_run_virt_launch<O: CeScanOps>(
     let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
     if dst_va == 0 {
         return true;
+    }
+    if va_overlaps_shadow_hole(dst_va, dst_span) {
+        return st.fail(CeFailReason::ShadowHoleBlocked, dst_va, dst_span);
     }
     if dst_span <= 0x1_0000u64 {
         let Some(end) = dst_va.checked_add(dst_span) else {
@@ -674,6 +774,10 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                                 let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
                                     | u64::from(st.regs.ce_sem_lo);
                                 if sva != 0 {
+                                    if va_overlaps_shadow_hole(sva, 16u64) {
+                                        st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
+                                        return CePbScanResult { ok: false, dirty };
+                                    }
                                     st.batch_sem_va = sva;
                                     st.batch_sem_val = st.regs.ce_sem_pay;
                                     st.batch_sem_valid = true;
@@ -697,7 +801,10 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                     return CePbScanResult { ok: false, dirty };
                 };
                 if end_i > dw {
-                    if (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0 && meth >= 0x0080 {
+                    if !st.is_shadowed
+                        && (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0
+                        && meth >= 0x0080
+                    {
                         st.regs.carry_non_ce_skip = u32::try_from(end_i.saturating_sub(dw)).unwrap_or(u32::MAX);
                         break;
                     }
@@ -744,6 +851,10 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
 
                     // Host channel semaphores & TLB invalidate (subch-independent).
                     match mcur {
+                        0x0004 | 0x0084 if st.is_shadowed => {
+                            st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+                            return CePbScanResult { ok: false, dirty };
+                        }
                         0x0010 => {
                             st.regs.host_sem_hi2 = val;
                             k = k.saturating_add(1);
@@ -763,6 +874,10 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                             let sop = val & 0xfu32;
                             let sva = ((u64::from(st.regs.host_sem_hi2 & 0x1_ffffu32)) << 32)
                                 | u64::from(st.regs.host_sem_lo2);
+                            if sva != 0 && va_overlaps_shadow_hole(sva, 16u64) {
+                                st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
+                                return CePbScanResult { ok: false, dirty };
+                            }
                             if sop == 2 {
                                 // Only trust as post-CE fence when RELEASE_WFI is enabled (bit 20 == 0).
                                 if ((val >> 20) & 1u32) == 0 {
@@ -801,9 +916,13 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                             let sop = val & 0x7u32;
                             let sva = ((u64::from(st.regs.host_sem_hi & 0x1_ffffu32)) << 32)
                                 | u64::from(st.regs.host_sem_lo);
+                            if sva != 0 && va_overlaps_shadow_hole(sva, 16u64) {
+                                st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
+                                return CePbScanResult { ok: false, dirty };
+                            }
                             if sop == 1 {
-                                // Only trust as post-CE fence when RELEASE_WFI is enabled (bit 16 == 0).
-                                if ((val >> 16) & 1u32) == 0 {
+                                // NVC56F_SEM_EXECUTE_RELEASE_WFI is bit 20 (1 = EN).
+                                if ((val >> 20) & 1u32) == 1 {
                                     st.batch_sem_va = sva;
                                     st.batch_sem_val = st.regs.host_sem_pay;
                                     st.batch_sem_valid = sva != 0;
@@ -827,13 +946,58 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                             continue;
                         }
                         0x0034 => {
-                            if ((val >> 27) & 0x1fu32) == 1 && (mem_op_c & 1u32) == 0 {
-                                if let Some(mp) = mem_op_c_p {
-                                    if let Some(slot) = pb.get_mut(mp) {
-                                        *slot = mem_op_c | 1u32; // PDB_ALL
-                                        dirty = true;
+                            let mop = (val >> 27) & 0x1fu32;
+                            match mop {
+                                // Safe unprivileged MEMBAR & L2 cache maintenance operations.
+                                0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x15 => {}
+                                // Privileged MMU_TLB_INVALIDATE (0x09) & TARGETED (0x0a):
+                                // reject replay modes, require MEM_OP_C in the same PB,
+                                // force PDB_ALL=1 and canonicalize TARGETED -> INVALIDATE
+                                // so guest cannot target another tenant's PDB.
+                                0x09 | 0x0a => {
+                                    if st.is_shadowed {
+                                        let replay = (mem_op_c >> 2) & 0x7u32;
+                                        let Some(mp) = mem_op_c_p else {
+                                            st.fail(
+                                                CeFailReason::IllegalMethod,
+                                                u64::from(mcur),
+                                                u64::from(val),
+                                            );
+                                            return CePbScanResult { ok: false, dirty };
+                                        };
+                                        if replay > 2 {
+                                            st.fail(
+                                                CeFailReason::IllegalMethod,
+                                                u64::from(mcur),
+                                                u64::from(mem_op_c),
+                                            );
+                                            return CePbScanResult { ok: false, dirty };
+                                        }
+                                        if (mem_op_c & 1u32) == 0 {
+                                            if let Some(slot) = pb.get_mut(mp) {
+                                                *slot = mem_op_c | 1u32; // PDB_ALL
+                                                mem_op_c |= 1u32;
+                                                dirty = true;
+                                            }
+                                        }
+                                        if mop == 0x0a {
+                                            if let Some(slot) = pb.get_mut(pos) {
+                                                *slot = (val & 0x07ff_ffffu32) | (0x09u32 << 27);
+                                                dirty = true;
+                                            }
+                                        }
                                     }
                                 }
+                                // Reject ACCESS_COUNTER_CLR (0x16) and all unknown MEM_OP_D ops on shadowed CE channels.
+                                _ if st.is_shadowed => {
+                                    st.fail(
+                                        CeFailReason::IllegalMethod,
+                                        u64::from(mcur),
+                                        u64::from(val),
+                                    );
+                                    return CePbScanResult { ok: false, dirty };
+                                }
+                                _ => {}
                             }
                             k = k.saturating_add(1);
                             continue;
@@ -983,6 +1147,10 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
                                 let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
                                     | u64::from(st.regs.ce_sem_lo);
                                 if sva != 0 {
+                                    if va_overlaps_shadow_hole(sva, 16u64) {
+                                        st.fail(CeFailReason::ShadowHoleBlocked, sva, 16u64);
+                                        return CePbScanResult { ok: false, dirty };
+                                    }
                                     st.batch_sem_va = sva;
                                     st.batch_sem_val = st.regs.ce_sem_pay;
                                     st.batch_sem_valid = true;
@@ -1450,5 +1618,107 @@ mod tests {
             assert!(!res_src.ok, "virtual-source walk error must fail-closed");
             assert_eq!(st_src_err.fail_reason, CeFailReason::WalkFailed);
         }
+    }
+
+    #[test]
+    fn shadow_hole_illegal_method_carry_skip_and_gpe_comp_builders() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x2000_0000,
+        };
+        let mut ops = MockOps::default();
+
+        // 1. Virtual DST targeting reserved shadow VA hole [0x00FF_E000_0000..0x0100_0000_0000) MUST fail.
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let mut pb = [
+            inc_hdr(4, 0x0408, 2),
+            0x0000_00ff, // out_hi -> 0x00FF_E01F_F000 (SHADOW_COMP_VA!)
+            0xe01f_f000,
+            inc_hdr(4, 0x0418, 2),
+            0x10,
+            1,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 8) | 2, // DST_VIRT
+        ];
+        assert!(!ce_scan_pb_v1(&mut st, &mut ops, &mut pb).ok);
+        assert_eq!(st.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+        // 2. Host semaphore (0x006c) targeting SHADOW_COMP_VA MUST fail.
+        let mut st2 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let mut pb2 = [
+            inc_hdr(0, 0x005c, 5),
+            0xe01f_f000,
+            0x0000_00ff,
+            1,
+            0,
+            0x0110_0001, // RELEASE | WFI | 64BIT
+        ];
+        assert!(!ce_scan_pb_v1(&mut st2, &mut ops, &mut pb2).ok);
+        assert_eq!(st2.fail_reason, CeFailReason::ShadowHoleBlocked);
+
+        // 3. NVC56F_ILLEGAL (0x0004) / CLEAR_FAULTED (0x0084) MUST fail on shadowed CE channels.
+        let mut st3 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st3.is_shadowed = true;
+        let mut pb3 = [inc_hdr(0, 0x0084, 1), 0];
+        assert!(!ce_scan_pb_v1(&mut st3, &mut ops, &mut pb3).ok);
+        assert_eq!(st3.fail_reason, CeFailReason::IllegalMethod);
+
+        // 4. Truncated non-CE header on shadowed CE channel MUST fail (no carry_non_ce_skip allowed).
+        let mut st4 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st4.is_shadowed = true;
+        let mut pb4 = [inc_hdr(1, 0x0200, 10), 0x1111_2222];
+        assert!(!ce_scan_pb_v1(&mut st4, &mut ops, &mut pb4).ok);
+        assert_eq!(st4.fail_reason, CeFailReason::TruncatedPb);
+
+        // 5. GPE validation/rebuild rejects conditional & reserved bits, preserves SYNC & LEVEL_SUBROUTINE.
+        assert!(ce_validate_and_rebuild_gpe(1, 0, 0x00ff_e001_0000, 16).is_none()); // conditional
+        assert!(ce_validate_and_rebuild_gpe(0, 1 << 8, 0x00ff_e001_0000, 16).is_none()); // reserved
+        assert_eq!(
+            ce_validate_and_rebuild_gpe(0, (1u32 << 31) | (1u32 << 9), 0x00ff_e001_0000, 16),
+            Some((0xe001_0000, 0x8000_02ff | (16u32 << 10)))
+        );
+
+        // 6. Completion PB builder emits 14 words with SYS_MEMBAR + 64-bit WFI RELEASE + restore.
+        let mut cpb = [0u32; CE_COMPLETION_PB_DW];
+        let n = ce_build_completion_pb(
+            &mut cpb,
+            0x00ff_e01f_f000,
+            0x1234_5678_9abc_def0,
+            0x100,
+            0x2,
+            0x42,
+        );
+        assert_eq!(n, Some(CE_COMPLETION_PB_DW));
+        assert_eq!(cpb[0], 0x2002_000c);
+        assert_eq!(cpb[4], 0xe01f_f000);
+        assert_eq!(cpb[5], 0x0000_00ff);
+        assert_eq!(cpb[6], 0x9abc_def0);
+        assert_eq!(cpb[7], 0x1234_5678);
+        assert_eq!(cpb[8], 0x0110_0001);
+        assert_eq!(cpb[10], 0x100);
+        assert_eq!(cpb[11], 0x2);
+        assert_eq!(cpb[12], 0x42);
+
+        // 7. MEM_OP_D (0x0034) allowlist: TARGETED (0x0a) -> INVALIDATE (0x09) + PDB_ALL=1;
+        //    ACCESS_COUNTER_CLR (0x16) and missing MEM_OP_C are rejected on shadowed CE channels.
+        let mut st7 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st7.is_shadowed = true;
+        let mut pb7 = [inc_hdr(0, 0x0030, 2), 0x0000_0000, 0x0au32 << 27];
+        let r7 = ce_scan_pb_v1(&mut st7, &mut ops, &mut pb7);
+        assert!(r7.ok && r7.dirty);
+        assert_eq!(pb7[1], 1); // PDB_ALL forced
+        assert_eq!((pb7[2] >> 27) & 0x1f, 0x09); // canonicalized to MMU_TLB_INVALIDATE
+
+        let mut st8 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st8.is_shadowed = true;
+        let mut pb8 = [inc_hdr(0, 0x0034, 1), 0x16u32 << 27]; // ACCESS_COUNTER_CLR
+        assert!(!ce_scan_pb_v1(&mut st8, &mut ops, &mut pb8).ok);
+        assert_eq!(st8.fail_reason, CeFailReason::IllegalMethod);
+
+        let mut st9 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st9.is_shadowed = true;
+        let mut pb9 = [inc_hdr(0, 0x0034, 1), 0x09u32 << 27]; // TLB_INVALIDATE without MEM_OP_C
+        assert!(!ce_scan_pb_v1(&mut st9, &mut ops, &mut pb9).ok);
+        assert_eq!(st9.fail_reason, CeFailReason::IllegalMethod);
     }
 }

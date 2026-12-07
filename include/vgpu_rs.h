@@ -1120,6 +1120,16 @@ struct vgpu_rpc_vm_cfg {
     uint32_t pad;
 };
 
+struct vgpu_chan_shadow_prep {
+    uint64_t shadow_hdl;
+    uint64_t gp_offset;
+    uint32_t gp_entries;
+    uint32_t pad;
+    uint64_t userd_dma;
+    uint64_t mthdbuf_dma;
+    uint64_t inst_dma;
+};
+
 struct vgpu_chan_alloc_commit {
     uint32_t hc;
     uint32_t hp;
@@ -1137,6 +1147,9 @@ struct vgpu_chan_alloc_commit {
     uint64_t inst_base;
     uint64_t errn_base;
     uint64_t userd_base;
+    uint32_t is_shadowed;
+    uint32_t pad2;
+    uint64_t shadow_hdl;
 };
 
 struct vgpu_vas_reserve_level {
@@ -1187,6 +1200,9 @@ struct vgpu_rpc_med_ops {
     int32_t  (*set_pd_prepare_and_mirror)(void *ctx, uint32_t hc, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, int32_t *out_slot, uint64_t *out_mirror_dma);
     void     (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
     void     (*unset_pd_commit)(void *ctx, uint32_t hc, uint32_t hvas);
+    int32_t  (*alloc_chan_prep_shadow)(void *ctx, uint32_t guest_gp_entries, uint64_t guest_inst_base, uint32_t guest_inst_is_sys, uint64_t guest_mthdbuf_sz, struct vgpu_chan_shadow_prep *out_prep);
+    void     (*alloc_chan_abort_shadow)(void *ctx, uint64_t shadow_hdl, uint32_t definitely_rejected);
+    uint32_t (*is_shadowed_chan)(void *ctx, uint32_t hc, uint32_t chan_ho);
 };
 
 int32_t  vgpu_mdev_handle_rpc_v1(
@@ -1215,6 +1231,12 @@ int32_t  vgpu_rpc_enforce_chan_flags_v1(uint32_t guest_flags, uint32_t is_shadow
 /* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
 #define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u
 #define VGPU_CE_SHADOW_MAX_LEASES     64u
+#define VGPU_CE_SHADOW_COMP_PB_DW     14u
+#define VGPU_CE_SHADOW_VA_HOLE_BASE   0x00FFE0000000ULL
+#define VGPU_CE_SHADOW_VA_HOLE_END    0x010000000000ULL
+#define VGPU_CE_SHADOW_GPFIFO_VA      0x00FFE0000000ULL
+#define VGPU_CE_SHADOW_PB_VA          0x00FFE0010000ULL
+#define VGPU_CE_SHADOW_COMP_VA        0x00FFE01FF000ULL
 
 struct vgpu_ce_shadow_reservation {
     uint32_t pb_start_dw;
@@ -1253,6 +1275,8 @@ int32_t  vgpu_ce_shadow_publish_v1(void *storage, uint64_t vm_gen, uint64_t chan
 int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t completed_seq, struct vgpu_ce_shadow_retire *out_summary);
 int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
 int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
+int32_t  vgpu_ce_shadow_rebuild_gpe_v1(uint32_t guest_gpe0, uint32_t guest_gpe1, uint64_t host_pb_va, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
+int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t comp_va, uint64_t submit_seq, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay, uint32_t *out_written_dw);
 
 #ifdef __cplusplus
 }

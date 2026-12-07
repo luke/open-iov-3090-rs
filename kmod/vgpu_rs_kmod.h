@@ -176,9 +176,6 @@ struct vgpu_rs_dev {
 	spinlock_t pf_stop_lock;
 	enum vgpu_pf_stop_state pf_stop_state;
 	struct completion pf_stop_done;
-	spinlock_t quarantine_list_lock;
-	struct list_head quarantined_pins; /* page-pinned + IOVA-retained entries on PF stop failure */
-	struct list_head quarantined_runs;
 	void *rusd_va;
 	dma_addr_t rusd_dma;
 };

@@ -1970,9 +1970,6 @@ static int __init vgpu_rs_init(void)
 	spin_lock_init(&d->pf_stop_lock);
 	init_completion(&d->pf_stop_done);
 	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
-	spin_lock_init(&d->quarantine_list_lock);
-	INIT_LIST_HEAD(&d->quarantined_pins);
-	INIT_LIST_HEAD(&d->quarantined_runs);
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	spin_lock_init(&d->pramin_lock);

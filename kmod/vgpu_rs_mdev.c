@@ -3457,6 +3457,11 @@ static bool guest_free_all_root_clients(struct vgpu_rs_mdev *m)
 		mutex_lock(&m->chan_lock);
 		m->root_client_count = 0;
 		mutex_unlock(&m->chan_lock);
+		/* Confirmed ordinary root teardown released every firmware object of this VM,
+		 * so clear any stale ambiguous ALLOC recovery record for session restart (Astra R10). */
+		mutex_lock(&m->pin_lock);
+		m->rpc_alloc_untracked = false;
+		mutex_unlock(&m->pin_lock);
 	}
 
 	mutex_lock(&m->map_lock);
@@ -4954,11 +4959,11 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 		mutex_lock(&m->map_lock);
 		vgpu_handlemap_remove(m->hmap, m->vm_id, m->generation, hr, NULL);
 		mutex_unlock(&m->map_lock);
+		mutex_lock(&m->chan_lock);
 		for (k = 0; k < ARRAY_SIZE(m->root_clients); k++) {
 			if (m->root_clients[k] == host_hr)
 				m->root_clients[k] = 0;
 		}
-		mutex_lock(&m->chan_lock);
 		for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 			if (m->chans[k].active && m->chans[k].hc == hr) {
 				unsigned long pflags;
@@ -5786,8 +5791,15 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 							mdev_bar1_mark_dirty(m);
 						}
 						if (m->slice.size > 0x200000ULL && pg == m->slice.size - 0x200000ULL) {
-							WRITE_ONCE(m->bar1_pd3e, 0);
-							WRITE_ONCE(m->bar1_revoked, false);
+							/* Legacy guest write to bar1PdeBase clears cached BAR1 root and
+							 * re-enables lazy discovery atomically under bar_root_lock (Astra R10 #3). */
+							unsigned long rflags;
+							spin_lock_irqsave(&m->bar_root_lock, rflags);
+							m->bar1_pd3e = 0;
+							m->bar1_revoked = false;
+							m->bar_root_epoch++;
+							atomic_inc(&m->bar_tlb_gen);
+							spin_unlock_irqrestore(&m->bar_root_lock, rflags);
 							mdev_bar1_mark_dirty(m);
 						} else if (test_bit(bit, m->bar1_pt_bloom)) {
 							mdev_bar1_mark_dirty(m);
@@ -6996,9 +7008,13 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		m->xp_cya1_init = false;
 		atomic_set(&m->doorbell_seen, 0);
 		atomic_set(&m->reset_pending, 0);
-		WRITE_ONCE(m->bar1_revoked, false);
-		WRITE_ONCE(m->bar1_pd3e, 0);
-		WRITE_ONCE(m->bar2_pd3e, 0);
+		spin_lock_irqsave(&m->bar_root_lock, flags);
+		m->bar1_revoked = false;
+		m->bar1_pd3e = 0;
+		m->bar2_pd3e = 0;
+		m->bar_root_epoch++;
+		atomic_inc(&m->bar_tlb_gen);
+		spin_unlock_irqrestore(&m->bar_root_lock, flags);
 		spin_lock_irqsave(&m->bar1_sync_lock, flags);
 		(void)vgpu_bar1_sync_init(&m->bar1_sync);
 		(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
@@ -8147,35 +8163,78 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 	return -ENOTTY;
 }
 
-/* Coordinated PF-wide sibling quarantine + hardware PCIe stop/reset escalation
- * called ONLY when both per-channel stop AND VM root teardown (or GPU MMU flush)
- * fail during VFIO dma_unmap (Astra R9 #10). Must be called with NO per-mdev
- * locks held so every sibling can be cleanly quarantined and drained. */
-static void mdev_quarantine_all_siblings_and_halt_pf(struct vgpu_rs_dev *d,
-						     struct vgpu_rs_mdev *caller)
+/* Coordinated single-leader PF-wide stop & hardware PCIe reset protocol (Astra R10 #10 & #11):
+ * - Under d->pf_stop_lock, exactly ONE caller transitions RUNNING -> IN_PROGRESS
+ *   and performs sibling quarantine, referenced-sibling drain (with d->mdev_lock
+ *   released BEFORE waiting, including the caller's own active_doorbells), and
+ *   vgpu_rs_pf_emergency_stop_and_reset(d, all_drained).
+ * - Every concurrent sibling caller waits outside per-mdev locks on d->pf_stop_done
+ *   and observes the exact same VGPU_PF_STOP_CONFIRMED vs VGPU_PF_STOP_FAILED result.
+ * - Must be called with NO per-mdev locks held. */
+static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 {
-	struct vgpu_rs_mdev *sib;
+	unsigned long flags;
+	bool is_leader = false;
 
 	if (!d)
-		return;
-	/* Latch pf_fatal_reset FIRST so no new sibling doorbell or host RPC can enter. */
-	WRITE_ONCE(d->pf_fatal_reset, true);
-	mutex_lock(&d->mdev_lock);
-	list_for_each_entry(sib, &d->mdev_list, list) {
-		mutex_lock(&sib->chan_lock);
-		if (sib->rel_fsm)
-			(void)vgpu_release_step(sib->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		sib->teardown_quarantined = true;
-		mutex_unlock(&sib->chan_lock);
+		return false;
+
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	if (d->pf_stop_state == VGPU_PF_STOP_CONFIRMED) {
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		return true;
 	}
-	list_for_each_entry(sib, &d->mdev_list, list) {
-		if (sib != caller)
-			(void)wait_event_timeout(sib->doorbell_wq,
-						 READ_ONCE(sib->active_doorbells) == 0u,
-						 msecs_to_jiffies(2000));
+	if (d->pf_stop_state == VGPU_PF_STOP_FAILED) {
+		spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+		return false;
 	}
-	mutex_unlock(&d->mdev_lock);
-	(void)vgpu_rs_pf_emergency_stop_and_reset(d);
+	if (d->pf_stop_state == VGPU_PF_STOP_RUNNING) {
+		d->pf_stop_state = VGPU_PF_STOP_IN_PROGRESS;
+		WRITE_ONCE(d->pf_fatal_reset, true);
+		is_leader = true;
+	}
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+
+	if (!is_leader) {
+		wait_for_completion(&d->pf_stop_done);
+		return READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED;
+	}
+
+	{
+		struct vgpu_rs_mdev *snap[VGPU_MDEV_MAX_VMS];
+		struct vgpu_rs_mdev *sib;
+		u32 cnt = 0, i;
+		bool all_drained = true;
+
+		/* Snapshot referenced mdevs under d->mdev_lock, quarantine every mdev,
+		 * and release d->mdev_lock BEFORE waiting on doorbell_wq (Astra R10). */
+		mutex_lock(&d->mdev_lock);
+		list_for_each_entry(sib, &d->mdev_list, list) {
+			mutex_lock(&sib->chan_lock);
+			if (sib->rel_fsm)
+				(void)vgpu_release_step(sib->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+			sib->teardown_quarantined = true;
+			mutex_unlock(&sib->chan_lock);
+			if (cnt < ARRAY_SIZE(snap) && sib->mdev) {
+				get_device(&sib->mdev->dev);
+				snap[cnt++] = sib;
+			} else {
+				all_drained = false;
+			}
+		}
+		mutex_unlock(&d->mdev_lock);
+
+		for (i = 0; i < cnt; i++) {
+			if (wait_event_timeout(snap[i]->doorbell_wq,
+					       READ_ONCE(snap[i]->active_doorbells) == 0u,
+					       msecs_to_jiffies(5000)) == 0) {
+				if (READ_ONCE(snap[i]->active_doorbells) != 0u)
+					all_drained = false;
+			}
+			put_device(&snap[i]->mdev->dev);
+		}
+		return vgpu_rs_pf_emergency_stop_and_reset(d, all_drained);
+	}
 }
 
 static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
@@ -8541,53 +8600,93 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	}
 	mdev_mark_pt_full_resync(m);
 
-	/* Catastrophic hardware escalation: if root teardown, BAR1 wipe, or GPU MMU
-	 * flush failed, drop per-mdev locks and execute coordinated PF-wide sibling
-	 * quarantine + PCIe Bus Master Disable + TRPND drain + PCIe function reset so
-	 * physical GPU DMA is positively stopped BEFORE dma_unmap_* / vfio_unpin_pages
-	 * (satisfies BOTH Linux DMA API and VFIO type1 unmap contracts, Astra R9 #10). */
-	if (need_pf_halt && !READ_ONCE(d->pf_fatal_reset)) {
-		mutex_unlock(&m->pin_lock);
-		mutex_unlock(&m->pt_lock);
-		mutex_unlock(&m->chan_lock);
-		mdev_quarantine_all_siblings_and_halt_pf(d, m);
-		mutex_lock(&m->chan_lock);
-		mutex_lock(&m->pt_lock);
-		mutex_lock(&m->pin_lock);
-	}
+	/* Catastrophic hardware escalation + concurrent sibling synchronization:
+	 * If this unmap requires PF halt OR any sibling has already entered PF stop
+	 * (d->pf_fatal_reset), drop per-mdev locks and wait for the single shared PF
+	 * stop leader's confirmed vs failed result (Astra R10 #10 & #11). */
+	{
+		bool pf_involved = need_pf_halt || READ_ONCE(d->pf_fatal_reset);
+		bool allow_dma_unmap = true;
 
-	/* ALWAYS revoke hardware IOMMU mappings (dma_unmap_*) and release VFIO
-	 * external pins (vfio_unpin_pages) for [iova..end) so Linux 7.0
-	 * vfio_iommu_type1 never loops into BUG_ON(++retries > 10) while the
-	 * IOMMU blocks any stray hardware DMA (Astra R8 #10). */
-	list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
-		if (pe->iova >= iova && pe->iova < end) {
-			hlist_del(&pe->hnode);
-			list_del(&pe->lnode);
-			dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
-			vfio_unpin_pages(&m->vdev, pe->iova, 1);
-			kfree(pe);
-			if (m->pin_count > 0)
-				m->pin_count--;
+		if (pf_involved) {
+			bool pf_stop_confirmed;
+
+			mutex_unlock(&m->pin_lock);
+			mutex_unlock(&m->pt_lock);
+			mutex_unlock(&m->chan_lock);
+			pf_stop_confirmed = mdev_wait_or_run_pf_stop(d);
+			mutex_lock(&m->chan_lock);
+			mutex_lock(&m->pt_lock);
+			mutex_lock(&m->pin_lock);
+			allow_dma_unmap = pf_stop_confirmed;
 		}
-	}
-	list_for_each_entry_safe(re, re_tmp, &m->run_list, lnode) {
-		u64 r_end = re->iova + ((u64)re->npages << 12);
-		if (re->iova < end && r_end > iova) {
-			u32 off = 0;
-			hlist_del(&re->hnode);
-			list_del(&re->lnode);
-			dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
-			sg_free_table(&re->sgt);
-			while (off < re->npages) {
-				u32 step = min_t(u32, re->npages - off, 512u);
-				vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
-				off += step;
+
+		/* Release VFIO external pins for [iova..end) cleanly in BOTH branches:
+		 * - When hardware stop / isolation is CONFIRMED (`allow_dma_unmap == true`):
+		 *   revoke IOMMU mappings via dma_unmap_* and release VFIO pins cleanly.
+		 * - When even PF PCIe stop/reset FAILED (`allow_dma_unmap == false`):
+		 *   pin each physical struct page with get_page() BEFORE vfio_unpin_pages(),
+		 *   SKIP dma_unmap_*, and quarantine pe/re on d->quarantined_{pins,runs}.
+		 *   This simultaneously (a) discharges VFIO type1 external pin accounting
+		 *   so Linux 7.0 never hits BUG_ON(++retries > 10), (b) prevents Linux from
+		 *   reallocating physical RAM pages while DMA is unconfirmed, and (c) keeps
+		 *   the IOMMU IOVA quarantined (Astra R10 #10). */
+		list_for_each_entry_safe(pe, pe_tmp, &m->pin_list, lnode) {
+			if (pe->iova >= iova && pe->iova < end) {
+				hlist_del(&pe->hnode);
+				list_del(&pe->lnode);
+				if (allow_dma_unmap) {
+					dma_unmap_page(&d->pdev->dev, pe->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+					vfio_unpin_pages(&m->vdev, pe->iova, 1);
+					kfree(pe);
+				} else {
+					unsigned long qflags;
+					if (pe->page)
+						get_page(pe->page);
+					vfio_unpin_pages(&m->vdev, pe->iova, 1);
+					spin_lock_irqsave(&d->quarantine_list_lock, qflags);
+					list_add_tail(&pe->lnode, &d->quarantined_pins);
+					spin_unlock_irqrestore(&d->quarantine_list_lock, qflags);
+				}
+				if (m->pin_count > 0)
+					m->pin_count--;
 			}
-			kfree(re->pages);
-			kfree(re);
-			if (m->run_count > 0)
-				m->run_count--;
+		}
+		list_for_each_entry_safe(re, re_tmp, &m->run_list, lnode) {
+			u64 r_end = re->iova + ((u64)re->npages << 12);
+			if (re->iova < end && r_end > iova) {
+				u32 off = 0;
+				hlist_del(&re->hnode);
+				list_del(&re->lnode);
+				if (allow_dma_unmap) {
+					dma_unmap_sgtable(&d->pdev->dev, &re->sgt, DMA_BIDIRECTIONAL, 0);
+					sg_free_table(&re->sgt);
+					while (off < re->npages) {
+						u32 step = min_t(u32, re->npages - off, 512u);
+						vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+						off += step;
+					}
+					kfree(re->pages);
+					kfree(re);
+				} else {
+					unsigned long qflags;
+					u32 pi;
+					for (pi = 0; pi < re->npages; pi++) {
+						if (re->pages && re->pages[pi])
+							get_page(re->pages[pi]);
+					}
+					while (off < re->npages) {
+						u32 step = min_t(u32, re->npages - off, 512u);
+						vfio_unpin_pages(&m->vdev, re->iova + ((u64)off << 12), step);
+						off += step;
+					}
+					spin_lock_irqsave(&d->quarantine_list_lock, qflags);
+					list_add_tail(&re->lnode, &d->quarantined_runs);
+					spin_unlock_irqrestore(&d->quarantine_list_lock, qflags);
+				}
+				if (m->run_count > 0)
+					m->run_count--;
+			}
 		}
 	}
 	m->unmap_inval_active = false;

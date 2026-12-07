@@ -1042,15 +1042,17 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 	return rc;
 }
 
-/* Catastrophic hardware-backed DMA-stop escalation (Astra R9 #10):
- * Called only if per-channel stop AND VM root teardown (or GPU MMU flush) fail
- * during VFIO dma_unmap. Disables PCIe Bus Master Enable in hardware, waits for
- * PCI_EXP_DEVSTA_TRPND (all pending PCIe DMA transactions drained), performs a
- * hardware PCIe function reset, and keeps Bus Master disabled + pf_fatal_reset
- * latched so physical DMA is positively stopped before dma_unmap_* / vfio_unpin_pages. */
-bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d)
+/* Catastrophic hardware-backed DMA-stop escalation (Astra R9/R10 #10 & #11):
+ * Called by the single PF stop leader after all siblings are quarantined & drained.
+ * Disables PCIe Bus Master Enable, waits for PCI_EXP_DEVSTA_TRPND, executes PCIe
+ * function reset, and records confirmed vs failed stop in d->pf_stop_state BEFORE
+ * waking waiting siblings via d->pf_stop_done. On failure, sets d->boot_leaked=true
+ * and leaves golden/boot staging protected (never authorizes forced #11 release). */
+bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained)
 {
 	int trpnd_ok, rst_rc;
+	bool confirmed;
+	unsigned long flags;
 
 	if (!d || !d->pdev)
 		return false;
@@ -1060,11 +1062,21 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d)
 	trpnd_ok = pci_wait_for_pending_transaction(d->pdev);
 	rst_rc = pci_reset_function(d->pdev);
 	pci_clear_master(d->pdev);
-	d->gsp_booted = false;
+	confirmed = (all_siblings_drained && trpnd_ok != 0 && rst_rc == 0);
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	if (confirmed) {
+		d->gsp_booted = false;
+		d->pf_stop_state = VGPU_PF_STOP_CONFIRMED;
+	} else {
+		d->boot_leaked = true;
+		d->pf_stop_state = VGPU_PF_STOP_FAILED;
+	}
+	complete_all(&d->pf_stop_done);
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
 	mutex_unlock(&d->rpc_lock);
-	pr_crit("vgpu_rs: EMERGENCY PF PCIe stop+reset executed (trpnd_ok=%d rst_rc=%d) — PF halted until reload\n",
-		trpnd_ok, rst_rc);
-	return (trpnd_ok != 0 && rst_rc == 0);
+	pr_crit("vgpu_rs: EMERGENCY PF PCIe stop+reset finished (drained=%d trpnd_ok=%d rst_rc=%d confirmed=%d)\n",
+		all_siblings_drained ? 1 : 0, trpnd_ok, rst_rc, confirmed ? 1 : 0);
+	return confirmed;
 }
 
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)
@@ -1088,7 +1100,13 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	int32_t rc;
 	u32 wpr2_hi, rv;
 
-	if (!d || !d->gsp_booted)
+	if (!d)
+		return 0;
+	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_FAILED) {
+		d->boot_leaked = true;
+		return -EIO;
+	}
+	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED || !d->gsp_booted)
 		return 0;
 
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
@@ -1901,10 +1919,11 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 		return;
 	vgpu_rs_mdev_exit(d);
 	run_teardown_if_needed(d);
-	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown confirms
-	 * WPR2_HI==0 & RISCV halted; retain quarantined DMA if teardown failed
-	 * so live firmware can never DMA into freed host pages (Astra R4 #11). */
-	vgpu_rs_mdev_release_golden(d, !d->boot_leaked && !d->gsp_booted);
+	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
+	 * stop confirms hardware is halted; retain quarantined DMA if either failed
+	 * so live firmware can never DMA into freed host pages (Astra R4/R10 #11). */
+	vgpu_rs_mdev_release_golden(d, !d->boot_leaked && !d->gsp_booted &&
+				       READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_FAILED);
 	free_boot_staging(d);
 	if (d->bar0_hi)
 		iounmap(d->bar0_hi);
@@ -1948,6 +1967,12 @@ static int __init vgpu_rs_init(void)
 		return -ENOMEM;
 
 	mutex_init(&d->rpc_lock);
+	spin_lock_init(&d->pf_stop_lock);
+	init_completion(&d->pf_stop_done);
+	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
+	spin_lock_init(&d->quarantine_list_lock);
+	INIT_LIST_HEAD(&d->quarantined_pins);
+	INIT_LIST_HEAD(&d->quarantined_runs);
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	spin_lock_init(&d->pramin_lock);

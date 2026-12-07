@@ -55,6 +55,13 @@ struct msgq_tx_hdr {
 	__le32 entry_off;
 };
 
+enum vgpu_pf_stop_state {
+	VGPU_PF_STOP_RUNNING = 0,
+	VGPU_PF_STOP_IN_PROGRESS = 1,
+	VGPU_PF_STOP_CONFIRMED = 2,
+	VGPU_PF_STOP_FAILED = 3,
+};
+
 struct vgpu_rs_dev {
 	struct pci_dev *pdev;
 	struct pci_dev *bridge;
@@ -165,7 +172,13 @@ struct vgpu_rs_dev {
 	struct vgpu_bar1_layout bar1_layout; /* Verus-verified single source of truth */
 	bool bar1_rebar_mode;
 	bool bar1_hw_ready;
-	bool pf_fatal_reset; /* set on emergency PF PCIe stop+reset; blocks all further host/guest HW ops (Astra R9 #10) */
+	bool pf_fatal_reset; /* set when PF stop begins; blocks all new host/guest HW ops (Astra R9/R10 #10) */
+	spinlock_t pf_stop_lock;
+	enum vgpu_pf_stop_state pf_stop_state;
+	struct completion pf_stop_done;
+	spinlock_t quarantine_list_lock;
+	struct list_head quarantined_pins; /* page-pinned + IOVA-retained entries on PF stop failure */
+	struct list_head quarantined_runs;
 	void *rusd_va;
 	dma_addr_t rusd_dma;
 };
@@ -185,7 +198,7 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev);
 int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object);
-bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d);
+bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained);
 
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);

@@ -776,3 +776,68 @@ fn prove_page_span_count_unaligned_and_overflow() {
         assert_eq!(pc2, 2);
     }
 }
+
+#[kani::proof]
+fn prove_rebar_bar1_layout_and_slot_isolation() {
+    use vgpu_core::bar1_rebar::{
+        bar1_slot_hw_offset, compute_bar1_layout, rebar_slot_pd0_location,
+        rebar_slot_pt_pool_offsets, BAR1_FULL_PD0_HALF_BYTES, BAR1_FULL_SLOT_BYTES,
+        BAR1_LEGACY_SLOT_BYTES, BAR1_PD0_SPAN_BYTES, BAR1_REBAR_PD0_POOL_OFF,
+        BAR1_REBAR_POOL_BYTES, BAR1_REBAR_PT_BIG_BYTES, BAR1_REBAR_PT_SMALL_BYTES,
+        BAR1_REBAR_SCRATCH_OFF, BAR1_REBAR_SLOT_PT_STRIDE,
+    };
+
+    let bar1_len: u64 = kani::any();
+    let pool_bytes: u64 = kani::any();
+    let layout = compute_bar1_layout(bar1_len, pool_bytes);
+
+    let s1: u32 = kani::any();
+    let s2: u32 = kani::any();
+
+    let o1 = bar1_slot_hw_offset(layout, s1);
+    let o2 = bar1_slot_hw_offset(layout, s2);
+    assert_eq!(o1.is_some(), s1 < layout.max_slots);
+    assert_eq!(o2.is_some(), s2 < layout.max_slots);
+
+    if let (Some(a), Some(b)) = (o1, o2) {
+        let gsp_reserved = if layout.rebar_mode {
+            BAR1_PD0_SPAN_BYTES
+        } else {
+            BAR1_LEGACY_SLOT_BYTES
+        };
+        assert!(a >= gsp_reserved);
+        assert!(b >= gsp_reserved);
+        assert!(a.checked_add(layout.mmap_size).unwrap() <= bar1_len);
+        assert!(b.checked_add(layout.mmap_size).unwrap() <= bar1_len);
+        if s1 != s2 {
+            assert!(a + layout.mmap_size <= b || b + layout.mmap_size <= a);
+        }
+    }
+
+    if layout.rebar_mode && s1 < layout.max_slots && s2 < layout.max_slots {
+        assert_eq!(layout.mmap_size, BAR1_FULL_SLOT_BYTES);
+        assert!(layout.pd1_count >= 1 && layout.pd1_count <= 12);
+        assert_eq!(layout.max_slots, layout.pd1_count * 2);
+
+        let (pd1_a, pd0_a) = rebar_slot_pd0_location(layout, s1).unwrap();
+        let (pd1_b, pd0_b) = rebar_slot_pd0_location(layout, s2).unwrap();
+        assert!(pd1_a >= 1 && pd1_a <= layout.pd1_count);
+        assert!(pd1_b >= 1 && pd1_b <= layout.pd1_count);
+        assert!(pd0_a >= BAR1_REBAR_PD0_POOL_OFF);
+        assert!(pd0_a + BAR1_FULL_PD0_HALF_BYTES <= BAR1_REBAR_SCRATCH_OFF);
+
+        let (pts_a, ptb_a) = rebar_slot_pt_pool_offsets(layout, s1).unwrap();
+        let (pts_b, _ptb_b) = rebar_slot_pt_pool_offsets(layout, s2).unwrap();
+        assert_eq!(pts_a % 4096, 0);
+        assert_eq!(ptb_a % 256, 0);
+        assert_eq!(ptb_a, pts_a + BAR1_REBAR_PT_SMALL_BYTES);
+        assert!(ptb_a + BAR1_REBAR_PT_BIG_BYTES <= BAR1_REBAR_PD0_POOL_OFF);
+        assert!(BAR1_REBAR_SCRATCH_OFF < BAR1_REBAR_POOL_BYTES);
+        assert!(BAR1_REBAR_POOL_BYTES <= pool_bytes);
+
+        if s1 != s2 {
+            assert!(pd0_a + BAR1_FULL_PD0_HALF_BYTES <= pd0_b || pd0_b + BAR1_FULL_PD0_HALF_BYTES <= pd0_a);
+            assert!(pts_a + BAR1_REBAR_SLOT_PT_STRIDE <= pts_b || pts_b + BAR1_REBAR_SLOT_PT_STRIDE <= pts_a);
+        }
+    }
+}

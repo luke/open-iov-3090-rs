@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/vgaarb.h>
+#include <linux/version.h>
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
 
@@ -44,6 +45,10 @@ MODULE_PARM_DESC(hazard_ack, "Must be set to 1 to claim physical GPU");
 static bool boot_gsp;
 module_param(boot_gsp, bool, 0444);
 MODULE_PARM_DESC(boot_gsp, "Boot real GA102 570.144 GSP-RM to INIT_DONE (default 0: read-only M3.0 probe)");
+
+static bool rebar_bar1 = true;
+module_param(rebar_bar1, bool, 0444);
+MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
 #define REG_PBUS_BAR0_WINDOW    0x00001700u
 #define REG_PRAMIN_BASE         0x00700000u
@@ -1512,18 +1517,28 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 				}
 			}
 		}
-		/* Reserve 2 MiB host-only VRAM pool for Phase C physical BAR1 PT_SMALL/PT_BIG
-		 * BEFORE vgpu_fbheap_build so Verus FbHeap guarantees zero guest slice overlap. */
-		if (usable_size >= (4ULL << 20)) {
-			d->bar1_vram_pt_pool = usable_base + usable_size - (2ULL << 20);
-			usable_size -= (2ULL << 20);
-			rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->bar1_vram_pt_pool, 2ULL << 20);
-			if (rc != VGPU_OK)
-				goto err_hw;
-			if (vgpu_rs_phys_vram_zero(d, d->bar1_vram_pt_pool, 2ULL << 20) != 0) {
-				pr_err("vgpu_rs: BAR1 VRAM PT pool scrub FAILED\n");
-				rc = -EIO;
-				goto err_hw;
+		/* Reserve host-only VRAM pool for Phase C physical BAR1 PD0/PT_SMALL/PT_BIG
+		 * BEFORE vgpu_fbheap_build so Verus FbHeap guarantees zero guest slice overlap.
+		 * Use 16 MiB when PF BAR1 >= 4 GiB (Native ReBAR: 12 PD0 pages + 24 x 544 KiB PT
+		 * tables + 2 MiB self-test scratch), else 2 MiB for legacy 3 x 64 MiB fallback. */
+		{
+			u64 want_pool = (pci_resource_len(d->pdev, 1) >= (4ULL << 30) &&
+					 usable_size >= (32ULL << 20))
+					? (16ULL << 20)
+					: (2ULL << 20);
+			if (usable_size >= want_pool + (2ULL << 20)) {
+				d->bar1_vram_pt_pool = usable_base + usable_size - want_pool;
+				d->bar1_vram_pt_pool_size = want_pool;
+				usable_size -= want_pool;
+				rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->bar1_vram_pt_pool, want_pool);
+				if (rc != VGPU_OK)
+					goto err_hw;
+				if (vgpu_rs_phys_vram_zero(d, d->bar1_vram_pt_pool, want_pool) != 0) {
+					pr_err("vgpu_rs: BAR1 VRAM PT pool (%llu MiB) scrub FAILED\n",
+					       want_pool >> 20);
+					rc = -EIO;
+					goto err_hw;
+				}
 			}
 		}
 		d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096, &d->rusd_dma, GFP_KERNEL);
@@ -1629,6 +1644,76 @@ static int parse_bdf(const char *s, int *dom, unsigned int *bus,
 	return -EINVAL;
 }
 
+/* Attempt native Linux PCIe Resizable BAR expansion of PF BAR1 from 256 MiB
+ * to 8 GiB (order 13, supporting 24 x 256 MiB full-BAR1 EPT slots) with clean
+ * fallback to 4 GiB (order 12, 14 x 256 MiB) or existing 256 MiB. Runs BEFORE
+ * pci_enable_device() while memory decoding is off. */
+static void vgpu_rs_try_rebar_bar1(struct pci_dev *pdev)
+{
+	static const int target_orders[] = { 13, 12 }; /* 8 GiB, 4 GiB */
+	resource_size_t cur_len;
+	u64 sizes_mask;
+	u16 cmd = 0;
+	int i;
+
+	if (!rebar_bar1 || !pdev)
+		return;
+
+	cur_len = pci_resource_len(pdev, 1);
+	if (cur_len >= (8ULL << 30)) {
+		pr_info("vgpu_rs: %s PF BAR1 already %llu MiB (native ReBAR active)\n",
+			pci_name(pdev), (u64)cur_len >> 20);
+		return;
+	}
+
+	sizes_mask = pci_rebar_get_possible_sizes(pdev, 1);
+	if (!sizes_mask) {
+		pr_info("vgpu_rs: %s PF BAR1 does not advertise PCIe Resizable BAR — keeping %llu MiB\n",
+			pci_name(pdev), (u64)cur_len >> 20);
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(target_orders); i++) {
+		int order = target_orders[i];
+		resource_size_t want_len = (resource_size_t)1ULL << (order + 20);
+		int rc;
+
+		if (cur_len >= want_len)
+			return;
+		if (!(sizes_mask & BIT_ULL(order)))
+			continue;
+
+		pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+		if (cmd & PCI_COMMAND_MEMORY)
+			pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+		rc = pci_resize_resource(pdev, 1, order, 0);
+#else
+		if (pdev->resource[1].parent)
+			pci_release_resource(pdev, 1);
+		if (pdev->resource[3].parent &&
+		    (pci_resource_flags(pdev, 3) & IORESOURCE_PREFETCH))
+			pci_release_resource(pdev, 3);
+		rc = pci_resize_resource(pdev, 1, order);
+		pci_assign_unassigned_bus_resources(pdev->bus);
+#endif
+		if (cmd & PCI_COMMAND_MEMORY)
+			pci_write_config_word(pdev, PCI_COMMAND, cmd);
+
+		if (rc == 0 && pci_resource_len(pdev, 1) >= want_len) {
+			pr_info("vgpu_rs: %s native PF ReBAR resized BAR1 %llu MiB -> %llu MiB (order=%d, phys=%pa)\n",
+				pci_name(pdev), (u64)cur_len >> 20,
+				(u64)pci_resource_len(pdev, 1) >> 20,
+				order, &pdev->resource[1].start);
+			return;
+		}
+		pr_warn("vgpu_rs: %s native PF ReBAR order=%d (%llu MiB) failed rc=%d (cur=%llu MiB), trying fallback\n",
+			pci_name(pdev), order, (u64)want_len >> 20, rc,
+			(u64)pci_resource_len(pdev, 1) >> 20);
+	}
+}
+
 static int probe_target_gpu(struct vgpu_rs_dev *d)
 {
 	struct vgpu_mmio_ops mmio = {
@@ -1643,6 +1728,8 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	uint32_t fb_mb, lmr, gfw, dbg, gsp_fuse, sec2_fuse;
 	uint64_t fb_bytes;
 	int rc;
+
+	vgpu_rs_try_rebar_bar1(d->pdev);
 
 	rc = pci_enable_device(d->pdev);
 	if (rc)

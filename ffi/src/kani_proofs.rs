@@ -18,11 +18,13 @@ use super::tcb_ffi::{
     VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_PREEMPT, VgpuBar1LayoutC, VgpuBar1SlotC,
     VgpuBar1SyncState, VgpuChanSubmitState, VgpuDoorbellTicket, VgpuFenceQueue, VgpuPendingFenceC,
     VgpuReleaseFsm, vgpu_bar1_layout_v1, vgpu_bar1_slot_v1, vgpu_bar1_sync_begin,
-    vgpu_bar1_sync_finish, vgpu_bar1_sync_init, vgpu_bar1_sync_needs,
-    vgpu_chan_submit_begin_prepare, vgpu_chan_submit_commit_doorbell, vgpu_chan_submit_init,
-    vgpu_chan_submit_note_flushed, vgpu_chan_submit_publish_active, vgpu_fence_eval_progress,
-    vgpu_fence_queue_get, vgpu_fence_queue_init, vgpu_fence_queue_push, vgpu_release_init,
-    vgpu_release_is_quarantined, vgpu_release_is_reusable, vgpu_release_step,
+    vgpu_bar1_sync_finish, vgpu_bar1_sync_init, vgpu_bar1_sync_needs, vgpu_build_sys_leaf_v1,
+    vgpu_build_vid_leaf_v1, vgpu_chan_submit_begin_prepare, vgpu_chan_submit_commit_doorbell,
+    vgpu_chan_submit_init, vgpu_chan_submit_note_flushed, vgpu_chan_submit_publish_active,
+    vgpu_fence_eval_progress, vgpu_fence_queue_get, vgpu_fence_queue_init, vgpu_fence_queue_push,
+    vgpu_policy_deferred_icmd_v1, vgpu_policy_engine_runlist_v1, vgpu_policy_foreign_root_v1,
+    vgpu_policy_internal_ctrl_v1, vgpu_release_init, vgpu_release_is_quarantined,
+    vgpu_release_is_reusable, vgpu_release_step,
 };
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
@@ -1059,5 +1061,89 @@ fn prove_bar1_layout_v1_forced_fallback_and_slot_overflow() {
         assert_eq!(vgpu_bar1_slot_v1(&l, s, 0x5_f010_0000, 0x5_ef40_0000, &mut slot), VGPU_OK);
         assert!(slot.hw_bar1_off >= 512u64 << 20);
         assert_eq!(slot.mmap_size, 256u64 << 20);
+    }
+}
+
+#[kani::proof]
+fn prove_policy_roles_and_unknowns() {
+    let cmd: u32 = kani::any();
+    let cls = cmd & 0xffff_0000;
+    let internal_ok = vgpu_policy_internal_ctrl_v1(cmd);
+    if cls != 0x2080_0000 && cls != 0x0080_0000 && cls != 0x0000_0000 {
+        assert_eq!(internal_ok, 0);
+    } else {
+        assert_eq!(internal_ok, 1);
+    }
+
+    let icmd: u32 = kani::any();
+    let def_ok = vgpu_policy_deferred_icmd_v1(icmd);
+    if icmd == 0x2080_012b {
+        assert_eq!(def_ok, 1);
+    } else if icmd == 0x2080_0a6c || icmd == 0 {
+        assert_eq!(def_ok, 0);
+    }
+
+    let gh: u32 = kani::any();
+    let pfx = gh & 0xffff_0000;
+    if (pfx >= 0xc1a1_0000 && pfx <= 0xc1b8_0000) || (pfx >= 0xc1d1_0000 && pfx <= 0xc1df_0000) {
+        assert_eq!(vgpu_policy_foreign_root_v1(gh, 0, 0xc1d0_0001, 1), 1);
+    }
+    assert_eq!(vgpu_policy_foreign_root_v1(0xc1d0_0001, 0, 0xc1d0_0001, 0), 1);
+    assert_eq!(vgpu_policy_foreign_root_v1(0xc1d0_0001, 0, 0xc1d0_0001, 1), 0);
+
+    let rl: u32 = kani::any();
+    if rl > 6 || rl == 5 {
+        assert_eq!(vgpu_policy_engine_runlist_v1(rl, 0, 1, 0, 1, 1), 0);
+    }
+}
+
+#[kani::proof]
+fn prove_build_vid_leaf_v1_alignment_slice_and_ro() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let gpte: u64 = kani::any();
+    let force_ro: u32 = kani::any();
+    let mut hpte: u64 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_build_vid_leaf_v1(sl_base, sl_size, gpte, 0x1000, 0, 0, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_build_vid_leaf_v1(sl_base, sl_size, gpte, 0x2000, 0, 0, &mut hpte),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_build_vid_leaf_v1(sl_base, sl_size, gpte, 0x1_0000, force_ro, 0, &mut hpte);
+        if rc == VGPU_OK {
+            let h_pa = ((hpte >> 8) & 0x01ff_ffff) << 12;
+            assert!(h_pa >= sl_base);
+            assert!(h_pa - sl_base <= sl_size - 0x1_0000);
+            assert_eq!(h_pa & 0xffff, 0);
+            assert!((hpte >> 56) <= 0x06);
+            if force_ro != 0 {
+                assert_ne!(hpte & (1u64 << 6), 0);
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_build_sys_leaf_v1_clears_priv_and_sanitizes_kind() {
+    let gpte: u64 = kani::any();
+    let hdma: u64 = kani::any();
+    let mut hpte: u64 = 0;
+
+    unsafe {
+        assert_eq!(vgpu_build_sys_leaf_v1(gpte, hdma, 0x1000, ptr::null_mut()), VGPU_ERR_INVAL);
+        let rc = vgpu_build_sys_leaf_v1(gpte, hdma, 0x1000, &mut hpte);
+        if rc == VGPU_OK {
+            assert_ne!(hpte & 1, 0);
+            let ap = (hpte >> 1) & 3;
+            assert!(ap == 2 || ap == 3);
+            assert_eq!(hpte & (1u64 << 5), 0);
+            assert!((hpte >> 56) <= 0x06);
+            assert_eq!(((hpte >> 8) & 0x0fff_ffff_ffff) << 12, hdma);
+        }
     }
 }

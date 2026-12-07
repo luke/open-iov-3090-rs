@@ -874,6 +874,13 @@ struct vgpu_bar1_slot {
 int32_t vgpu_bar1_layout_v1(uint64_t bar1_phys_len, uint64_t pool_bytes, uint32_t mode_cap, struct vgpu_bar1_layout *out);
 int32_t vgpu_bar1_slot_v1(const struct vgpu_bar1_layout *layout, uint32_t slot, uint64_t pd0_base_pa, uint64_t pool_base_pa, struct vgpu_bar1_slot *out);
 
+uint32_t vgpu_policy_internal_ctrl_v1(uint32_t cmd);
+uint32_t vgpu_policy_deferred_icmd_v1(uint32_t icmd);
+uint32_t vgpu_policy_foreign_root_v1(uint32_t gh, uint32_t is_internal, uint32_t host_client, uint32_t owned_in_map);
+uint32_t vgpu_policy_engine_runlist_v1(uint32_t req_runlist, uint32_t has_work_token, uint32_t is_ce, uint32_t has_gr, uint32_t is_nvdec, uint32_t is_nvenc);
+int32_t  vgpu_build_vid_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, uint32_t force_ro, uint32_t vol_policy, uint64_t *out_hpte);
+int32_t  vgpu_build_sys_leaf_v1(uint64_t gpte, uint64_t hdma, uint64_t leaf_bytes, uint64_t *out_hpte);
+
 #ifdef __cplusplus
 }
 #endif

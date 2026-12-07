@@ -623,10 +623,15 @@ pub fn plan_phys_ce_vid_copy(
     if !range_ok(guest_dst, len, slice.size) {
         return None;
     }
-    // `slice_ok` => `slice.base + slice.size <= FB_MAX_ADDR < u64::MAX`,
-    // `range_ok` => `guest_src + len <= slice.size` and `guest_dst + len <= slice.size`,
-    // so neither addition can overflow.
-    Some((slice.base + guest_src, slice.base + guest_dst))
+    let host_src = match slice.base.checked_add(guest_src) {
+        Some(v) => v,
+        None => return None,
+    };
+    let host_dst = match slice.base.checked_add(guest_dst) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some((host_src, host_dst))
 }
 
 /// Convenience wrapper over [`plan_phys_ce_vid_copy`] taking a [`PhysCeOp`] snapshot.

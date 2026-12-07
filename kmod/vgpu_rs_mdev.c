@@ -1469,16 +1469,15 @@ static bool mdev_overlaps_chan_inst(struct vgpu_rs_mdev *m, u64 g_fb, u64 len)
 
 static u64 mdev_sanitize_sys_pte(u64 gpte, u64 hdma)
 {
-	/* Preserve only safe GA102 leaf bits: VALID(0), AP(1..2), VOL(3), RO(6),
-	 * ATOMIC_DIS(7), KIND(56..63). Clear PRIV(5) and reserved bits (Astra #11). */
-	const u64 safe_attr_mask = 0xff000000000000cfULL;
-	return (gpte & safe_attr_mask) | (((hdma >> 12) & 0x0fffffffffffULL) << 8);
+	u64 hpte = 0ULL;
+	if (vgpu_build_sys_leaf_v1(gpte, hdma, 0x1000ULL, &hpte) != VGPU_OK)
+		return 0ULL;
+	return hpte;
 }
 
 static u64 mdev_mirror_leaf_pte(struct vgpu_rs_mdev *m, u64 gpte, u64 leaf_bytes,
 				u32 *vid_cnt, u32 *sys_cnt, bool *out_need_split)
 {
-	struct vgpu_rs_dev *d = m->parent;
 	u32 ap;
 
 	*out_need_split = false;
@@ -1487,48 +1486,27 @@ static u64 mdev_mirror_leaf_pte(struct vgpu_rs_mdev *m, u64 gpte, u64 leaf_bytes
 		return (gpte & 0x8ULL) ? gpte : 0ULL;
 	}
 	ap = (u32)((gpte >> 1) & 3ULL);
-	if (ap == 0u) { /* VID_MEM -> Verus-verified vgpu_vid_leaf_build + slice check */
+	if (ap == 0u) { /* VID_MEM -> Verus-verified vgpu_build_vid_leaf_v1 */
 		u64 hpte = 0;
 		u64 g_fb = ((gpte >> 8) & 0x01ffffffULL) << 12;
-		u64 g_fb_aligned = g_fb & ~(leaf_bytes - 1ULL);
-		u64 h_fb = m->slice.base + g_fb;
-		u64 h_fb_aligned = m->slice.base + g_fb_aligned;
-		/* Large VID leaf must be naturally aligned (Astra T3 #5). */
-		if (leaf_bytes > 0x1000ULL && g_fb != g_fb_aligned) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED unaligned VID leaf gpte=0x%llx g_fb=0x%llx leaf=0x%llx\n",
+		bool overlaps_inst = mdev_overlaps_chan_inst(m, g_fb, leaf_bytes);
+		if (vgpu_build_vid_leaf_v1(m->slice.base, m->slice.size, gpte,
+					   leaf_bytes, overlaps_inst ? 1u : 0u,
+					   0u, &hpte) != VGPU_OK) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED VID PTE gpte=0x%llx g_fb=0x%llx leaf=0x%llx\n",
 					    m->vm_id, gpte, g_fb, leaf_bytes);
 			return 0ULL;
 		}
-		if (h_fb < m->slice.base || h_fb_aligned < m->slice.base ||
-		    !mdev_fbheap_in_slice(d, &m->slice, h_fb_aligned, leaf_bytes)) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED VID PTE (oob) gpte=0x%llx g_fb=0x%llx leaf=0x%llx\n",
-					    m->vm_id, gpte, g_fb, leaf_bytes);
-			return 0ULL;
-		}
-		if (vgpu_vid_leaf_build(m->slice.base, m->slice.size, gpte, 0u, &hpte) != VGPU_OK) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED VID PTE (build) gpte=0x%llx g_fb=0x%llx leaf=0x%llx\n",
-					    m->vm_id, gpte, g_fb, leaf_bytes);
-			return 0ULL;
-		}
-		/* Prevent guest GPU shaders/CE from writing channel instance block PDB (Astra #6, T3 #5). */
-		if (mdev_overlaps_chan_inst(m, g_fb_aligned, leaf_bytes))
-			hpte |= (1ULL << 6); /* READ_ONLY */
 		(*vid_cnt)++;
 		return hpte;
 	}
-	if (ap == 2u || ap == 3u) { /* SYS_MEM -> pin guest GPA -> IOMMU-safe DMA */
+	if (ap == 2u || ap == 3u) { /* SYS_MEM -> pin guest GPA -> Verus-verified vgpu_build_sys_leaf_v1 */
 		u64 g_gpa = ((gpte >> 8) & 0x0fffffffffffULL) << 12;
-		u64 dma0 = 0, off;
+		u64 dma0 = 0, off, hpte = 0;
 		bool in_2m = false;
 		if (mdev_pin_gpa_ex(m, g_gpa, &dma0, &in_2m)) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED SYS PTE (pin0) gpte=0x%llx gpa=0x%llx leaf=0x%llx\n",
 					    m->vm_id, gpte, g_gpa, leaf_bytes);
-			return 0ULL;
-		}
-		/* Check 44-bit PFN representability & alignment (Astra #11). */
-		if ((dma0 & 0xfffULL) != 0ULL || (dma0 >> 56) != 0ULL) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED SYS PTE (unrepresentable dma=0x%llx)\n",
-					    m->vm_id, dma0);
 			return 0ULL;
 		}
 		/* Large SYS leaf requires base alignment to leaf_bytes; split if unaligned (Astra #11). */
@@ -1553,8 +1531,13 @@ static u64 mdev_mirror_leaf_pte(struct vgpu_rs_mdev *m, u64 gpte, u64 leaf_bytes
 				}
 			}
 		}
+		if (vgpu_build_sys_leaf_v1(gpte, dma0, leaf_bytes, &hpte) != VGPU_OK) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: DROPPED SYS PTE (sanitize) gpte=0x%llx dma=0x%llx leaf=0x%llx\n",
+					    m->vm_id, gpte, dma0, leaf_bytes);
+			return 0ULL;
+		}
 		(*sys_cnt)++;
-		return mdev_sanitize_sys_pte(gpte, dma0);
+		return hpte;
 	}
 	/* Refuse PEER (ap == 1) */
 	return 0ULL;
@@ -4009,20 +3992,7 @@ static void mdev_query_and_bind_token(struct vgpu_rs_mdev *m, struct vgpu_guest_
 
 static bool mdev_deferred_icmd_allowed(u32 icmd)
 {
-	switch (icmd) {
-	case 0x2080012bu: /* GPU_PROMOTE_CTX */
-	case 0x2080012cu: /* GPU_EVICT_CTX */
-	case 0x2080012du: /* GPU_INITIALIZE_CTX */
-	case 0x20801207u:
-	case 0x20801208u:
-	case 0x20801209u:
-	case 0x2080120au:
-	case 0x20801211u:
-	case 0x2080123au:
-		return true;
-	default:
-		return false;
-	}
+	return vgpu_policy_deferred_icmd_v1(icmd) != 0u;
 }
 
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
@@ -4046,32 +4016,22 @@ static bool mdev_is_internal_handle(struct vgpu_rs_dev *d, u32 gh)
 		      gh == d->static_info.h_internal_subdevice);
 }
 
-/* Reject any guest handle targeting another VM's or host's 0xc1dXxxxx root prefix (Astra #4). */
+/* Reject any guest handle targeting another VM's or host's 0xc1dXxxxx root prefix (Verus policy). */
 static bool mdev_is_foreign_root_handle(struct vgpu_rs_mdev *m, u32 gh)
 {
 	struct vgpu_rs_dev *d = m->parent;
-	u32 pfx = gh & 0xffff0000u;
+	bool is_int = mdev_is_internal_handle(d, gh);
+	bool owned = false;
 
-	if (!gh)
+	if (!gh || is_int)
 		return false;
-	if (mdev_is_internal_handle(d, gh))
-		return false;
-	/* Host client is 0xc1d00001; guest VMs use disjoint 0xc1a1xxxx..0xc1b8xxxx (24 VMs).
-	 * Guest-visible roots always use 0xc1d0xxxx (remapped via per-VM HandleMap to m->handle_prefix).
-	 * Any raw VM prefix (0xc1a1..0xc1b8 or 0xc1d1..0xc1df) from a guest is forged — reject it! */
-	if ((pfx >= 0xc1a10000u && pfx <= 0xc1b80000u) ||
-	    (pfx >= 0xc1d10000u && pfx <= 0xc1df0000u))
-		return true;
 	if (gh == d->host_client) {
-		/* Allow only if this VM itself owns guest handle 0xc1d00001 in its HandleMap. */
 		u32 hh = 0;
-		bool owned;
 		mutex_lock(&m->map_lock);
 		owned = (vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation, gh, &hh, NULL) == VGPU_OK);
 		mutex_unlock(&m->map_lock);
-		return !owned;
 	}
-	return false;
+	return vgpu_policy_foreign_root_v1(gh, is_int ? 1u : 0u, d->host_client, owned ? 1u : 0u) != 0u;
 }
 
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
@@ -4097,11 +4057,7 @@ static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
 
 static bool mdev_internal_ctrl_allowed(u32 cmd)
 {
-	u32 cls = cmd & 0xffff0000u;
-	/* OpenRM 570.144 legitimately issues NV0000/NV0080/NV2080 discovery & internal
-	 * subdevice CTRLs on hInternalClient during boot and UVM init; block all other
-	 * classes (e.g. foreign channel/ctx/display/debug classes) on hInternalClient. */
-	return cls == 0x20800000u || cls == 0x00800000u || cls == 0x00000000u;
+	return vgpu_policy_internal_ctrl_v1(cmd) != 0u;
 }
 
 static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
@@ -5948,7 +5904,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		struct vgpu_allowlist_decision dec;
 		memset(&dec, 0, sizeof(dec));
 		vgpu_allowlist_decide(VGPU_POLICY_ENFORCED, VGPU_ALLOW_KIND_RPC_FN, fn, &dec);
-		if (dec.action != VGPU_ACTION_FORWARD && fn != 66u && fn != 82u) {
+		if (dec.action != VGPU_ACTION_FORWARD) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: BLOCKED unallowlisted RPC fn=%u (act=%u len=%zu)\n",
 					    m->vm_id, fn, dec.action, payload_len);
 			guest_post_status_record(m, fn, 0x56u, rpc_seq, payload, payload_len);
@@ -6435,7 +6391,8 @@ static int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		}
 		return vfio_dma_rw(&m->vdev, pa, buf, len, write);
 	}
-	if (pa + len < pa || !mdev_fbheap_in_slice(d, &m->slice, m->slice.base + pa, len))
+	if (!vgpu_range_ok(pa, (u64)len, m->slice.size) ||
+	    !mdev_fbheap_in_slice(d, &m->slice, m->slice.base + pa, len))
 		return -ERANGE;
 	/* Protect EVERY active channel's inst+0x200..0x207 PDB across arbitrary overlaps (Astra #6). */
 	{
@@ -6944,18 +6901,14 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 							continue;
 						if (ch->work_token && (ch->work_token >> 16) != 0u)
 							continue;
-						/* Strict per-engine hardware runlist allowlist (Astra C4):
-						 * GR channels only runlist 0; async CE (LCE3/4) only 1..2;
-						 * NVDEC only 3..4; NVENC only 4 or 6 (GA102 NVENC0=6); one-time lock after binding. */
-						if (req_runlist == 0u)
-							rl_ok = (!ch->work_token);
-						else if ((req_runlist == 1u || req_runlist == 2u) &&
-							 (ch->is_ce_chan || ch->is_phys_ce) && !ch->has_gr_obj)
-							rl_ok = true;
-						else if ((req_runlist == 3u || req_runlist == 4u) && ch->is_nvdec_chan)
-							rl_ok = true;
-						else if ((req_runlist == 4u || req_runlist == 6u) && ch->is_nvenc_chan)
-							rl_ok = true;
+						/* Strict Verus-proved per-engine hardware runlist allowlist (Astra C4). */
+						rl_ok = (vgpu_policy_engine_runlist_v1(
+								req_runlist,
+								ch->work_token ? 1u : 0u,
+								(ch->is_ce_chan || ch->is_phys_ce) ? 1u : 0u,
+								ch->has_gr_obj ? 1u : 0u,
+								ch->is_nvdec_chan ? 1u : 0u,
+								ch->is_nvenc_chan ? 1u : 0u) != 0u);
 						if (!rl_ok)
 							continue;
 						gchid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);

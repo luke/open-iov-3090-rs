@@ -53,11 +53,15 @@ SYMS := \
 	vgpu_fence_eval_progress \
 	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
 	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
-	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1
+	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
+	vgpu_policy_internal_ctrl_v1 vgpu_policy_deferred_icmd_v1 \
+	vgpu_policy_foreign_root_v1 vgpu_policy_engine_runlist_v1 \
+	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1
 
 TCB_SYMS := \
-	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole \
-	vgpu_sanitize_kind vgpu_ce_guard_init vgpu_ce_guard_step \
+	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
+	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
+	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide \
 	vgpu_release_storage_size vgpu_release_storage_align \
 	vgpu_release_init vgpu_release_step \
@@ -73,7 +77,10 @@ TCB_SYMS := \
 	vgpu_fence_eval_progress \
 	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
 	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
-	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1
+	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
+	vgpu_policy_internal_ctrl_v1 vgpu_policy_deferred_icmd_v1 \
+	vgpu_policy_foreign_root_v1 vgpu_policy_engine_runlist_v1 \
+	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \

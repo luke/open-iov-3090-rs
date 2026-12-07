@@ -276,7 +276,14 @@ pub fn vid_leaf_in_slice(sl: VramSlice, hpte: u64) -> (r: bool)
         return false;
     }
     let addr = addr4k(hpte, true);
-    addr >= sl.base && addr - sl.base <= sl.size - PAGE_4K
+    let max_off = match sl.size.checked_sub(PAGE_4K) {
+        Some(v) => v,
+        None => return false,
+    };
+    match addr.checked_sub(sl.base) {
+        Some(off) => off <= max_off,
+        None => false,
+    }
 }
 
 /// Runtime verifier matching [`spec_vid_leaf_64k_in_slice`].
@@ -296,7 +303,17 @@ pub fn vid_leaf_64k_in_slice(sl: VramSlice, hpte: u64) -> (r: bool)
         return false;
     }
     let addr = addr4k(hpte, true);
-    (addr & PAGE_64K_MASK) == 0 && addr >= sl.base && addr - sl.base <= sl.size - PAGE_64K
+    if (addr & PAGE_64K_MASK) != 0 {
+        return false;
+    }
+    let max_off = match sl.size.checked_sub(PAGE_64K) {
+        Some(v) => v,
+        None => return false,
+    };
+    match addr.checked_sub(sl.base) {
+        Some(off) => off <= max_off,
+        None => false,
+    }
 }
 
 /// Construct a host 4 KiB VIDEO leaf relocated into `sl` from guest PTE `gpte`
@@ -324,10 +341,17 @@ pub fn build_vid_leaf(sl: VramSlice, gpte: u64, vol_policy: VolPolicy) -> (r: Op
         return None;
     }
     let off = addr4k(gpte, true);
-    if off > sl.size - PAGE_4K {
+    let max_off = match sl.size.checked_sub(PAGE_4K) {
+        Some(v) => v,
+        None => return None,
+    };
+    if off > max_off {
         return None;
     }
-    let pa = sl.base + off;
+    let pa = match sl.base.checked_add(off) {
+        Some(v) => v,
+        None => return None,
+    };
     let sk = sanitize_kind(pte_kind(gpte));
     let vol_bit: u64 = match vol_policy {
         VolPolicy::Guest => gpte & PTE_VOL,
@@ -382,10 +406,17 @@ pub fn build_vid_leaf_64k(sl: VramSlice, gpte: u64, vol_policy: VolPolicy) -> (r
         return None;
     }
     let off = addr4k(gpte, true);
-    if (off & PAGE_64K_MASK) != 0 || off > sl.size - PAGE_64K {
+    let max_off = match sl.size.checked_sub(PAGE_64K) {
+        Some(v) => v,
+        None => return None,
+    };
+    if (off & PAGE_64K_MASK) != 0 || off > max_off {
         return None;
     }
-    let pa = sl.base + off;
+    let pa = match sl.base.checked_add(off) {
+        Some(v) => v,
+        None => return None,
+    };
     let sk = sanitize_kind(pte_kind(gpte));
     let vol_bit: u64 = match vol_policy {
         VolPolicy::Guest => gpte & PTE_VOL,
@@ -455,6 +486,211 @@ pub fn build_sys_leaf(
         | ((sk.kind as u64) << PTE_KIND_SHIFT);
     proof {
         lemma_sys_leaf_bits(gpte, page.hpa, sk.kind);
+    }
+    Some(hpte)
+}
+
+/// Safe attribute mask for mediated GA102 SYS_MEM leaves (`mdev_sanitize_sys_pte`):
+/// preserves `VALID(0)`, `AP(1..2)`, `VOL(3)`, `RO(6)`, `ATOMIC_DIS(7)` while
+/// clearing `PRIV(5)` and all reserved bits. `KIND(56..63)` is always replaced
+/// by `sanitize_kind`.
+pub const SYS_SAFE_ATTR_MASK: u64 = 0x0000_0000_0000_00cfu64;
+
+/// GA102 44-bit SYS PFN mask (56-bit physical address space, 4 KiB aligned).
+pub const SYS_44BIT_PFN_MASK: u64 = 0x0fff_ffff_ffffu64;
+
+/// Valid GA102 leaf page size predicate (`4 KiB`, `64 KiB`, or `2 MiB`).
+pub open spec fn spec_leaf_size_ok(leaf_bytes: u64) -> bool {
+    leaf_bytes == PAGE_4K || leaf_bytes == PAGE_64K || leaf_bytes == WIN_2M
+}
+
+/// Build an aligned 4 KiB / 64 KiB / 2 MiB VID_MEM host leaf inside `sl`,
+/// optionally forcing `READ_ONLY` (bit 6) when the leaf overlaps a channel
+/// instance block (Astra C1).
+///
+/// Guarantees:
+/// - Rejects invalid/non-VID PTEs, unsupported `leaf_bytes`, misaligned guest
+///   offsets, or any leaf whose `[sl.base + off, sl.base + off + leaf_bytes)`
+///   escapes `[sl.base, sl.base + sl.size)`.
+/// - Always outputs an uncompressed sanitized `KIND` (`0x00..=0x06`) and sets
+///   `READ_ONLY` (bit 6) whenever `force_ro` is true.
+pub fn build_vid_leaf_aligned(
+    sl: VramSlice,
+    gpte: u64,
+    leaf_bytes: u64,
+    force_ro: bool,
+    vol_policy: VolPolicy,
+) -> (r: Option<u64>)
+    ensures
+        r matches Some(hpte) ==> (
+            spec_leaf_size_ok(leaf_bytes)
+                && spec_vid_leaf_in_slice(sl, hpte)
+                && is_uncompressed_kind(spec_pte_kind(hpte))
+                && spec_pte_kind(hpte) == spec_sanitize_kind(spec_pte_kind(gpte)).kind
+                && (spec_addr4k(gpte, true) & ((leaf_bytes - 1u64) as u64)) == 0u64
+                && spec_addr4k(hpte, true) == (sl.base + spec_addr4k(gpte, true)) as u64
+                && (spec_addr4k(gpte, true) as int) + (leaf_bytes as int) <= (sl.size as int)
+                && (force_ro ==> (hpte & (1u64 << 6u64)) != 0u64)
+        ),
+        !spec_leaf_size_ok(leaf_bytes) ==> r.is_none(),
+{
+    if leaf_bytes != PAGE_4K && leaf_bytes != PAGE_64K && leaf_bytes != WIN_2M {
+        return None;
+    }
+    if !slice_ok(sl) {
+        return None;
+    }
+    proof { lemma_slice_size_ge_win(sl); }
+    if !entry_valid(gpte) || (gpte & PTE_AP_MASK) != PTE_AP_VIDEO {
+        return None;
+    }
+    let off = addr4k(gpte, true);
+    let align_mask = match leaf_bytes.checked_sub(1) {
+        Some(m) => m,
+        None => return None,
+    };
+    if (off & align_mask) != 0 {
+        return None;
+    }
+    let max_off = match sl.size.checked_sub(leaf_bytes) {
+        Some(v) => v,
+        None => return None,
+    };
+    if off > max_off {
+        return None;
+    }
+    let pa = match sl.base.checked_add(off) {
+        Some(v) => v,
+        None => return None,
+    };
+    let sk = sanitize_kind(pte_kind(gpte));
+    let vol_bit: u64 = match vol_policy {
+        VolPolicy::Guest => gpte & PTE_VOL,
+        VolPolicy::Force1 => PTE_VOL,
+        VolPolicy::Force0 => 0,
+    };
+    let ro_bit: u64 = if force_ro { 1u64 << 6 } else { 0 };
+    let guest_bits: u64 = (gpte & PTE_GUEST_BITS) | ro_bit;
+    let hpte: u64 = PTE_VALID
+        | guest_bits
+        | vol_bit
+        | ((pa >> 12) << PTE_ADDR_SHIFT)
+        | ((sk.kind as u64) << PTE_KIND_SHIFT);
+    proof {
+        let b = sl.base;
+        assert(
+            (b & 0x1f_ffffu64) == 0u64
+                && (off & 0xfffu64) == 0u64
+                && b <= 0x20_0000_0000u64
+                && off <= 0x20_0000_0000u64
+                ==> ((add(b, off) & 0xfffu64) == 0u64)
+        ) by (bit_vector);
+        assert((gpte & PTE_VOL) == 0u64 || (gpte & PTE_VOL) == PTE_VOL) by (bit_vector);
+        assert(pa == add(b, off));
+        assert(FB_MAX_ADDR == 0x20_0000_0000u64) by (bit_vector);
+        assert(pa <= VID_ADDR_MAX);
+        assert(off <= sl.size - PAGE_4K);
+        let gpte_ro: u64 = gpte | ro_bit;
+        assert(PTE_VALID == 0x1u64 && PTE_GUEST_BITS == 0x60u64 && PTE_ADDR_SHIFT == 8u64 && PTE_KIND_SHIFT == 56u64) by (bit_vector);
+        assert((1u64 << 6u64) == 0x40u64) by (bit_vector);
+        assert(
+            (ro_bit == 0u64 || ro_bit == 0x40u64)
+                ==> (((gpte | ro_bit) & 0x60u64) == ((gpte & 0x60u64) | ro_bit))
+        ) by (bit_vector);
+        assert((gpte_ro & PTE_GUEST_BITS) == ((gpte & PTE_GUEST_BITS) | ro_bit));
+        lemma_vid_leaf_bits(gpte_ro, pa, vol_bit, sk.kind);
+        let k: u64 = sk.kind as u64;
+        assert(
+            (ro_bit == 0x40u64) ==> (((0x1u64 | ((gpte & 0x60u64) | ro_bit) | vol_bit | ((pa >> 12u64) << 8u64) | (k << 56u64)) & 0x40u64) != 0u64)
+        ) by (bit_vector);
+        assert(force_ro ==> (hpte & (1u64 << 6u64)) != 0u64);
+    }
+    Some(hpte)
+}
+
+/// Sanitize a guest GA102 SYS_MEM leaf (`SYS_COH` or `SYS_NCOH`) targeting
+/// IOMMU-mapped host DMA address `hdma` (replaces C `mdev_sanitize_sys_pte`).
+///
+/// Guarantees:
+/// - Accepts only valid `SYS_COH (2)` or `SYS_NCOH (3)` leaves (`PEER` refused).
+/// - Requires `leaf_bytes ∈ {4K, 64K, 2M}`, `hdma` aligned to `leaf_bytes`,
+///   and `hdma` representable in 44-bit PFN (`hdma >> 56 == 0`).
+/// - Preserves ONLY `VALID(0)`, `AP(1..2)`, `VOL(3)`, `RO(6)`, `ATOMIC_DIS(7)`
+///   and sanitized `KIND(56..63)`; ALWAYS clears `PRIV(5)` and reserved bits.
+pub fn build_sys_leaf_sanitized(
+    gpte: u64,
+    hdma: u64,
+    leaf_bytes: u64,
+) -> (r: Option<u64>)
+    ensures
+        !spec_leaf_size_ok(leaf_bytes) ==> r.is_none(),
+        r matches Some(hpte) ==> (
+            spec_leaf_size_ok(leaf_bytes)
+                && (hpte & PTE_VALID) != 0u64
+                && (ap_bits(hpte) == 2u64 || ap_bits(hpte) == 3u64)
+                && (hpte & (1u64 << 5u64)) == 0u64
+                && (hdma & ((leaf_bytes - 1u64) as u64)) == 0u64
+                && (hdma >> 56u64) == 0u64
+                && is_uncompressed_kind(spec_pte_kind(hpte))
+                && spec_pte_kind(hpte) == spec_sanitize_kind(spec_pte_kind(gpte)).kind
+                && (((hpte >> 8u64) & SYS_44BIT_PFN_MASK) << 12u64) == hdma
+        ),
+{
+    if leaf_bytes != PAGE_4K && leaf_bytes != PAGE_64K && leaf_bytes != WIN_2M {
+        return None;
+    }
+    if !entry_valid(gpte) {
+        return None;
+    }
+    let ap = (gpte >> 1) & 3;
+    if ap != 2 && ap != 3 {
+        return None;
+    }
+    let align_mask = match leaf_bytes.checked_sub(1) {
+        Some(m) => m,
+        None => return None,
+    };
+    if (hdma & align_mask) != 0 || (hdma >> 56) != 0 {
+        return None;
+    }
+    let sk = sanitize_kind(pte_kind(gpte));
+    let hpte: u64 = (gpte & SYS_SAFE_ATTR_MASK)
+        | (((hdma >> 12) & SYS_44BIT_PFN_MASK) << PTE_ADDR_SHIFT)
+        | ((sk.kind as u64) << PTE_KIND_SHIFT);
+    proof {
+        let k: u64 = sk.kind as u64;
+        assert(k <= 6u64);
+        assert((1u64 << 5u64) == 0x20u64) by (bit_vector);
+        assert(PTE_VALID == 0x1u64 && PTE_ADDR_SHIFT == 8u64 && PTE_KIND_SHIFT == 56u64) by (bit_vector);
+        assert(SYS_SAFE_ATTR_MASK == 0x0000_0000_0000_00cfu64 && SYS_44BIT_PFN_MASK == 0x0fff_ffff_ffffu64) by (bit_vector);
+        assert((hdma & 0xfffu64) == 0u64) by (bit_vector)
+            requires
+                (leaf_bytes == 0x1000u64 || leaf_bytes == 0x10000u64 || leaf_bytes == 0x200000u64),
+                align_mask == sub(leaf_bytes, 1u64),
+                (hdma & align_mask) == 0u64;
+        assert(
+            (gpte & 1u64) != 0u64
+                && (((gpte >> 1u64) & 3u64) == 2u64 || ((gpte >> 1u64) & 3u64) == 3u64)
+                && (hdma & 0xfffu64) == 0u64
+                && (hdma >> 56u64) == 0u64
+                && k <= 6u64
+                ==> ({
+                    let h: u64 = (gpte & 0x0000_0000_0000_00cfu64)
+                        | (((hdma >> 12u64) & 0x0fff_ffff_ffffu64) << 8u64)
+                        | (k << 56u64);
+                    (h & 1u64) != 0u64
+                        && (((h >> 1u64) & 3u64) == 2u64 || ((h >> 1u64) & 3u64) == 3u64)
+                        && (h & 0x20u64) == 0u64
+                        && ((h >> 56u64) & 0xffu64) == k
+                        && (((h >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64) == hdma
+                })
+        ) by (bit_vector);
+        assert(hpte == ((gpte & 0x0000_0000_0000_00cfu64)
+            | (((hdma >> 12u64) & 0x0fff_ffff_ffffu64) << 8u64)
+            | (k << 56u64)));
+        assert(spec_pte_kind(hpte) == sk.kind);
+        assert((hpte & (1u64 << 5u64)) == 0u64);
+        assert((((hpte >> 8u64) & SYS_44BIT_PFN_MASK) << 12u64) == hdma);
     }
     Some(hpte)
 }

@@ -973,10 +973,15 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	size_t rlen = 0;
 	int32_t rc;
 
-	if (!d || !d->gsp_booted || !d->rpc_tx_buf || !d->rpc_rx_buf)
+	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
+	    !d->rpc_tx_buf || !d->rpc_rx_buf)
 		return -ENODEV;
 
 	mutex_lock(&d->rpc_lock);
+	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
+		mutex_unlock(&d->rpc_lock);
+		return -ENODEV;
+	}
 	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
 			     function, req, req_len,
 			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -1022,13 +1027,44 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 	struct vgpu_queue_ops qops = { .ctx = d, .submit = kmod_queue_submit, .poll_status = kmod_queue_poll_status };
 	int rc;
 
+	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset))
+		return -ENODEV;
 	mutex_lock(&d->rpc_lock);
+	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
+		mutex_unlock(&d->rpc_lock);
+		return -ENODEV;
+	}
 	rc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
 				 d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 				 d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 				 h_root, h_parent, h_object);
 	mutex_unlock(&d->rpc_lock);
 	return rc;
+}
+
+/* Catastrophic hardware-backed DMA-stop escalation (Astra R9 #10):
+ * Called only if per-channel stop AND VM root teardown (or GPU MMU flush) fail
+ * during VFIO dma_unmap. Disables PCIe Bus Master Enable in hardware, waits for
+ * PCI_EXP_DEVSTA_TRPND (all pending PCIe DMA transactions drained), performs a
+ * hardware PCIe function reset, and keeps Bus Master disabled + pf_fatal_reset
+ * latched so physical DMA is positively stopped before dma_unmap_* / vfio_unpin_pages. */
+bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d)
+{
+	int trpnd_ok, rst_rc;
+
+	if (!d || !d->pdev)
+		return false;
+	WRITE_ONCE(d->pf_fatal_reset, true);
+	mutex_lock(&d->rpc_lock);
+	pci_clear_master(d->pdev);
+	trpnd_ok = pci_wait_for_pending_transaction(d->pdev);
+	rst_rc = pci_reset_function(d->pdev);
+	pci_clear_master(d->pdev);
+	d->gsp_booted = false;
+	mutex_unlock(&d->rpc_lock);
+	pr_crit("vgpu_rs: EMERGENCY PF PCIe stop+reset executed (trpnd_ok=%d rst_rc=%d) — PF halted until reload\n",
+		trpnd_ok, rst_rc);
+	return (trpnd_ok != 0 && rst_rc == 0);
 }
 
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)

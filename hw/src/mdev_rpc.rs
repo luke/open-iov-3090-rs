@@ -730,6 +730,32 @@ fn handle_rm_alloc<O: RpcMedOps>(
     };
     let alloc_ok = rpc_confirmed_ok(rpc_res, rsp_slice, 16);
 
+    /* Validate channel ALLOC reply envelope BEFORE the generic `len >= 20` branch so
+     * 0..19-byte outer-success replies (missing inner status) and 20..327-byte success
+     * replies NEVER forward outer status 0 without committing channel ownership
+     * (Astra R9 #10). Explicit firmware rejections (rpc_res != 0 or inner != 0) are
+     * preserved as-is. */
+    if kind == AllocClassKind::Channel {
+        if rpc_res != 0 {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, rsp_slice);
+            return;
+        }
+        let Some(inner_status) = rd_u32(rsp_slice, 16) else {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if inner_status != 0 {
+            let _ = wr_u32(rsp_slice, 0, hc);
+            let _ = wr_u32(rsp_slice, 4, hp);
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, rsp_slice);
+            return;
+        }
+        if rsp_slice.len() < 32 + 296 {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+    }
+
     if kind == AllocClassKind::Root && alloc_ok {
         let mut chosen = rd_u32(rsp_slice, 32).unwrap_or(host_hc);
         if chosen == 0 {
@@ -2594,16 +2620,24 @@ mod tests {
                 unload_ok: bool,
                 replied_res: u32,
                 chan_commits: u32,
+                host_rpc_calls: u32,
+                rsp_len: usize,
+                inner_status: u32,
             }
             impl RpcMedOps for R8Ops {
                 fn post_reply(&mut self, _: u32, res: u32, _: u32, _: &[u8]) {
                     self.replied_res = res;
                 }
                 fn host_raw_rpc(&mut self, _: u32, _: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
-                    if let Some(s) = rsp.get_mut(..64) {
+                    self.host_rpc_calls += 1;
+                    let n = self.rsp_len.min(rsp.len());
+                    if let Some(s) = rsp.get_mut(..n) {
                         s.fill(0);
                     }
-                    Some((0, 64))
+                    if n >= 20 {
+                        let _ = wr_u32(rsp, 16, self.inner_status);
+                    }
+                    Some((0, n))
                 }
                 fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
                 fn remap_handle_in(&mut self, g: u32) -> Option<u32> { Some(g) }
@@ -2635,9 +2669,11 @@ mod tests {
                 fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
                 fn unset_pd_commit(&mut self, _: u32, _: u32) {}
             }
-            let mut uops = R8Ops { unload_ok: false, replied_res: 0, chan_commits: 0 };
+            let mut ch_tx = [0u8; 512];
+            let mut ch_rsp = [0u8; 512];
+            let mut uops = R8Ops { unload_ok: false, replied_res: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 0, inner_status: 0 };
             let req47 = [0u8; 32];
-            mdev_handle_rpc_v1(&cfg, &mut uops, &mut insts, RPC_FN_UNLOAD_GUEST, 20, &req47, &mut tx, &mut rsp);
+            mdev_handle_rpc_v1(&cfg, &mut uops, &mut insts, RPC_FN_UNLOAD_GUEST, 20, &req47, &mut ch_tx, &mut ch_rsp);
             assert_eq!(uops.replied_res, NV_ERR_GENERIC, "failed RPC 47 unload must return NV_ERR_GENERIC");
 
             let mut ch_req = [0u8; 32 + 296];
@@ -2646,10 +2682,27 @@ mod tests {
             let _ = wr_u32(&mut ch_req, 8, 0x0003_0001);
             let _ = wr_u32(&mut ch_req, 12, 0xc56f);
             let _ = wr_u32(&mut ch_req, 20, 296);
-            let mut chops = R8Ops { unload_ok: true, replied_res: 0, chan_commits: 0 };
-            mdev_handle_rpc_v1(&cfg, &mut chops, &mut insts, RPC_FN_GSP_RM_ALLOC, 21, &ch_req, &mut tx, &mut rsp);
-            assert_eq!(chops.chan_commits, 0);
-            assert_eq!(chops.replied_res, NV_ERR_GENERIC, "malformed short success channel ALLOC must return NV_ERR_GENERIC");
+
+            // Cover lengths 0, 19, 20 (ok), 64, 327 -> all MUST reach host_raw_rpc and reject with NV_ERR_GENERIC + 0 commits (Astra R9 #10).
+            for &bad_len in &[0usize, 19, 20, 64, 327] {
+                let mut chops = R8Ops { unload_ok: true, replied_res: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: bad_len, inner_status: 0 };
+                mdev_handle_rpc_v1(&cfg, &mut chops, &mut insts, RPC_FN_GSP_RM_ALLOC, 21, &ch_req, &mut ch_tx, &mut ch_rsp);
+                assert_eq!(chops.host_rpc_calls, 1, "short channel ALLOC len={bad_len} must reach host_raw_rpc");
+                assert_eq!(chops.chan_commits, 0);
+                assert_eq!(chops.replied_res, NV_ERR_GENERIC, "short channel ALLOC len={bad_len} must reject");
+            }
+            // Length 20 with explicit inner error (0x1f): preserves outer=0 / inner=0x1f with 0 commits.
+            let mut rej_ops = R8Ops { unload_ok: true, replied_res: 99, chan_commits: 0, host_rpc_calls: 0, rsp_len: 20, inner_status: 0x1f };
+            mdev_handle_rpc_v1(&cfg, &mut rej_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 22, &ch_req, &mut ch_tx, &mut ch_rsp);
+            assert_eq!(rej_ops.host_rpc_calls, 1);
+            assert_eq!(rej_ops.chan_commits, 0);
+            assert_eq!(rej_ops.replied_res, 0);
+            // Length 328 with inner=0: commits cleanly and forwards success!
+            let mut ok_ops = R8Ops { unload_ok: true, replied_res: 99, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, inner_status: 0 };
+            mdev_handle_rpc_v1(&cfg, &mut ok_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 23, &ch_req, &mut ch_tx, &mut ch_rsp);
+            assert_eq!(ok_ops.host_rpc_calls, 1);
+            assert_eq!(ok_ops.chan_commits, 1);
+            assert_eq!(ok_ops.replied_res, 0);
         }
     }
 }

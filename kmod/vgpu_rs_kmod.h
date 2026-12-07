@@ -165,6 +165,7 @@ struct vgpu_rs_dev {
 	struct vgpu_bar1_layout bar1_layout; /* Verus-verified single source of truth */
 	bool bar1_rebar_mode;
 	bool bar1_hw_ready;
+	bool pf_fatal_reset; /* set on emergency PF PCIe stop+reset; blocks all further host/guest HW ops (Astra R9 #10) */
 	void *rusd_va;
 	dma_addr_t rusd_dma;
 };
@@ -184,6 +185,7 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev);
 int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object);
+bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d);
 
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);

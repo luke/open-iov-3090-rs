@@ -25,7 +25,7 @@ use vgpu_core::arch::{
 use crate::ga102::{
     BAR0_SIZE, FW_BOOTER_LOAD_PATH, FW_BOOTER_UNLOAD_PATH, FW_BOOTLOADER_PATH, FW_GSP_PATH,
     GA102_ARCH_IMPL, GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, MMU_INV_TRIGGER_ALL, PCI_DEVICE_GA102,
-    PCI_REV_A1, PCI_SUBSYS_GA102, PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK,
+    PCI_REV_A1, PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK,
     PMC_BOOT_0_ARCH_IMPL_SHIFT, PRAMIN_SIZE, REG_FUSE_GSP_DEBUG_DIS, REG_FUSE_GSP_UCODE1,
     REG_FUSE_SEC2_UCODE1, REG_GFW_BOOT_PROGRESS, REG_GSP_RISCV_CPUCTL, REG_LOCAL_MEMORY_RANGE,
     REG_MMU_INV_HI, REG_MMU_INV_LO, REG_MMU_INV_TRIGGER, REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0,
@@ -306,17 +306,20 @@ pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
 pub struct GuestIdentityProfile {
     pub pci_vendor: u16,
     pub pci_device: u16,
+    pub pci_subsys_vendor: u16,
     pub pci_subsys_device: u16,
     pub pci_rev: u8,
     pub bar0_pmc_boot_0: u32,
     pub bar0_pmc_boot_42: u32,
 }
 
-/// Validated GA102 RTX 3090 guest-visible identity.
+/// Validated GA102 RTX 3090 guest-visible identity (matches `mdev_init_pci_cfg`
+/// byte-for-byte for Windows 572.83 & Linux 570.144 guest compatibility).
 pub const GA102_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     pci_vendor: PCI_VENDOR_NVIDIA,
     pci_device: PCI_DEVICE_GA102,
-    pci_subsys_device: PCI_SUBSYS_GA102,
+    pci_subsys_vendor: 0x1458,
+    pci_subsys_device: 0x4044,
     pci_rev: PCI_REV_A1,
     bar0_pmc_boot_0: GA102_PMC_BOOT_0,
     bar0_pmc_boot_42: GA102_PMC_BOOT_42,

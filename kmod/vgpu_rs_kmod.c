@@ -51,17 +51,11 @@ static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
 MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
-#define REG_PBUS_BAR0_WINDOW    0x00001700u
-#define REG_PRAMIN_BASE         0x00700000u
-#define REG_LOCAL_MEMORY_RANGE  0x00100ce0u
-#define REG_USABLE_FB_SIZE_MB   0x001183a4u
-#define REG_GFW_BOOT_PROGRESS   0x00118234u
-#define REG_FUSE_GSP_DEBUG_DIS  0x0082074cu
-#define REG_GSP_UCODE_FUSE0     0x008241c0u
-#define REG_SEC2_UCODE_FUSE0    0x00824140u
-#define REG_WPR2_ADDR_LO        0x001fa824u
-#define REG_WPR2_ADDR_HI        0x001fa828u
-#define REG_GSP_RISCV_CPUCTL    0x00111388u
+#define REG_PMC_BOOT_0_PROBE    0x00000000u
+#define REG_PMC_BOOT_42_PROBE   0x00000a00u
+#define REG_PBUS_BAR0_WINDOW_D  0x00001700u
+#define REG_PRAMIN_BASE_D       0x00700000u
+#define REG_PRAMIN_SIZE_D       0x00100000u
 
 static struct vgpu_rs_dev *g_dev;
 
@@ -279,13 +273,17 @@ static int queue_init(struct pci_dev *pdev, struct dma_chunk *q)
 
 static void __iomem *kmod_bar0_ptr(struct vgpu_rs_dev *d, u32 off)
 {
-	if (!d || off >= 0x01000000u)
+	u32 bar0_lim = d && d->chip_detected ? d->chip.bar0_min_size : 0x01000000u;
+	u32 pramin_base = d && d->chip_detected ? d->chip.reg_pramin_base : REG_PRAMIN_BASE_D;
+	u32 pramin_size = d && d->chip_detected ? d->chip.pramin_size : REG_PRAMIN_SIZE_D;
+
+	if (!d || off >= bar0_lim)
 		return NULL;
-	if (off < REG_PRAMIN_BASE)
+	if (off < pramin_base)
 		return d->bar0_lo ? d->bar0_lo + off : NULL;
-	if (off < REG_PRAMIN_BASE + 0x100000u)
-		return d->pramin_wc ? d->pramin_wc + (off - REG_PRAMIN_BASE) : NULL;
-	return d->bar0_hi ? d->bar0_hi + (off - (REG_PRAMIN_BASE + 0x100000u)) : NULL;
+	if (off < pramin_base + pramin_size)
+		return d->pramin_wc ? d->pramin_wc + (off - pramin_base) : NULL;
+	return d->bar0_hi ? d->bar0_hi + (off - (pramin_base + pramin_size)) : NULL;
 }
 
 static uint32_t kmod_mmio_read32(void *ctx, uint32_t off)
@@ -754,7 +752,7 @@ static int stage_booter_dma(struct vgpu_rs_dev *d, const struct firmware *fw,
 		return -ENOMEM;
 	*size_out = aligned_sz;
 
-	fuse_raw = kmod_mmio_read32(d, REG_SEC2_UCODE_FUSE0 + 4u * (ucode_id - 1u));
+	fuse_raw = kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0 + 4u * (ucode_id - 1u));
 	rc = vgpu_fw_stage_booter(fw->data, fw->size, fuse_raw,
 				  *va_out, aligned_sz, brom_out, sig_idx_out);
 	if (rc != VGPU_OK) {
@@ -812,10 +810,11 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+			u32 win_reg = d->chip_detected ? d->chip.reg_pbus_bar0_window : REG_PBUS_BAR0_WINDOW_D;
 			u32 rd_win;
 			mb();
-			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
-			rd_win = readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			writel(reg_val, d->bar0_lo + win_reg);
+			rd_win = readl(d->bar0_lo + win_reg);
 			rmb();
 			if (rd_win != reg_val) {
 				d->pramin_win_valid = false;
@@ -909,9 +908,10 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		t_chunk = ktime_get_ns();
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+			u32 win_reg = d->chip_detected ? d->chip.reg_pbus_bar0_window : REG_PBUS_BAR0_WINDOW_D;
 			mb();
-			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
-			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			writel(reg_val, d->bar0_lo + win_reg);
+			(void)readl(d->bar0_lo + win_reg);
 			rmb();
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
@@ -1130,8 +1130,8 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 				    &d->fwsec_sb_brom,
 				    d->booter_unload_dma, d->booter_unload_size,
 				    &d->booter_unload_brom);
-	wpr2_hi = kmod_mmio_read32(d, REG_WPR2_ADDR_HI);
-	rv = kmod_mmio_read32(d, REG_GSP_RISCV_CPUCTL);
+	wpr2_hi = kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi);
+	rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
 	if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 || (rv & BIT(7))) {
 		pr_err("vgpu_rs: M3.1 teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA to prevent UAF\n",
 		       rc, wpr2_hi, rv);
@@ -1228,7 +1228,7 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		rc = -EINVAL;
 		goto out_tmp;
 	}
-	gsp_fuse_raw = kmod_mmio_read32(d, REG_GSP_UCODE_FUSE0 +
+	gsp_fuse_raw = kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0 +
 					4u * (fwsec_desc.ucode_id - 1u));
 	d->fwsec_frts_size = fwsec_desc.image_size;
 	d->fwsec_frts_va = dma_alloc_coherent(&d->pdev->dev, d->fwsec_frts_size,
@@ -1343,13 +1343,13 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 				      &d->fwsec_frts_brom, &gsp_fuse_ver);
 	if (rc != VGPU_OK) {
 		pr_err("vgpu_rs: Stage 3c FWSEC-FRTS FAILED rc=%d WPR2_LO=0x%08x WPR2_HI=0x%08x\n",
-		       rc, kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
-		       kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+		       rc, kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		       kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 		goto err_hw;
 	}
 	pr_info("vgpu_rs: Stage 3c FWSEC-FRTS PASS (gsp_fuse=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
-		gsp_fuse_ver, kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
-		kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+		gsp_fuse_ver, kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 
 	/* 8. Pre-boot PTIMER + fn 72 (GspSystemInfo) + fn 73 (SET_REGISTRY). */
 	sys_info_buf = kzalloc(1024, GFP_KERNEL);
@@ -1389,11 +1389,11 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 				       &d->booter_load_brom, &sec2_fuse_ver);
 	if (rc != VGPU_OK) {
 		pr_err("vgpu_rs: Stage 3d Booter Load FAILED rc=%d RISCV=0x%08x\n",
-		       rc, kmod_mmio_read32(d, REG_GSP_RISCV_CPUCTL));
+		       rc, kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
 		goto err_hw;
 	}
 	pr_info("vgpu_rs: Stage 3d Booter Load PASS (sec2_fuse=%u RISCV_CPUCTL=0x%08x)\n",
-		sec2_fuse_ver, kmod_mmio_read32(d, REG_GSP_RISCV_CPUCTL));
+		sec2_fuse_ver, kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
 
 	/* 10. Stage 3e: RUN_CPU_SEQUENCER + CORE_RESUME -> INIT_DONE. */
 	rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
@@ -1414,8 +1414,8 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 
 	pr_info("vgpu_rs: M3.1 GA102 570.144 GSP-RM INIT_DONE PASS on %s (state=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
 		pci_name(d->pdev), vgpu_boot_state(&d->boot),
-		kmod_mmio_read32(d, REG_WPR2_ADDR_LO),
-		kmod_mmio_read32(d, REG_WPR2_ADDR_HI));
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 
 	/* 11. M4: Live host RM probe + root client + FB region discovery + Verus FbHeap. */
 	d->rpc_tx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
@@ -1807,7 +1807,11 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	};
 	const struct firmware *fw_gsp = NULL, *fw_bl = NULL;
 	const struct firmware *fw_load = NULL, *fw_unload = NULL;
+	struct vgpu_chip_probe_v1 cprobe;
+	struct vgpu_chip_info_v1 cinfo;
+	struct vgpu_chip_fw_paths_v1 fw_paths;
 	struct vgpu_wpr_layout wpr;
+	resource_size_t bar0_len = 0;
 	uint32_t boot0 = 0;
 	uint32_t fb_mb, lmr, gfw, dbg, gsp_fuse, sec2_fuse;
 	uint64_t fb_bytes;
@@ -1820,14 +1824,6 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		return rc;
 	d->dev_enabled = true;
 
-	/* Constrain IOMMU IOVAs to 40 bits (1 TiB): fits inside every GA102
-	 * 40-bit (GP_BASE/PB/RAMIN) and 47-bit (GMMU V2 SYS_MEM) hardware field
-	 * and prevents AMD-Vi top-down 64-bit/47-bit IOVA allocation under
-	 * multi-VM load. */
-	rc = dma_set_mask_and_coherent(&d->pdev->dev, DMA_BIT_MASK(40));
-	if (rc)
-		return rc;
-
 	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0");
 	if (rc)
 		return rc;
@@ -1835,21 +1831,61 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 
 	{
 		resource_size_t bar0_phys = pci_resource_start(d->pdev, 0);
-		resource_size_t bar0_len = pci_resource_len(d->pdev, 0);
+		bar0_len = pci_resource_len(d->pdev, 0);
 
 		if (bar0_len < 0x01000000u) {
 			pr_err("vgpu_rs: unexpected BAR0 length 0x%llx\n", (u64)bar0_len);
 			return -EINVAL;
 		}
-		d->bar0_lo = ioremap(bar0_phys, REG_PRAMIN_BASE);
-		d->pramin_wc = ioremap_wc(bar0_phys + REG_PRAMIN_BASE, 0x100000u);
+		d->bar0_lo = ioremap(bar0_phys, REG_PRAMIN_BASE_D);
+		d->pramin_wc = ioremap_wc(bar0_phys + REG_PRAMIN_BASE_D, REG_PRAMIN_SIZE_D);
 		if (!d->pramin_wc)
-			d->pramin_wc = ioremap(bar0_phys + REG_PRAMIN_BASE, 0x100000u);
-		d->bar0_hi = ioremap(bar0_phys + REG_PRAMIN_BASE + 0x100000u,
-				     bar0_len - (REG_PRAMIN_BASE + 0x100000u));
+			d->pramin_wc = ioremap(bar0_phys + REG_PRAMIN_BASE_D, REG_PRAMIN_SIZE_D);
+		d->bar0_hi = ioremap(bar0_phys + REG_PRAMIN_BASE_D + REG_PRAMIN_SIZE_D,
+				     bar0_len - (REG_PRAMIN_BASE_D + REG_PRAMIN_SIZE_D));
 		if (!d->bar0_lo || !d->pramin_wc || !d->bar0_hi)
 			return -ENOMEM;
 	}
+
+	/* PR #5: Validate silicon identity (BOOT_0 + BOOT_42) via Rust BEFORE
+	 * any MMIO writes, bus mastering, DMA mask setup, or firmware loads. */
+	memset(&cprobe, 0, sizeof(cprobe));
+	memset(&cinfo, 0, sizeof(cinfo));
+	memset(&fw_paths, 0, sizeof(fw_paths));
+	cprobe.pci_vendor = d->pdev->vendor;
+	cprobe.pci_device = d->pdev->device;
+	cprobe.boot0_state = VGPU_REG_STATE_VALID;
+	cprobe.boot0_raw = kmod_mmio_read32(d, REG_PMC_BOOT_0_PROBE);
+	cprobe.boot42_state = VGPU_REG_STATE_VALID;
+	cprobe.boot42_raw = kmod_mmio_read32(d, REG_PMC_BOOT_42_PROBE);
+	rc = vgpu_chip_detect_v1(&cprobe, &cinfo);
+	if (rc != VGPU_OK || cinfo.profile_id == VGPU_PROFILE_NONE) {
+		pr_err("vgpu_rs: %s silicon identity rejected (pci=%04x:%04x boot0=0x%08x boot42=0x%08x rc=%d)\n",
+		       pci_name(d->pdev), cprobe.pci_vendor, cprobe.pci_device,
+		       cprobe.boot0_raw, cprobe.boot42_raw, rc);
+		return rc != VGPU_OK ? rc : -EOPNOTSUPP;
+	}
+	if (bar0_len < cinfo.bar0_min_size) {
+		pr_err("vgpu_rs: %s BAR0 length 0x%llx < required 0x%x\n",
+		       pci_name(d->pdev), (u64)bar0_len, cinfo.bar0_min_size);
+		return -EINVAL;
+	}
+	rc = vgpu_chip_fw_paths_v1(cinfo.fw_manifest_id, &fw_paths);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: %s firmware manifest %u unsupported rc=%d\n",
+		       pci_name(d->pdev), cinfo.fw_manifest_id, rc);
+		return rc;
+	}
+	/* Publish validated static chip descriptor once after detection succeeds. */
+	d->chip = cinfo;
+	d->chip_detected = true;
+
+	/* Constrain IOMMU IOVAs to profile dma_mask_bits (40 bits on GA102): fits
+	 * inside every 40-bit (GP_BASE/PB/RAMIN) and 47-bit (GMMU V2 SYS_MEM)
+	 * hardware field under multi-VM load. */
+	rc = dma_set_mask_and_coherent(&d->pdev->dev, DMA_BIT_MASK(d->chip.dma_mask_bits));
+	if (rc)
+		return rc;
 
 	/* Rule #2: check clean board via Rust FSM BEFORE pci_set_master(). */
 	rc = vgpu_boot_init(&d->boot);
@@ -1864,29 +1900,34 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	/* Rule #5: restore bus mastering after clean-board check. */
 	pci_set_master(d->pdev);
 
-	lmr = kmod_mmio_read32(d, REG_LOCAL_MEMORY_RANGE);
-	fb_mb = kmod_mmio_read32(d, REG_USABLE_FB_SIZE_MB);
-	gfw = kmod_mmio_read32(d, REG_GFW_BOOT_PROGRESS);
-	dbg = kmod_mmio_read32(d, REG_FUSE_GSP_DEBUG_DIS);
-	gsp_fuse = kmod_mmio_read32(d, REG_GSP_UCODE_FUSE0);
-	sec2_fuse = kmod_mmio_read32(d, REG_SEC2_UCODE_FUSE0);
+	lmr = kmod_mmio_read32(d, d->chip.reg_local_memory_range);
+	fb_mb = kmod_mmio_read32(d, d->chip.reg_usable_fb_size_mb);
+	gfw = kmod_mmio_read32(d, d->chip.reg_gfw_boot_progress);
+	dbg = kmod_mmio_read32(d, d->chip.reg_fuse_gsp_debug_dis);
+	gsp_fuse = kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0);
+	sec2_fuse = kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0);
 	fb_bytes = (uint64_t)fb_mb << 20;
 
-	pr_info("vgpu_rs: %s CLEAN GA102 boot0=0x%08x fb=%u MiB (lmr=0x%08x) gfw=0x%08x dbg_fuse=0x%x gsp_fuse=0x%x sec2_fuse=0x%x\n",
-		pci_name(d->pdev), boot0, fb_mb, lmr, gfw, dbg, gsp_fuse, sec2_fuse);
+	pr_info("vgpu_rs: %s CLEAN chip=0x%x series=%u profile=%u boot0=0x%08x boot42=0x%08x fb=%u MiB (lmr=0x%08x) gfw=0x%08x dbg_fuse=0x%x gsp_fuse=0x%x sec2_fuse=0x%x\n",
+		pci_name(d->pdev), d->chip.chip_id, d->chip.series, d->chip.profile_id,
+		boot0, cprobe.boot42_raw, fb_mb, lmr, gfw, dbg, gsp_fuse, sec2_fuse);
 
-	rc = request_firmware(&fw_gsp, "nvidia/ga102/gsp/gsp-570.144.bin", &d->pdev->dev);
+	rc = request_firmware(&fw_gsp, fw_paths.gsp, &d->pdev->dev);
 	if (rc)
 		return rc;
-	rc = request_firmware(&fw_bl, "nvidia/ga102/gsp/bootloader-570.144.bin", &d->pdev->dev);
+	rc = request_firmware(&fw_bl, fw_paths.bootloader, &d->pdev->dev);
 	if (rc)
 		goto out_fw;
-	rc = request_firmware(&fw_load, "nvidia/ga102/gsp/booter_load-570.144.bin", &d->pdev->dev);
-	if (rc)
-		goto out_fw;
-	rc = request_firmware(&fw_unload, "nvidia/ga102/gsp/booter_unload-570.144.bin", &d->pdev->dev);
-	if (rc)
-		goto out_fw;
+	if (fw_paths.has_booter_load) {
+		rc = request_firmware(&fw_load, fw_paths.booter_load, &d->pdev->dev);
+		if (rc)
+			goto out_fw;
+	}
+	if (fw_paths.has_booter_unload) {
+		rc = request_firmware(&fw_unload, fw_paths.booter_unload, &d->pdev->dev);
+		if (rc)
+			goto out_fw;
+	}
 
 	rc = run_verified_core_selftest();
 	if (rc) {
@@ -1895,6 +1936,10 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	}
 
 	if (boot_gsp) {
+		if (!fw_load || !fw_unload) {
+			rc = -EOPNOTSUPP;
+			goto out_fw;
+		}
 		rc = run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
 					fb_bytes);
 	} else {
@@ -1980,6 +2025,16 @@ static int __init vgpu_rs_init(void)
 	if (!d->pdev) {
 		kfree(d);
 		return -ENODEV;
+	}
+	/* PR #5: Pure PCI prefilter BEFORE power management, driver unbind, or
+	 * BAR1 resize so unsupported GPUs are left completely untouched. */
+	rc = vgpu_pci_candidate_v1(d->pdev->vendor, d->pdev->device);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: %s PCI %04x:%04x is not a supported GPU profile (rc=%d) — leaving bound driver untouched\n",
+		       pci_name(d->pdev), d->pdev->vendor, d->pdev->device, rc);
+		pci_dev_put(d->pdev);
+		kfree(d);
+		return rc;
 	}
 	d->sibling = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, 1));
 	if (d->pdev->bus && d->pdev->bus->self)

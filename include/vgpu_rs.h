@@ -1356,9 +1356,10 @@ struct vgpu_chip_info_v1 {
     uint32_t mmu_inv_trigger_val;
     uint16_t guest_pci_vendor;
     uint16_t guest_pci_device;
+    uint16_t guest_pci_subsys_vendor;
     uint16_t guest_pci_subsys_device;
     uint8_t  guest_pci_rev;
-    uint8_t  pad0;
+    uint8_t  pad0[3];
 };
 
 struct vgpu_chip_fw_paths_v1 {

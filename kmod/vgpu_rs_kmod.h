@@ -69,6 +69,8 @@ struct vgpu_rs_dev {
 	void __iomem *bar0_lo;   /* BAR0 [0x000000 .. 0x700000) UC */
 	void __iomem *pramin_wc; /* BAR0 [0x700000 .. 0x800000) WC for fast VRAM scrub/copy */
 	void __iomem *bar0_hi;   /* BAR0 [0x800000 .. 0x1000000) UC */
+	struct vgpu_chip_info_v1 chip;
+	bool chip_detected;
 	struct vgpu_host_boot boot;
 	bool region_req;
 	bool dev_enabled;

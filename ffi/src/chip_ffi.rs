@@ -90,9 +90,10 @@ pub struct VgpuChipInfoV1 {
     pub mmu_inv_trigger_val: u32,
     pub guest_pci_vendor: u16,
     pub guest_pci_device: u16,
+    pub guest_pci_subsys_vendor: u16,
     pub guest_pci_subsys_device: u16,
     pub guest_pci_rev: u8,
-    pub pad0: u8,
+    pub pad0: [u8; 3],
 }
 
 /// Fixed-width NUL-terminated firmware filenames resolved from a validated
@@ -237,9 +238,10 @@ pub unsafe extern "C" fn vgpu_chip_detect_v1(
         mmu_inv_trigger_val: det.regs.mmu_inv_trigger_val,
         guest_pci_vendor: det.guest_id.pci_vendor,
         guest_pci_device: det.guest_id.pci_device,
+        guest_pci_subsys_vendor: det.guest_id.pci_subsys_vendor,
         guest_pci_subsys_device: det.guest_id.pci_subsys_device,
         guest_pci_rev: det.guest_id.pci_rev,
-        pad0: 0,
+        pad0: [0u8; 3],
     };
     // SAFETY: `out_info` validated non-null and aligned above.
     unsafe { ptr::write(out_info, info) };

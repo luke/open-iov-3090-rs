@@ -13,20 +13,24 @@ use vgpu_core::ce_precopy::{
     ce_plan_phys_vid, is_ce_class, precopy_entries_all_valid, precopy_monotonic_valid,
     precopy_remap_fill_kind,
 };
+use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus};
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
-    CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_MAX_CHAN_INSTS, CeBatchState, CeChanRegs,
-    CeFailReason, CeScanOps, CeWalkResult, ce_scan_pb_v1,
+    CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
+    CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
+    ce_build_completion_pb, ce_build_sem_restore_pb,
+    ce_scan_pb_v1, ce_validate_and_rebuild_gpe_reserved,
 };
 
-use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
+use crate::{VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VgpuCeChanRegsC {
     pub carry_non_ce_skip: u32,
     pub subch_mask: u8,
-    pub pad: [u8; 3],
+    pub addr_domain_flags: u8,
+    pub pad: [u8; 2],
     pub src_pm: u32,
     pub dst_pm: u32,
     pub in_hi: u32,
@@ -46,9 +50,22 @@ pub struct VgpuCeChanRegsC {
     pub host_sem_hi: u32,
     pub host_sem_lo: u32,
     pub host_sem_pay: u32,
+    pub host_sem_pay_hi: u32,
     pub host_sem_hi2: u32,
     pub host_sem_lo2: u32,
     pub host_sem_pay2: u32,
+    pub dst_blk_size: u32,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub dst_depth: u32,
+    pub dst_layer: u32,
+    pub dst_origin: u32,
+    pub src_blk_size: u32,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_depth: u32,
+    pub src_layer: u32,
+    pub src_origin: u32,
 }
 
 impl From<VgpuCeChanRegsC> for CeChanRegs {
@@ -56,6 +73,7 @@ impl From<VgpuCeChanRegsC> for CeChanRegs {
         Self {
             carry_non_ce_skip: c.carry_non_ce_skip,
             subch_mask: c.subch_mask,
+            addr_domain_flags: c.addr_domain_flags,
             src_pm: c.src_pm,
             dst_pm: c.dst_pm,
             in_hi: c.in_hi,
@@ -75,9 +93,22 @@ impl From<VgpuCeChanRegsC> for CeChanRegs {
             host_sem_hi: c.host_sem_hi,
             host_sem_lo: c.host_sem_lo,
             host_sem_pay: c.host_sem_pay,
+            host_sem_pay_hi: c.host_sem_pay_hi,
             host_sem_hi2: c.host_sem_hi2,
             host_sem_lo2: c.host_sem_lo2,
             host_sem_pay2: c.host_sem_pay2,
+            dst_blk_size: c.dst_blk_size,
+            dst_width: c.dst_width,
+            dst_height: c.dst_height,
+            dst_depth: c.dst_depth,
+            dst_layer: c.dst_layer,
+            dst_origin: c.dst_origin,
+            src_blk_size: c.src_blk_size,
+            src_width: c.src_width,
+            src_height: c.src_height,
+            src_depth: c.src_depth,
+            src_layer: c.src_layer,
+            src_origin: c.src_origin,
         }
     }
 }
@@ -87,7 +118,8 @@ impl From<CeChanRegs> for VgpuCeChanRegsC {
         Self {
             carry_non_ce_skip: r.carry_non_ce_skip,
             subch_mask: r.subch_mask,
-            pad: [0; 3],
+            addr_domain_flags: r.addr_domain_flags,
+            pad: [0; 2],
             src_pm: r.src_pm,
             dst_pm: r.dst_pm,
             in_hi: r.in_hi,
@@ -107,9 +139,22 @@ impl From<CeChanRegs> for VgpuCeChanRegsC {
             host_sem_hi: r.host_sem_hi,
             host_sem_lo: r.host_sem_lo,
             host_sem_pay: r.host_sem_pay,
+            host_sem_pay_hi: r.host_sem_pay_hi,
             host_sem_hi2: r.host_sem_hi2,
             host_sem_lo2: r.host_sem_lo2,
             host_sem_pay2: r.host_sem_pay2,
+            dst_blk_size: r.dst_blk_size,
+            dst_width: r.dst_width,
+            dst_height: r.dst_height,
+            dst_depth: r.dst_depth,
+            dst_layer: r.dst_layer,
+            dst_origin: r.dst_origin,
+            src_blk_size: r.src_blk_size,
+            src_width: r.src_width,
+            src_height: r.src_height,
+            src_depth: r.src_depth,
+            src_layer: r.src_layer,
+            src_origin: r.src_origin,
         }
     }
 }
@@ -188,6 +233,8 @@ fn fail_reason_to_u32(r: CeFailReason) -> u32 {
         CeFailReason::PhysSrcBlocked => 7,
         CeFailReason::PhysDstBlocked => 8,
         CeFailReason::WalkFailed => 9,
+        CeFailReason::ShadowHoleBlocked => 10,
+        CeFailReason::IllegalMethod => 11,
     }
 }
 
@@ -407,7 +454,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
         r.line_cnt = 1;
     }
     st.regs = r;
-    st.is_ce_chan = is_ce_chan != 0;
+    st.is_ce_chan = (is_ce_chan & 1u32) != 0;
+    st.is_shadowed = (is_ce_chan & 2u32) != 0;
     st.fence_pending = fence_pending != 0;
     st.slice = VramSlice {
         base: slice_base,
@@ -636,5 +684,412 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
     unsafe {
         ptr::write(out_summary, summary);
     }
+    VGPU_OK
+}
+
+// ---------------------------------------------------------------------------
+// PR #4: Host-owned immutable physical-CE shadow command ring FFI
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuCeShadowReservationC {
+    pub res_id: u64,
+    pub pb_start_dw: u32,
+    pub pb_len_dw: u32,
+    pub pb_consumed_dw: u32,
+    pub gpe_start: u32,
+    pub gpe_cnt: u32,
+    pub guest_put_after: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuCeShadowRetireC {
+    pub retired_count: u32,
+    pub new_guest_gp_get: u32,
+    pub remaining_leases: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuCeShadowStatsC {
+    pub pb_used_dw: u32,
+    pub gpe_used: u32,
+    pub lease_count: u32,
+    pub peak_pb_used_dw: u32,
+    pub peak_gpe_used: u32,
+    pub guest_gp_get: u32,
+    pub total_stalls: u64,
+    pub total_copied_bytes: u64,
+}
+
+/// Size in bytes of opaque [`CeShadowRing`] storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_ce_shadow_size_v1() -> usize {
+    size_of::<CeShadowRing>()
+}
+
+/// Alignment in bytes of opaque [`CeShadowRing`] storage.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_ce_shadow_align_v1() -> usize {
+    align_of::<CeShadowRing>()
+}
+
+/// Initialize opaque [`CeShadowRing`] storage in place.
+///
+/// # Safety
+/// `storage` must point to writable, aligned memory of at least `vgpu_ce_shadow_size_v1()` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_init_v1(
+    storage: *mut c_void,
+    pb_cap_dw: u32,
+    gpe_cap: u32,
+    guest_gpe_cap: u32,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let Some(ring) = CeShadowRing::init(pb_cap_dw, gpe_cap, guest_gpe_cap) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: Caller guarantees `storage` is valid for `CeShadowRing`.
+    unsafe {
+        ptr::write(ptr, ring);
+    }
+    VGPU_OK
+}
+
+/// Reserve contiguous unpublished PB dwords and GPE slots for one shadowed CE batch.
+///
+/// Returns `VGPU_OK` on success, `VGPU_ERR_AGAIN` (`-11`) on temporary full,
+/// `VGPU_ERR_BUF_TOO_SMALL` (`-28`) if batch can never fit, or `VGPU_ERR_INVAL`.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`; `out_res` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_reserve_v1(
+    storage: *mut c_void,
+    need_dw: u32,
+    need_gpes: u32,
+    guest_put_after: u32,
+    out_res: *mut VgpuCeShadowReservationC,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() || out_res.is_null() || !out_res.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
+    let ring = unsafe { &mut *ptr };
+    let (st, res) = ring.reserve(need_dw, need_gpes, guest_put_after);
+    match st {
+        ReserveStatus::Ok => {
+            // SAFETY: `out_res` validated non-null and aligned.
+            unsafe {
+                ptr::write(
+                    out_res,
+                    VgpuCeShadowReservationC {
+                        res_id: res.res_id,
+                        pb_start_dw: res.pb_start_dw,
+                        pb_len_dw: res.pb_len_dw,
+                        pb_consumed_dw: res.pb_consumed_dw,
+                        gpe_start: res.gpe_start,
+                        gpe_cnt: res.gpe_cnt,
+                        guest_put_after: res.guest_put_after,
+                    },
+                );
+            }
+            VGPU_OK
+        },
+        ReserveStatus::RetryFull => VGPU_ERR_AGAIN,
+        ReserveStatus::TooLarge => VGPU_ERR_BUF_TOO_SMALL,
+        ReserveStatus::InvalidState => VGPU_ERR_INVAL,
+    }
+}
+
+/// Seal the active reserved span after copying/validating/relocating every dword.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_seal_v1(storage: *mut c_void) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
+    let ring = unsafe { &mut *ptr };
+    if ring.seal() {
+        VGPU_OK
+    } else {
+        VGPU_ERR_INVAL
+    }
+}
+
+/// Abort an unpublished (`Reserved` or `Sealed`) transaction without affecting live leases.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_abort_unpublished_v1(storage: *mut c_void) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
+    let ring = unsafe { &mut *ptr };
+    if ring.abort_unpublished() {
+        VGPU_OK
+    } else {
+        VGPU_ERR_INVAL
+    }
+}
+
+/// Atomically publish the active `Sealed` reservation as an irrevocable lease.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`; `out_hw_put` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_publish_v1(
+    storage: *mut c_void,
+    vm_gen: u64,
+    chan_inc: u64,
+    submit_seq: u64,
+    out_hw_put: *mut u32,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() || out_hw_put.is_null() || !out_hw_put.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
+    let ring = unsafe { &mut *ptr };
+    if let Some(hw_put) = ring.publish(vm_gen, chan_inc, submit_seq) {
+        // SAFETY: `out_hw_put` validated non-null and aligned.
+        unsafe {
+            ptr::write(out_hw_put, hw_put);
+        }
+        VGPU_OK
+    } else {
+        VGPU_ERR_DENIED
+    }
+}
+
+/// Retire all oldest leases matching `(vm_gen, chan_inc)` with `submit_seq <= completed_seq`.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`; `out_summary` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_retire_v1(
+    storage: *mut c_void,
+    vm_gen: u64,
+    chan_inc: u64,
+    completed_seq: u64,
+    out_summary: *mut VgpuCeShadowRetireC,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() || out_summary.is_null() || !out_summary.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
+    let ring = unsafe { &mut *ptr };
+    let sum = ring.retire_up_to(vm_gen, chan_inc, completed_seq);
+    // SAFETY: `out_summary` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            out_summary,
+            VgpuCeShadowRetireC {
+                retired_count: sum.retired_count,
+                new_guest_gp_get: sum.new_guest_gp_get,
+                remaining_leases: sum.remaining_leases,
+                pad: 0,
+            },
+        );
+    }
+    VGPU_OK
+}
+
+/// Reclaim all in-flight leases ONLY after confirmed hardware isolation (`hw_isolated != 0`).
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_reset_isolated_v1(
+    storage: *mut c_void,
+    hw_isolated: u32,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
+    let ring = unsafe { &mut *ptr };
+    if ring.reset_after_confirmed_isolation(hw_isolated != 0) {
+        VGPU_OK
+    } else {
+        VGPU_ERR_DENIED
+    }
+}
+
+/// Snapshot telemetry and occupancy counters of a [`CeShadowRing`].
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`; `out_stats` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
+    storage: *const c_void,
+    out_stats: *mut VgpuCeShadowStatsC,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null() || !ptr.is_aligned() || out_stats.is_null() || !out_stats.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeShadowRing`.
+    let ring = unsafe { &*ptr };
+    // SAFETY: `out_stats` validated non-null and aligned.
+    unsafe {
+        ptr::write(
+            out_stats,
+            VgpuCeShadowStatsC {
+                pb_used_dw: ring.pb_used_dw,
+                gpe_used: ring.gpe_used,
+                lease_count: ring.in_flight_count(),
+                peak_pb_used_dw: ring.peak_pb_used_dw,
+                peak_gpe_used: ring.peak_gpe_used,
+                guest_gp_get: ring.guest_gp_get,
+                total_stalls: ring.total_stalls,
+                total_copied_bytes: ring.total_copied_bytes,
+            },
+        );
+    }
+    VGPU_OK
+}
+
+/// Validate a guest GPFIFO entry and rebuild a host GPE pointing strictly to
+/// the reservation-relative shadow PB subspan `(rel_off_dw, host_dw)` inside
+/// the currently active `Reserved` reservation `res_id` of `storage`.
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing`; `out_gpe0` and `out_gpe1`
+/// must be non-null and aligned.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
+    storage: *const c_void,
+    res_id: u64,
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    rel_off_dw: u32,
+    host_dw: u32,
+    out_gpe0: *mut u32,
+    out_gpe1: *mut u32,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null()
+        || !ptr.is_aligned()
+        || out_gpe0.is_null()
+        || !out_gpe0.is_aligned()
+        || out_gpe1.is_null()
+        || !out_gpe1.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeShadowRing`.
+    let ring = unsafe { &*ptr };
+    let Some((g0, g1)) = ce_validate_and_rebuild_gpe_reserved(
+        ring, res_id, guest_gpe0, guest_gpe1, rel_off_dw, host_dw,
+    ) else {
+        return VGPU_ERR_DENIED;
+    };
+    // SAFETY: `out_gpe0` validated non-null and aligned.
+    unsafe { ptr::write(out_gpe0, g0) };
+    // SAFETY: `out_gpe1` validated non-null and aligned.
+    unsafe { ptr::write(out_gpe1, g1) };
+    VGPU_OK
+}
+
+/// Emit the 9-dword host-generated `NVC56F` completion trailer (`SYS_MEMBAR` +
+/// 64-bit WFI semaphore release to canonical `SHADOW_COMP_VA`) into `out_pb`.
+/// `SEM_EXECUTE` is strictly the final word with zero trailing commands so
+/// observing `submit_seq` guarantees GA102 has finished fetching the entire lease.
+///
+/// # Safety
+/// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
+    out_pb: *mut u32,
+    out_cap_dw: u32,
+    submit_seq: u64,
+    out_written_dw: *mut u32,
+) -> i32 {
+    let Ok(cap) = usize::try_from(out_cap_dw) else {
+        return VGPU_ERR_INVAL;
+    };
+    if out_pb.is_null()
+        || !out_pb.is_aligned()
+        || out_written_dw.is_null()
+        || !out_written_dw.is_aligned()
+        || cap < CE_COMPLETION_PB_DW
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
+    let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
+    let Some(n) = ce_build_completion_pb(buf, submit_seq) else {
+        return VGPU_ERR_DENIED;
+    };
+    let Ok(n_u32) = u32::try_from(n) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_written_dw` validated non-null and aligned.
+    unsafe { ptr::write(out_written_dw, n_u32) };
+    VGPU_OK
+}
+
+/// Emit the 5-dword host-generated `NVC56F` next-batch prefix that restores the
+/// guest's 4 sticky semaphore registers (`SEM_ADDR_LO..SEM_PAYLOAD_HI`) before
+/// the next batch's first guest method (charged to that next reservation).
+///
+/// # Safety
+/// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_ce_shadow_build_restore_pb_v1(
+    out_pb: *mut u32,
+    out_cap_dw: u32,
+    restore_sem_lo: u32,
+    restore_sem_hi: u32,
+    restore_sem_pay_lo: u32,
+    restore_sem_pay_hi: u32,
+    out_written_dw: *mut u32,
+) -> i32 {
+    let Ok(cap) = usize::try_from(out_cap_dw) else {
+        return VGPU_ERR_INVAL;
+    };
+    if out_pb.is_null()
+        || !out_pb.is_aligned()
+        || out_written_dw.is_null()
+        || !out_written_dw.is_aligned()
+        || cap < CE_RESTORE_PB_DW
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
+    let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
+    let Some(n) = ce_build_sem_restore_pb(
+        buf,
+        restore_sem_lo,
+        restore_sem_hi,
+        restore_sem_pay_lo,
+        restore_sem_pay_hi,
+    ) else {
+        return VGPU_ERR_DENIED;
+    };
+    let Ok(n_u32) = u32::try_from(n) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_written_dw` validated non-null and aligned.
+    unsafe { ptr::write(out_written_dw, n_u32) };
     VGPU_OK
 }

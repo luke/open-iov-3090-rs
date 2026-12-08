@@ -64,16 +64,25 @@ SYMS := \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
 	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
+	vgpu_vas_mirror_node_level_v1 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
 	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_align_v1 vgpu_ce_shadow_init_v1 \
+	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
+	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
+	vgpu_ce_shadow_retire_v1 vgpu_ce_shadow_reset_isolated_v1 \
+	vgpu_ce_shadow_stats_v1 vgpu_ce_shadow_rebuild_gpe_v1 \
+	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_restore_pb_v1 \
 	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
-	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1
+	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
+	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
+	vgpu_rpc_is_tracked_alloc_class_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -104,16 +113,25 @@ TCB_SYMS := \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
 	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
+	vgpu_vas_mirror_node_level_v1 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
 	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
 	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
 	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
+	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_align_v1 vgpu_ce_shadow_init_v1 \
+	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
+	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
+	vgpu_ce_shadow_retire_v1 vgpu_ce_shadow_reset_isolated_v1 \
+	vgpu_ce_shadow_stats_v1 vgpu_ce_shadow_rebuild_gpe_v1 \
+	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_restore_pb_v1 \
 	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
-	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1
+	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
+	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
+	vgpu_rpc_is_tracked_alloc_class_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
@@ -203,11 +221,41 @@ rust-obj-check-negatives:
 	fi; \
 	echo "=== panic-never negative controls PASS (3/3: missing root, strong panic, weak undef) ==="
 
-modules:
+modules: rust-obj
+	rm -f vgpu_rs_kmod.o vgpu_rs_mdev.o vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
+
+fault-test-modules: rust-obj
+	rm -f vgpu_rs_kmod.o vgpu_rs_mdev.o vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
+	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_FAULT_TEST=1 modules
+
+elf-audit:
+	@test -f vgpu_rs.ko || { echo "ERROR: vgpu_rs.ko missing; run 'make modules' first" >&2; exit 1; }
+	@if readelf -sW vgpu_rs.ko | grep -Eiq 'vgpu_fault_|fault_test|fault_inject'; then \
+		echo "ELF AUDIT FAIL: fault-injection symbol found in production vgpu_rs.ko!" >&2; \
+		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_fault_|fault_test|fault_inject' >&2; \
+		exit 1; \
+	fi
+	@if readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Eiq 'fault_test|fault_inject|vgpu_fault|\<fault\>'; then \
+		echo "ELF AUDIT FAIL: fault parameter/modinfo found in production vgpu_rs.ko!" >&2; \
+		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>' >&2; \
+		exit 1; \
+	fi
+	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees'; then \
+		echo "ELF AUDIT FAIL: fault-injection string found in production vgpu_rs.ko .rodata!" >&2; \
+		exit 1; \
+	fi
+	@echo "=== ELF AUDIT PASS: production vgpu_rs.ko has 0 fault symbols, 0 fault params, 0 fault .rodata strings ==="
+	@if [ -f vgpu_rs_fault_test.ko ]; then \
+		if ! readelf -sW vgpu_rs_fault_test.ko | grep -q 'vgpu_fault_test_init'; then \
+			echo "ELF AUDIT FAIL: positive control failed (vgpu_fault_test_init missing in vgpu_rs_fault_test.ko)!" >&2; \
+			exit 1; \
+		fi; \
+		echo "=== ELF AUDIT POSITIVE CONTROL PASS: vgpu_rs_fault_test.ko contains vgpu_fault_test_init ==="; \
+	fi
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
-	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd
+	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd vgpu_rs_fault_test.ko
 
-.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules clean
+.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules elf-audit clean

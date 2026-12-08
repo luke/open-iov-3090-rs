@@ -102,6 +102,10 @@ pub enum AllocClassKind {
     Device,
     Tsg,
     Channel,
+    /// Unsupported GPFIFO channel classes (e.g. `0xc76f`, `0xc86f`, legacy `*6f`)
+    /// that MUST be explicitly rejected before firmware submission rather than
+    /// falling through to generic `Other` forwarding (Astra PR #4 Round-2 #7).
+    DeniedChannel,
     Event,
     ReturnClient,
     EngineGr,
@@ -119,7 +123,26 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
         (hcls == 0x0000u32) <==> matches!(r, AllocClassKind::Root),
         (hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32)
             <==> matches!(r, AllocClassKind::Channel),
+        ((hcls & 0xffu32) == 0x6fu32
+            && hcls != 0xc56fu32 && hcls != 0xc46fu32 && hcls != 0xc36fu32)
+            <==> matches!(r, AllocClassKind::DeniedChannel),
+        (hcls == 0x0005u32 || hcls == 0x0078u32 || hcls == 0x0079u32
+            || hcls == 0x007eu32 || hcls == 0x83deu32)
+            <==> matches!(r, AllocClassKind::Event),
 {
+    proof {
+        assert((0xc670u32 & 0xffu32) != 0x6fu32
+            && (0xc67du32 & 0xffu32) != 0x6fu32
+            && (0xc372u32 & 0xffu32) != 0x6fu32
+            && (0x0000u32 & 0xffu32) != 0x6fu32
+            && (0x0080u32 & 0xffu32) != 0x6fu32
+            && (0xa06cu32 & 0xffu32) != 0x6fu32
+            && (0x0005u32 & 0xffu32) != 0x6fu32
+            && (0x0078u32 & 0xffu32) != 0x6fu32
+            && (0x0079u32 & 0xffu32) != 0x6fu32
+            && (0x007eu32 & 0xffu32) != 0x6fu32
+            && (0x83deu32 & 0xffu32) != 0x6fu32) by (bit_vector);
+    }
     if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
         AllocClassKind::DisplaylessReject
     } else if hcls == 0x0000u32 {
@@ -130,6 +153,8 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
         AllocClassKind::Tsg
     } else if hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32 {
         AllocClassKind::Channel
+    } else if (hcls & 0xffu32) == 0x6fu32 {
+        AllocClassKind::DeniedChannel
     } else if hcls == 0x0005u32
         || hcls == 0x0078u32
         || hcls == 0x0079u32
@@ -511,6 +536,148 @@ pub proof fn lemma_upg_banks_disjoint(vm1: u32, u1: u32, vm2: u32, u2: u32)
     ensures
         (u1 as int) + ((vm1 - 1u32) as int) * 16 != (u2 as int) + ((vm2 - 1u32) as int) * 16,
 {
+}
+
+/// Official NVIDIA 570.144 `NV_CHANNEL_ALLOC_PARAMS.flags` bit 7:
+/// `NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE`.
+pub const NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE: u32 = 1u32 << 7u32;
+
+/// Official NVIDIA 570.144 `NV_CHANNEL_ALLOC_PARAMS.flags` bit 22:
+/// `NVOS04_FLAGS_CHANNEL_DENY_AUTH_LEVEL_PRIV`.
+pub const NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV: u32 = 1u32 << 22u32;
+
+/// Official NVIDIA 570.144 `NV_CHANNEL_ALLOC_PARAMS.flags` bit 23:
+/// `NVOS04_FLAGS_CHANNEL_SKIP_SCRUBBER` (NOT physical CE capability).
+pub const NVOS04_FLAGS_SKIP_SCRUBBER: u32 = 1u32 << 23u32;
+
+/// Bitmask for `NVOS04_FLAGS_CHANNEL_USERD_INDEX_*` & `USERD_INDEX_PAGE_*`
+/// (bits `11:8` and `21:12`), cleared on host-shadowed channels whose hardware
+/// USERD is a dedicated 4 KiB page at index 0.
+pub const NVOS04_FLAGS_USERD_INDEX_MASK: u32 = 0x003f_ff00u32;
+
+/// Result of host-enforced channel privilege policy (`enforce_chan_alloc_flags`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChanPrivDecision {
+    /// Outgoing `NV_CHANNEL_ALLOC_PARAMS.flags` sent to host GSP-RM.
+    pub host_flags: u32,
+    /// True iff this channel is permitted physical-mode CE (requires host shadowing).
+    pub phys_ce_allowed: bool,
+}
+
+/// Determine whether a guest channel allocation requests physical-mode CE
+/// capability on GA102: `COPY0` (`eng_type == 0x0b`) with bit 7
+/// (`DENY_PHYSICAL_MODE_CE`) clear.
+///
+/// Verified across both Linux 570.144 and Windows 572.83:
+/// - Only `COPY0` (`0x0b`) channels issue physical-mode CE work (RM kernel CE
+///   `ho=0x2` and WDDM KMD paging CE).
+/// - All other engines (`GR`, compute `0x0`, `COPY1..COPY9`, `NVDEC`, `NVENC`,
+///   `NVJPG`, `OFA`) are unconditionally forced `DENY_PHYSICAL_MODE_CE |
+///   DENY_AUTH_LEVEL_PRIV` in hardware.
+/// - Bit 23 (`SKIP_SCRUBBER`) is intentionally NOT trusted as the security
+///   boundary (PR #4 Astra scoping).
+pub fn chan_requests_phys_ce(guest_flags: u32, eng_type: u32) -> (req: bool)
+    ensures
+        (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32 ==> !req,
+        eng_type != 0x0bu32 ==> !req,
+{
+    if (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32 {
+        return false;
+    }
+    eng_type == 0x0bu32
+}
+
+/// Enforce host channel privilege policy on outgoing `NV_CHANNEL_ALLOC_PARAMS.flags`
+/// (called AFTER `remap_chan_upg` has remapped the VM's disjoint ChID bank):
+/// - On EVERY unshadowed channel (`!is_shadowed`), unconditionally sets
+///   `NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE` (bit 7) AND
+///   `NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV` (bit 22), proving hardware denies
+///   physical-mode CE and privileged host methods on every unshadowed route.
+/// - On a host-shadowed channel (`is_shadowed`), preserves the VM-remapped
+///   `USERD_INDEX_*` / `USERD_INDEX_PAGE_*` ChID bank bits (GSP-RM uses
+///   `userdMem.base` directly for the host-owned 4 KiB `hw_userd` DMA page and
+///   uses `USERD_INDEX_PAGE_VALUE * 8 + USERD_INDEX_VALUE` for ChID allocation;
+///   every command word including `MEM_OP_D` is validated in immutable
+///   host-owned shadow storage).
+pub fn enforce_chan_alloc_flags(
+    guest_flags: u32,
+    is_shadowed: bool,
+) -> (d: ChanPrivDecision)
+    ensures
+        !is_shadowed ==> (
+            !d.phys_ce_allowed
+            && (d.host_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) != 0u32
+            && (d.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV) != 0u32
+        ),
+        is_shadowed ==> (
+            d.host_flags == guest_flags
+            && d.phys_ce_allowed == ((guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) == 0u32)
+        ),
+{
+    if is_shadowed {
+        let allow = (guest_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE) == 0u32;
+        ChanPrivDecision {
+            host_flags: guest_flags,
+            phys_ce_allowed: allow,
+        }
+    } else {
+        let out = guest_flags
+            | NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE
+            | NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV;
+        proof {
+            assert(((guest_flags | (1u32 << 7u32) | (1u32 << 22u32)) & (1u32 << 7u32)) != 0u32)
+                by (bit_vector);
+            assert(((guest_flags | (1u32 << 7u32) | (1u32 << 22u32)) & (1u32 << 22u32)) != 0u32)
+                by (bit_vector);
+        }
+        ChanPrivDecision {
+            host_flags: out,
+            phys_ce_allowed: false,
+        }
+    }
+}
+
+/// Default-deny positive allowlist for child `GSP_RM_ALLOC` classes under a
+/// host-shadowed physical-CE channel (`is_shadowed == true`).
+///
+/// Allows ONLY:
+/// - Copy Engine classes (`is_ce_class(hcls)`: `0xc0b5..=0xc9b5`)
+/// - Explicitly enumerated non-execution event classes (`AllocClassKind::Event`)
+/// - `NV50_DEFERRED_API_CLASS` (`0x5080`), which Windows WDDM binds on `COPY0`
+///   channels and whose deferred RM controls (`0x5080_0101`/`0x5080_0102`) are
+///   strictly mediated by `classify_deferred_icmd` in `allowlist.rs`
+/// - `GP100_UVM_SW` (`0xc076`), which Linux `nvidia-uvm` binds on `COPY0`
+///   channels during init (`SET_OBJECT(0xc076)`) while all privileged `NVC076`
+///   methods (`0x0104..=0x01ff`) are rejected by the shadow PB scanner
+///
+/// Rejects GR/Compute, NVDEC, NVENC, OFA, NVJPG, and every unknown (`Other`)
+/// class before forwarding to firmware (Astra PR #4 Round-1 default-deny).
+pub fn shadow_chan_child_allowed(hcls: u32) -> (ok: bool)
+    ensures
+        ok == (
+            (((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xc9b5u32)
+            || hcls == 0x0005u32
+            || hcls == 0x0078u32
+            || hcls == 0x0079u32
+            || hcls == 0x007eu32
+            || hcls == 0x5080u32
+            || hcls == 0x83deu32
+            || hcls == 0xc076u32
+        ),
+{
+    is_ce_class(hcls)
+        || hcls == 0x5080u32
+        || hcls == 0xc076u32
+        || matches!(classify_alloc_class(hcls), AllocClassKind::Event)
+}
+
+/// Single canonical predicate shared between Rust and C for `GSP_RM_ALLOC`
+/// classes that require explicit commit callbacks (`Root` or supported `Channel`).
+pub fn is_tracked_alloc_class(hcls: u32) -> (r: bool)
+    ensures
+        r == (hcls == 0x0000u32 || hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32),
+{
+    matches!(classify_alloc_class(hcls), AllocClassKind::Root | AllocClassKind::Channel)
 }
 
 } // verus!

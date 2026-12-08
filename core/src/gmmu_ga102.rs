@@ -735,6 +735,67 @@ pub proof fn lemma_pd0_big_vol_dir_never_sparse(entry: u64)
 {
 }
 
+/// Host-only physical-CE shadow VA reservation inside GA102 40-bit GPFIFO VA space:
+/// `PD3[0] -> PD2[3] -> PD1[511]` = `[0x00FF_E000_0000 .. 0x0100_0000_0000)` (512 MiB).
+///
+/// Shared guest VAS mirrors unconditionally clear `PD3[0] -> PD2[3] -> PD1[511]` to 0,
+/// so no unshadowed channel can map or write this range. Each shadowed physical-CE
+/// channel splices its private RO shadow GPFIFO / PB and RW completion page into
+/// its own private top-level overlay at these canonical 40-bit VAs.
+pub const SHADOW_VA_HOLE_PD3: usize = 0;
+pub const SHADOW_VA_HOLE_PD2: usize = 3;
+pub const SHADOW_VA_HOLE_PD1: usize = 511;
+pub const SHADOW_VA_HOLE_BASE: u64 = 0x00FF_E000_0000u64;
+pub const SHADOW_VA_HOLE_END: u64 = 0x0100_0000_0000u64;
+pub const SHADOW_GPFIFO_VA: u64 = 0x00FF_E000_0000u64;
+pub const SHADOW_PB_VA: u64 = 0x00FF_E001_0000u64;
+pub const SHADOW_COMP_VA: u64 = 0x00FF_E01F_F000u64;
+
+/// Returns `true` iff `[va, va + len)` overlaps (or overflows past) the host-only
+/// physical-CE shadow VA reservation `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`.
+#[allow(clippy::manual_range_contains)]
+pub fn va_overlaps_shadow_hole(va: u64, len: u64) -> (overlaps: bool)
+    ensures
+        len == 0u64 ==> overlaps == (va >= SHADOW_VA_HOLE_BASE && va < SHADOW_VA_HOLE_END),
+        (len > 0u64 && (va as int + len as int) > u64::MAX as int) ==> overlaps,
+        (len > 0u64 && (va as int + len as int) <= u64::MAX as int) ==> (
+            overlaps == (va < SHADOW_VA_HOLE_END && ((va as int + len as int) > SHADOW_VA_HOLE_BASE as int))
+        ),
+{
+    if len == 0u64 {
+        return va >= SHADOW_VA_HOLE_BASE && va < SHADOW_VA_HOLE_END;
+    }
+    match va.checked_add(len) {
+        Some(end) => va < SHADOW_VA_HOLE_END && end > SHADOW_VA_HOLE_BASE,
+        None => true,
+    }
+}
+
+/// Proof: for any 49-bit GA102 GPU VA, membership in `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`
+/// is equivalent to landing in `PD3[0] -> PD2[3] -> PD1[511]`, and all canonical shadow VAs
+/// reside inside the 40-bit GPFIFO address space (`< 0x0100_0000_0000`).
+pub proof fn lemma_shadow_hole_matches_pd1_slot(va: u64)
+    requires
+        (va >> 49u64) == 0u64,
+    ensures
+        (SHADOW_VA_HOLE_BASE <= va && va < SHADOW_VA_HOLE_END)
+            <==> (((va >> 47u64) & 3u64) == 0u64
+                && ((va >> 38u64) & 0x1ffu64) == 3u64
+                && ((va >> 29u64) & 0x1ffu64) == 511u64),
+        SHADOW_GPFIFO_VA >= SHADOW_VA_HOLE_BASE && SHADOW_GPFIFO_VA < SHADOW_VA_HOLE_END,
+        SHADOW_PB_VA >= SHADOW_VA_HOLE_BASE && SHADOW_PB_VA < SHADOW_VA_HOLE_END,
+        SHADOW_COMP_VA >= SHADOW_VA_HOLE_BASE && SHADOW_COMP_VA < SHADOW_VA_HOLE_END,
+{
+    assert(
+        (va >> 49u64) == 0u64 ==> (
+            (0x00FF_E000_0000u64 <= va && va < 0x0100_0000_0000u64)
+                <==> (((va >> 47u64) & 3u64) == 0u64
+                    && ((va >> 38u64) & 0x1ffu64) == 3u64
+                    && ((va >> 29u64) & 0x1ffu64) == 511u64)
+        )
+    ) by (bit_vector);
+}
+
 /// Sanity proof: Astra C1 BAR1 exclusion + 8-bit PD0 extraction + `PAGE_4K` split.
 pub proof fn lemma_ga102_invariants_smoke(sl: VramSlice, va: u64)
     requires

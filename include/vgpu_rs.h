@@ -36,6 +36,8 @@ extern "C" {
 #define VGPU_ERR_STALE_OWNER    (-116) /* -ESTALE */
 #define VGPU_ERR_DENIED         (-13)  /* -EACCES */
 #define VGPU_ERR_QUARANTINE     (-131) /* -ENOTRECOVERABLE */
+#define VGPU_ERR_AGAIN          (-11)  /* -EAGAIN */
+#define VGPU_ERR_PRE_SUBMIT_CANCELED (-125) /* -ECANCELED: canceled strictly before firmware submission */
 
 /* -------------------------------------------------------------------------
  * Policy & enum constants
@@ -1001,6 +1003,7 @@ int32_t  vgpu_vas_mirror_pd3_v1(
 );
 uint64_t vgpu_translate_bar1_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
 uint64_t vgpu_translate_vas_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
+uint8_t  vgpu_vas_mirror_node_level_v1(uint64_t va, uint8_t geom_level);
 
 /* -------------------------------------------------------------------------
  * Phase 4 C-TCB shrink exports: Unified CE Pushbuffer Scanner, Physical
@@ -1013,7 +1016,8 @@ uint64_t vgpu_translate_vas_leaf_v1(uint64_t slice_base, uint64_t slice_size, ui
 struct vgpu_ce_chan_regs {
     uint32_t carry_non_ce_skip;
     uint8_t  subch_mask;
-    uint8_t  _pad[3];
+    uint8_t  addr_domain_flags; /* bit0:in_hi, bit1:in_lo, bit2:out_hi, bit3:out_lo relocated */
+    uint8_t  _pad[2];
     uint32_t src_pm;
     uint32_t dst_pm;
     uint32_t in_hi;
@@ -1033,9 +1037,22 @@ struct vgpu_ce_chan_regs {
     uint32_t host_sem_hi;
     uint32_t host_sem_lo;
     uint32_t host_sem_pay;
+    uint32_t host_sem_pay_hi;
     uint32_t host_sem_hi2;
     uint32_t host_sem_lo2;
     uint32_t host_sem_pay2;
+    uint32_t dst_blk_size;
+    uint32_t dst_width;
+    uint32_t dst_height;
+    uint32_t dst_depth;
+    uint32_t dst_layer;
+    uint32_t dst_origin;
+    uint32_t src_blk_size;
+    uint32_t src_width;
+    uint32_t src_height;
+    uint32_t src_depth;
+    uint32_t src_layer;
+    uint32_t src_origin;
 };
 
 typedef int32_t  (*vgpu_ce_pin_gpa_fn)(void *ctx, uint64_t gpa, uint64_t *out_hdma);
@@ -1119,6 +1136,20 @@ struct vgpu_rpc_vm_cfg {
     uint32_t pad;
 };
 
+struct vgpu_chan_shadow_prep {
+    uint64_t shadow_hdl;
+    uint64_t gp_offset;
+    uint32_t gp_entries;
+    uint32_t pad;
+    uint64_t userd_dma;
+    uint64_t userd_size;
+    uint64_t mthdbuf_dma;
+    uint64_t mthdbuf_size;
+    uint64_t inst_dma;
+    uint64_t inst_size;
+    uint64_t gpfifo_bytes;
+};
+
 struct vgpu_chan_alloc_commit {
     uint32_t hc;
     uint32_t hp;
@@ -1136,6 +1167,9 @@ struct vgpu_chan_alloc_commit {
     uint64_t inst_base;
     uint64_t errn_base;
     uint64_t userd_base;
+    uint32_t is_shadowed;
+    uint32_t pad2;
+    uint64_t shadow_hdl;
 };
 
 struct vgpu_vas_reserve_level {
@@ -1186,6 +1220,9 @@ struct vgpu_rpc_med_ops {
     int32_t  (*set_pd_prepare_and_mirror)(void *ctx, uint32_t hc, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, int32_t *out_slot, uint64_t *out_mirror_dma);
     void     (*set_pd_commit)(void *ctx, int32_t slot_idx, uint32_t hc, uint32_t hd, uint32_t hvas, uint64_t gpa, uint32_t pdb_sys, uint64_t mirror_dma);
     void     (*unset_pd_commit)(void *ctx, uint32_t hc, uint32_t hvas);
+    int32_t  (*alloc_chan_prep_shadow)(void *ctx, uint32_t guest_gp_entries, uint64_t guest_inst_base, uint32_t guest_inst_is_sys, uint64_t guest_mthdbuf_sz, struct vgpu_chan_shadow_prep *out_prep);
+    void     (*alloc_chan_abort_shadow)(void *ctx, uint64_t shadow_hdl, uint32_t definitely_rejected);
+    uint32_t (*is_shadowed_chan)(void *ctx, uint32_t hc, uint32_t chan_ho);
 };
 
 int32_t  vgpu_mdev_handle_rpc_v1(
@@ -1208,6 +1245,62 @@ int32_t  vgpu_rpc_validate_root_handle_v1(uint32_t hc, uint32_t handle_prefix, u
 int32_t  vgpu_rpc_remap_chan_upg_v1(uint32_t cflags, uint32_t vm_id, uint32_t *out_host_cflags);
 int32_t  vgpu_rpc_remap_chan_chid_v1(uint32_t chid, uint32_t vm_id, uint32_t *out_host_chid);
 int32_t  vgpu_rpc_validate_fb_buf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpa, uint64_t esz, uint32_t check_inst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_hfb);
+uint32_t vgpu_rpc_chan_requests_phys_ce_v1(uint32_t guest_flags, uint32_t eng_type);
+int32_t  vgpu_rpc_enforce_chan_flags_v1(uint32_t guest_flags, uint32_t is_shadowed, uint32_t *out_host_flags, uint32_t *out_phys_ce_allowed);
+uint32_t vgpu_rpc_is_tracked_alloc_class_v1(uint32_t hcls);
+
+/* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
+#define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u
+#define VGPU_CE_SHADOW_MAX_LEASES     64u
+#define VGPU_CE_SHADOW_COMP_PB_DW     9u
+#define VGPU_CE_SHADOW_RESTORE_PB_DW  5u
+#define VGPU_CE_SHADOW_VA_HOLE_BASE   0x00FFE0000000ULL
+#define VGPU_CE_SHADOW_VA_HOLE_END    0x010000000000ULL
+#define VGPU_CE_SHADOW_GPFIFO_VA      0x00FFE0000000ULL
+#define VGPU_CE_SHADOW_PB_VA          0x00FFE0010000ULL
+#define VGPU_CE_SHADOW_COMP_VA        0x00FFE01FF000ULL
+
+struct vgpu_ce_shadow_reservation {
+    uint64_t res_id;
+    uint32_t pb_start_dw;
+    uint32_t pb_len_dw;
+    uint32_t pb_consumed_dw;
+    uint32_t gpe_start;
+    uint32_t gpe_cnt;
+    uint32_t guest_put_after;
+};
+
+struct vgpu_ce_shadow_retire {
+    uint32_t retired_count;
+    uint32_t new_guest_gp_get;
+    uint32_t remaining_leases;
+    uint32_t pad;
+};
+
+struct vgpu_ce_shadow_stats {
+    uint32_t pb_used_dw;
+    uint32_t gpe_used;
+    uint32_t lease_count;
+    uint32_t peak_pb_used_dw;
+    uint32_t peak_gpe_used;
+    uint32_t guest_gp_get;
+    uint64_t total_stalls;
+    uint64_t total_copied_bytes;
+};
+
+size_t   vgpu_ce_shadow_size_v1(void);
+size_t   vgpu_ce_shadow_align_v1(void);
+int32_t  vgpu_ce_shadow_init_v1(void *storage, uint32_t pb_cap_dw, uint32_t gpe_cap, uint32_t guest_gpe_cap);
+int32_t  vgpu_ce_shadow_reserve_v1(void *storage, uint32_t need_dw, uint32_t need_gpes, uint32_t guest_put_after, struct vgpu_ce_shadow_reservation *out_res);
+int32_t  vgpu_ce_shadow_seal_v1(void *storage);
+int32_t  vgpu_ce_shadow_abort_unpublished_v1(void *storage);
+int32_t  vgpu_ce_shadow_publish_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t submit_seq, uint32_t *out_hw_put);
+int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t completed_seq, struct vgpu_ce_shadow_retire *out_summary);
+int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
+int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
+int32_t  vgpu_ce_shadow_rebuild_gpe_v1(const void *storage, uint64_t res_id, uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t rel_off_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
+int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t *out_written_dw);
+int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
 
 #ifdef __cplusplus
 }

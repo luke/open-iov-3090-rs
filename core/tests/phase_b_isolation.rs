@@ -753,3 +753,89 @@ fn rebar_bar1_multi_pd0_partition_and_fallback() {
     assert_eq!(rebar_slot_pd0_location(l256, 0), None);
     assert_eq!(rebar_slot_pt_pool_offsets(l256, 0), None);
 }
+
+#[test]
+fn ce_shadow_ring_and_channel_priv_policy() {
+    use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus, ShadowPhase};
+    use vgpu_core::rpc_med::{
+        NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE,
+        NVOS04_FLAGS_SKIP_SCRUBBER, NVOS04_FLAGS_USERD_INDEX_MASK, chan_requests_phys_ce,
+        enforce_chan_alloc_flags,
+    };
+
+    // Unshadowed channels ALWAYS force DENY_PHYSICAL_MODE_CE + DENY_AUTH_LEVEL_PRIV
+    // regardless of bit 23 (SKIP_SCRUBBER) or guest-cleared bit 7.
+    let d_unsh = enforce_chan_alloc_flags(NVOS04_FLAGS_SKIP_SCRUBBER, false);
+    assert!(!d_unsh.phys_ce_allowed);
+    assert_ne!(d_unsh.host_flags & NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0);
+    assert_ne!(d_unsh.host_flags & NVOS04_FLAGS_DENY_AUTH_LEVEL_PRIV, 0);
+
+    // Shadowed channel preserves VM-remapped USERD/ChID bank bits and allows phys CE iff bit 7 == 0.
+    let d_sh = enforce_chan_alloc_flags(NVOS04_FLAGS_USERD_INDEX_MASK, true);
+    assert!(d_sh.phys_ce_allowed);
+    assert_eq!(d_sh.host_flags, NVOS04_FLAGS_USERD_INDEX_MASK);
+
+    assert!(chan_requests_phys_ce(0, 0x0b));
+    assert!(!chan_requests_phys_ce(NVOS04_FLAGS_DENY_PHYSICAL_MODE_CE, 0x0b));
+    assert!(!chan_requests_phys_ce(0, 0x0c)); // COPY1 is unshadowed / denied phys CE
+    assert!(!chan_requests_phys_ce(0, 0x01)); // GR0 is not CE
+    assert!(!chan_requests_phys_ce(0, 0x00)); // untyped compute is denied phys CE
+
+    // CeShadowRing wrap, backpressure, stale/duplicate rejection, and isolation reset.
+    let mut ring = CeShadowRing::init(128, 16, 16).unwrap();
+    assert_eq!(ring.reserve(0, 1, 1).0, ReserveStatus::TooLarge);
+    assert_eq!(ring.reserve(129, 1, 1).0, ReserveStatus::TooLarge);
+
+    // Batch 1: 80 dw at [0..80), 3 gpes -> publish seq=1.
+    let (st1, r1) = ring.reserve(80, 3, 2);
+    assert_eq!(st1, ReserveStatus::Ok);
+    assert_eq!(r1.pb_start_dw, 0);
+    assert_eq!(ring.phase, ShadowPhase::Reserved);
+    assert!(ring.seal());
+    let hw1 = ring.publish(1, 2, 1).unwrap();
+    assert_eq!(hw1, 3);
+    assert!(!ring.abort_unpublished()); // no post-publication abort!
+
+    // Batch 2: 60 dw needs wrap (tail_rem=48 < 60; total 48+60=108 > 48 avail) -> RetryFull.
+    assert_eq!(ring.reserve(60, 2, 4).0, ReserveStatus::RetryFull);
+    assert_eq!(ring.total_stalls, 1);
+
+    // Wrong vm_gen/chan_inc/stale seq retire nothing.
+    assert_eq!(ring.retire_up_to(9, 2, 1).retired_count, 0);
+    assert_eq!(ring.retire_up_to(1, 9, 1).retired_count, 0);
+    assert_eq!(ring.retire_up_to(1, 2, 0).retired_count, 0);
+    assert!(!ring.reset_after_confirmed_isolation(false));
+
+    // Retire seq=1 -> ring becomes empty so PB cursor normalizes to 0 (no wasted tail padding!).
+    let ret1 = ring.retire_up_to(1, 2, 1);
+    assert_eq!(ret1.retired_count, 1);
+    assert_eq!(ret1.new_guest_gp_get, 2);
+    assert_eq!(ret1.remaining_leases, 0);
+    // Full-capacity reservation fits immediately on empty ring even after nonzero previous tail!
+    let (st_full, r_full) = ring.reserve(128, 2, 3);
+    assert_eq!(st_full, ReserveStatus::Ok);
+    assert_eq!(r_full.pb_start_dw, 0);
+    assert_eq!(r_full.pb_consumed_dw, 128);
+    assert!(ring.abort_unpublished());
+
+    // Non-empty wrap accounting: publish 80 dw (tail=80), publish 20 dw (tail=100), retire first 80 dw
+    // (head=80, tail=100, used=20, tail_rem=28), then reserve 40 dw -> wraps to 0 (consumed = 28 + 40 = 68)!
+    let (st2a, _) = ring.reserve(80, 2, 4);
+    assert_eq!(st2a, ReserveStatus::Ok);
+    assert!(ring.seal());
+    assert_eq!(ring.publish(1, 2, 2), Some(5));
+    let (st2b, _) = ring.reserve(20, 2, 6);
+    assert_eq!(st2b, ReserveStatus::Ok);
+    assert!(ring.seal());
+    assert_eq!(ring.publish(1, 2, 3), Some(7));
+    assert_eq!(ring.retire_up_to(1, 2, 2).retired_count, 1);
+    let (st2c, r2c) = ring.reserve(40, 2, 8);
+    assert_eq!(st2c, ReserveStatus::Ok);
+    assert_eq!(r2c.pb_start_dw, 0);
+    assert_eq!(r2c.pb_consumed_dw, 68);
+    assert!(ring.seal());
+    assert!(ring.publish(1, 2, u64::MAX).is_none()); // sequence exhaustion fail-closed
+    assert_eq!(ring.publish(1, 2, 4), Some(9));
+    assert!(ring.reset_after_confirmed_isolation(true));
+    assert_eq!(ring.in_flight_count(), 0);
+}

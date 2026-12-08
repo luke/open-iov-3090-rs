@@ -23,7 +23,9 @@
 
 use vstd::prelude::*;
 
-use crate::gmmu_ga102::overlaps_any_inst;
+use crate::gmmu_ga102::{
+    SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END, overlaps_any_inst, va_overlaps_shadow_hole,
+};
 #[cfg(verus_keep_ghost)]
 use crate::gmmu_ga102::spec_overlaps_any_inst;
 #[cfg(verus_keep_ghost)]
@@ -51,8 +53,10 @@ pub fn is_ce_class(cls16: u32) -> (r: bool)
 pub enum PbHeader {
     /// `op == 7`: `END_PB_SEGMENT`.
     EndSegment,
-    /// `op == 0` with `tert != 0`, or zero-count `op == 0`/`2`: skip word.
+    /// Zero padding word (`hdr == 0`) or zero-count modern header.
     Nop,
+    /// `op == 0` with `tert != 0`: `GRP0_SET/STORE/USE_SUB_DEV_MASK`.
+    SubdevMask,
     /// `op == 4`: inline immediate method (`meth` = byte offset, `val` = 13-bit data).
     Immd { subch: u8, meth: u32, val: u32 },
     /// Method run (`op == 0/1/2/3/5`): `count` following data words.
@@ -61,12 +65,21 @@ pub enum PbHeader {
     Invalid,
 }
 
-/// Decode a GA102 PBDMA pushbuffer header word (`METHOD_ADDRESS = [11:0] << 2`).
+/// Decode a GA102 PBDMA pushbuffer header word.
+///
+/// Modern packets (`op == 1, 3, 4, 5`) extract `METHOD_ADDRESS = [11:0] << 2`
+/// (`clc56f.h` `NVC56F_DMA_METHOD_ADDRESS`).
+/// Legacy packets (`op == 0, 2` with `tert == 0`) extract `METHOD_ADDRESS_OLD`
+/// bits `[12:2]` (`hdr & 0x1ffc`).
+/// `op == 0` with `tert != 0` is classified explicitly as `PbHeader::SubdevMask`
+/// rather than silently treated as a NOP.
 pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
     ensures
         ((hdr >> 29u32) & 7u32) == 6u32 ==> matches!(r, PbHeader::Invalid),
         (((hdr >> 29u32) & 7u32) == 2u32 && ((hdr >> 16u32) & 3u32) != 0u32)
             ==> matches!(r, PbHeader::Invalid),
+        (((hdr >> 29u32) & 7u32) == 0u32 && ((hdr >> 16u32) & 3u32) != 0u32)
+            ==> matches!(r, PbHeader::SubdevMask),
         ((hdr >> 29u32) & 7u32) == 7u32 ==> matches!(r, PbHeader::EndSegment),
         match r {
             PbHeader::Immd { subch, meth, val } =>
@@ -74,7 +87,7 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
             PbHeader::Run { op, subch, meth, count } =>
                 (op == 0 || op == 1 || op == 2 || op == 3 || op == 5)
                     && subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && count <= 0x1fff,
-            PbHeader::EndSegment | PbHeader::Nop | PbHeader::Invalid => true,
+            PbHeader::EndSegment | PbHeader::Nop | PbHeader::SubdevMask | PbHeader::Invalid => true,
         },
 {
     let op = (hdr >> 29) & 7u32;
@@ -84,11 +97,14 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
         assert(((hdr >> 13u32) & 7u32) < 8u32) by (bit_vector);
         assert((((hdr & 0x0fffu32) << 2u32) <= 0x3ffcu32)
             && ((((hdr & 0x0fffu32) << 2u32) & 3u32) == 0u32)) by (bit_vector);
+        assert(((hdr & 0x1ffcu32) <= 0x3ffcu32)
+            && (((hdr & 0x1ffcu32) & 3u32) == 0u32)) by (bit_vector);
         assert(((hdr >> 16u32) & 0x1fffu32) <= 0x1fffu32) by (bit_vector);
         assert(((hdr >> 18u32) & 0x7ffu32) <= 0x7ffu32) by (bit_vector);
     }
     let subch = subch_u32 as u8;
     let meth = (hdr & 0x0fffu32) << 2;
+    let old_meth = hdr & 0x1ffcu32;
     if op == 7u32 {
         return PbHeader::EndSegment;
     }
@@ -102,13 +118,13 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
     if op == 0u32 {
         let tert = (hdr >> 16) & 3u32;
         if tert != 0u32 {
-            return PbHeader::Nop;
+            return PbHeader::SubdevMask;
         }
         let cnt = (hdr >> 18) & 0x7ffu32;
         if cnt == 0u32 {
             return PbHeader::Nop;
         }
-        return PbHeader::Run { op: 0u8, subch, meth, count: cnt };
+        return PbHeader::Run { op: 0u8, subch, meth: old_meth, count: cnt };
     }
     if op == 2u32 {
         let tert = (hdr >> 16) & 3u32;
@@ -119,7 +135,7 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
         if cnt == 0u32 {
             return PbHeader::Nop;
         }
-        return PbHeader::Run { op: 2u8, subch, meth, count: cnt };
+        return PbHeader::Run { op: 2u8, subch, meth: old_meth, count: cnt };
     }
     let cnt = (hdr >> 16) & 0x1fffu32;
     PbHeader::Run {
@@ -130,12 +146,424 @@ pub fn decode_pb_header(hdr: u32) -> (r: PbHeader)
     }
 }
 
+/// Strict GA102 PBDMA pushbuffer header decoder for host-shadowed physical-CE
+/// channels.
+///
+/// Rejects ALL legacy packet encodings (`op == 0` when `hdr != 0`, `op == 2`),
+/// subdevice-mask packets (`GRP0_SET/STORE/USE_SUB_DEV_MASK`), and reserved
+/// `op == 6`. Accepts ONLY:
+/// - `hdr == 0`: zero padding `Nop`
+/// - `op == 1` (`INC_METHOD`), `op == 3` (`NON_INC_METHOD`), `op == 5` (`ONE_INC`)
+/// - `op == 4` (`IMMD_DATA_METHOD`)
+/// - `op == 7` (`END_PB_SEGMENT`)
+pub fn decode_pb_header_shadow(hdr: u32) -> (r: PbHeader)
+    ensures
+        hdr == 0u32 ==> matches!(r, PbHeader::Nop),
+        (((hdr >> 29u32) & 7u32) == 0u32 && hdr != 0u32) ==> matches!(r, PbHeader::Invalid),
+        ((hdr >> 29u32) & 7u32) == 2u32 ==> matches!(r, PbHeader::Invalid),
+        ((hdr >> 29u32) & 7u32) == 6u32 ==> matches!(r, PbHeader::Invalid),
+        ((hdr >> 29u32) & 7u32) == 7u32 ==> matches!(r, PbHeader::EndSegment),
+        match r {
+            PbHeader::Immd { subch, meth, val } =>
+                subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && val <= 0x1fff,
+            PbHeader::Run { op, subch, meth, count } =>
+                (op == 1 || op == 3 || op == 5)
+                    && subch < 8 && meth <= 0x3ffc && (meth & 3u32) == 0 && count <= 0x1fff,
+            PbHeader::EndSegment | PbHeader::Nop | PbHeader::Invalid => true,
+            PbHeader::SubdevMask => false,
+        },
+{
+    if hdr == 0u32 {
+        proof {
+            assert(((0u32 >> 29u32) & 7u32) == 0u32) by (bit_vector);
+        }
+        return PbHeader::Nop;
+    }
+    let op = (hdr >> 29) & 7u32;
+    let subch_u32 = (hdr >> 13) & 7u32;
+    proof {
+        assert(((hdr >> 29u32) & 7u32) < 8u32) by (bit_vector);
+        assert(((hdr >> 13u32) & 7u32) < 8u32) by (bit_vector);
+        assert((((hdr & 0x0fffu32) << 2u32) <= 0x3ffcu32)
+            && ((((hdr & 0x0fffu32) << 2u32) & 3u32) == 0u32)) by (bit_vector);
+        assert(((hdr >> 16u32) & 0x1fffu32) <= 0x1fffu32) by (bit_vector);
+    }
+    if op == 0u32 || op == 2u32 || op == 6u32 {
+        return PbHeader::Invalid;
+    }
+    if op == 7u32 {
+        return PbHeader::EndSegment;
+    }
+    let subch = subch_u32 as u8;
+    let meth = (hdr & 0x0fffu32) << 2;
+    if op == 4u32 {
+        let val = (hdr >> 16) & 0x1fffu32;
+        return PbHeader::Immd { subch, meth, val };
+    }
+    let cnt = (hdr >> 16) & 0x1fffu32;
+    PbHeader::Run {
+        op: op as u8,
+        subch,
+        meth,
+        count: cnt,
+    }
+}
+
+/// Validate a guest host-channel semaphore address (`NVC56F_SEMAPHOREA/B` or
+/// `NVC56F_SEM_ADDR_HI/LO`, 40-bit GA102 VA: 8-bit upper `[7:0]`, 4-byte aligned
+/// lower `[31:2]`) for shadowed channels.
+///
+/// Rejects:
+/// - ANY nonzero reserved upper bit above bit 7 (`hi & !0xFF != 0`), eliminating
+///   host-vs-GPU truncation mismatch (`clc56f.h` `OFFSET_UPPER` is 8 bits).
+/// - ANY effective 40-bit write interval `[va_aligned, va_aligned + write_bytes)`
+///   overlapping `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`.
+pub fn shadow_host_sem_va_check(hi: u32, lo: u32, write_bytes: u64) -> (r: Option<u64>)
+    ensures
+        (hi & !0xffu32) != 0u32 ==> r.is_none(),
+        r matches Some(va) ==> (
+            (va & 3u64) == 0u64
+            && (va >> 40u64) == 0u64
+            && !(va >= SHADOW_VA_HOLE_BASE && va < SHADOW_VA_HOLE_END)
+            && (write_bytes > 0u64 ==> (
+                (va as int + write_bytes as int) <= u64::MAX as int
+                && !(va < SHADOW_VA_HOLE_END && (va as int + write_bytes as int) > SHADOW_VA_HOLE_BASE as int)
+            ))
+        ),
+{
+    if (hi & !0xffu32) != 0u32 {
+        return None;
+    }
+    let eff_lo = lo & 0xffff_fffcu32;
+    let va = ((hi as u64) << 32u64) | (eff_lo as u64);
+    proof {
+        assert((hi & !0xffu32) == 0u32 ==> ((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) >> 40u64) == 0u64)
+            by (bit_vector);
+        assert(((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) & 3u64) == 0u64)
+            by (bit_vector);
+    }
+    if va_overlaps_shadow_hole(va, write_bytes) || (va >= SHADOW_VA_HOLE_BASE && va < SHADOW_VA_HOLE_END) {
+        return None;
+    }
+    Some(va)
+}
+
+/// Validate a guest Copy Engine semaphore address (`NVC6B5_SET_SEMAPHORE_A/B`,
+/// 49-bit GA102 VA: 17-bit upper `[16:0]`, 4-byte aligned lower) for shadowed
+/// channels. Rejects reserved upper bits (`hi & !0x1_ffff != 0`) and any overlap
+/// with `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`.
+pub fn shadow_ce_sem_va_check(hi: u32, lo: u32) -> (r: Option<u64>)
+    ensures
+        (hi & !0x1_ffffu32) != 0u32 ==> r.is_none(),
+        r matches Some(va) ==> (
+            (va & 3u64) == 0u64
+            && (va >> 49u64) == 0u64
+            && (va as int + 16 <= u64::MAX as int)
+            && !(va < SHADOW_VA_HOLE_END && (va as int + 16) > SHADOW_VA_HOLE_BASE as int)
+        ),
+{
+    if (hi & !0x1_ffffu32) != 0u32 {
+        return None;
+    }
+    let eff_lo = lo & 0xffff_fffcu32;
+    let va = ((hi as u64) << 32u64) | (eff_lo as u64);
+    proof {
+        assert((hi & !0x1_ffffu32) == 0u32 ==> ((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) >> 49u64) == 0u64)
+            by (bit_vector);
+        assert(((((hi as u64) << 32u64) | ((lo & 0xffff_fffcu32) as u64)) & 3u64) == 0u64)
+            by (bit_vector);
+    }
+    if va_overlaps_shadow_hole(va, 16u64) {
+        return None;
+    }
+    Some(va)
+}
+
+/// Exact hardware block-linear surface byte size for GA102 `C7B5`
+/// (`bw = 64 << bw_log2`, `bh = 8 << bh_log2`, `bd = 1 << bd_log2`).
+pub open spec fn spec_ceil_align(v: int, a: int) -> int {
+    ((v + a - 1) / a) * a
+}
+
+pub open spec fn spec_bl_total_bytes(
+    blk_size: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    comp_mult: u64,
+) -> int {
+    let bw = (64u64 << ((blk_size & 0xfu32) as u64)) as int;
+    let bh = (8u64 << (((blk_size >> 4u32) & 0xfu32) as u64)) as int;
+    let bd = (1u64 << (((blk_size >> 8u32) & 0xfu32) as u64)) as int;
+    let eff_d: int = if depth == 0u32 { 1int } else { depth as int };
+    let aw = spec_ceil_align((width as int) * (comp_mult as int), bw);
+    let ah = spec_ceil_align(height as int, bh);
+    let ad = spec_ceil_align(eff_d, bd);
+    aw * ah * ad
+}
+
+/// Proof: if `!va_overlaps_shadow_hole(base, span)` (and `span > 0`), then
+/// EVERY byte address `base + off` for `0 <= off < span` lies strictly outside
+/// `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)` without wrapping `u64`.
+pub proof fn lemma_footprint_avoids_shadow_hole(base: u64, span: u64, off: int)
+    requires
+        span > 0u64,
+        0 <= off < span as int,
+        !((base as int) + (span as int) > u64::MAX as int
+            || (base < SHADOW_VA_HOLE_END && (base as int) + (span as int) > SHADOW_VA_HOLE_BASE as int)),
+    ensures
+        (base as int) + off <= u64::MAX as int,
+        (base as int) + off < SHADOW_VA_HOLE_BASE as int
+            || (base as int) + off >= SHADOW_VA_HOLE_END as int,
+{
+}
+
+/// Validate `NVC7B5_SET_REMAP_COMPONENTS` (`0x0708`) against the documented
+/// GA102 `clc7b5.h` bitfields:
+/// - `DST_X = [2:0]`, `DST_Y = [6:4]`, `DST_Z = [10:8]`, `DST_W = [14:12]`
+///   each in `0..=6` (`SRC_X..W=0..3`, `CONST_A=4`, `CONST_B=5`, `NO_WRITE=6`;
+///   `7` is invalid)
+/// - `COMPONENT_SIZE = [17:16]`, `NUM_SRC_COMPONENTS = [21:20]`,
+///   `NUM_DST_COMPONENTS = [25:24]`
+/// - All reserved bits (`0xfccc_8888`) must be zero.
+pub fn shadow_remap_comp_valid(remap_comp: u32) -> (ok: bool)
+    ensures
+        ok == (
+            (remap_comp & 0xfccc_8888u32) == 0u32
+            && (remap_comp & 7u32) <= 6u32
+            && ((remap_comp >> 4u32) & 7u32) <= 6u32
+            && ((remap_comp >> 8u32) & 7u32) <= 6u32
+            && ((remap_comp >> 12u32) & 7u32) <= 6u32
+        ),
+{
+    if (remap_comp & 0xfccc_8888u32) != 0u32 {
+        return false;
+    }
+    let s0 = remap_comp & 7u32;
+    let s1 = (remap_comp >> 4u32) & 7u32;
+    let s2 = (remap_comp >> 8u32) & 7u32;
+    let s3 = (remap_comp >> 12u32) & 7u32;
+    s0 <= 6u32 && s1 <= 6u32 && s2 <= 6u32 && s3 <= 6u32
+}
+
+/// Return `true` ONLY when `LAUNCH_DMA` has `REMAP_ENABLE == 1`, `remap_comp`
+/// is strictly valid per `clc7b5.h`, and EVERY active output component
+/// `0..num_dst` selects `CONST_A` (4), `CONST_B` (5), or `NO_WRITE` (6)
+/// (so hardware cannot read ANY byte from `OFFSET_IN`).
+pub fn shadow_remap_is_const_only(val: u32, remap_comp: u32) -> (ok: bool)
+    ensures
+        ok ==> (
+            (val & (1u32 << 10u32)) != 0u32
+            && (remap_comp & 0xfccc_8888u32) == 0u32
+            && (remap_comp & 7u32) >= 4u32 && (remap_comp & 7u32) <= 6u32
+            && (((remap_comp >> 24u32) & 3u32) >= 1u32 ==> (
+                ((remap_comp >> 4u32) & 7u32) >= 4u32 && ((remap_comp >> 4u32) & 7u32) <= 6u32
+            ))
+            && (((remap_comp >> 24u32) & 3u32) >= 2u32 ==> (
+                ((remap_comp >> 8u32) & 7u32) >= 4u32 && ((remap_comp >> 8u32) & 7u32) <= 6u32
+            ))
+            && (((remap_comp >> 24u32) & 3u32) >= 3u32 ==> (
+                ((remap_comp >> 12u32) & 7u32) >= 4u32 && ((remap_comp >> 12u32) & 7u32) <= 6u32
+            ))
+        ),
+{
+    if (val & (1u32 << 10u32)) == 0u32 {
+        return false;
+    }
+    if !shadow_remap_comp_valid(remap_comp) {
+        return false;
+    }
+    let ndst_m1 = (remap_comp >> 24u32) & 3u32;
+    let s0 = remap_comp & 7u32;
+    let s1 = (remap_comp >> 4u32) & 7u32;
+    let s2 = (remap_comp >> 8u32) & 7u32;
+    let s3 = (remap_comp >> 12u32) & 7u32;
+    if s0 < 4u32 {
+        return false;
+    }
+    if ndst_m1 >= 1u32 && s1 < 4u32 {
+        return false;
+    }
+    if ndst_m1 >= 2u32 && s2 < 4u32 {
+        return false;
+    }
+    if ndst_m1 >= 3u32 && s3 < 4u32 {
+        return false;
+    }
+    true
+}
+
+/// Validate `NVC7B5_LAUNCH_DMA` (`0x0300`) bitfields against NVIDIA 570.144
+/// `clc7b5.h` on shadowed physical-CE channels (Astra PR #4 Round-3 #1):
+/// - `DATA_TRANSFER_TYPE` (`[1:0]`): `0..=2` (`NONE | PIPELINED | NON_PIPELINED`; reject `3`)
+/// - `SEMAPHORE_TYPE` (`[4:3]`): `0..=2` (`NONE | ONE_WORD | FOUR_WORD`; reject `3 = CONDITIONAL_INTR`)
+/// - `INTERRUPT_TYPE` (`[6:5]`): `0..=2` (`NONE | BLOCKING | NON_BLOCKING`; reject `3`)
+/// - When `SEMAPHORE_REDUCTION_ENABLE` (`[19]`) == 1, `SEMAPHORE_REDUCTION` (`[17:14]`)
+///   must be a defined op (`0..=7 | 10..=12`; reject `INVALIDA..INVALIDE`)
+/// - `VPRMODE` (`[23:22]`), `RESERVED_START_OF_COPY` (`[24]`), `RESERVED_ERR_CODE` (`[31:28]`),
+///   and undocumented `[21:20]` (`0xf1f0_0000`) must be zero; `FLUSH_TYPE` (`[25]`),
+///   `DISABLE_PLC` (`[26]`), and `SEMAPHORE_PAYLOAD_SIZE` (`[27]`) are permitted.
+pub fn shadow_launch_dma_valid(val: u32) -> (ok: bool)
+    ensures
+        ok == (
+            (val & 3u32) <= 2u32
+            && ((val >> 3u32) & 3u32) <= 2u32
+            && ((val >> 5u32) & 3u32) <= 2u32
+            && (val & 0xf1f0_0000u32) == 0u32
+            && (((val >> 19u32) & 1u32) == 0u32
+                || (((val >> 14u32) & 0xfu32) <= 7u32
+                    || (((val >> 14u32) & 0xfu32) >= 10u32
+                        && ((val >> 14u32) & 0xfu32) <= 12u32)))
+        ),
+{
+    let data_xfer = val & 3u32;
+    let sem_type = (val >> 3u32) & 3u32;
+    let intr_type = (val >> 5u32) & 3u32;
+    if data_xfer > 2u32 || sem_type > 2u32 || intr_type > 2u32 {
+        return false;
+    }
+    if (val & 0xf1f0_0000u32) != 0u32 {
+        return false;
+    }
+    if ((val >> 19u32) & 1u32) != 0u32 {
+        let red = (val >> 14u32) & 0xfu32;
+        if !(red <= 7u32 || (red >= 10u32 && red <= 12u32)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the exact, overflow-checked byte footprint of a GA102 `C7B5`
+/// block-linear surface `[base, base + total_bytes)` from its hardware
+/// block-size, dimensions, layer, and origin registers (`clc7b5.h`).
+///
+/// Guarantees on `Some(total)`:
+/// - `blk_size` has zero reserved upper bits `[31:16]`, `bw/bh/bd <= 5`, `gob_h <= 1`
+/// - Every launched coordinate `(x, y, z)` lies inside `[0, width) x [0, height) x [0, eff_depth)`
+/// - `total == spec_bl_total_bytes(blk_size, width, height, depth, comp_mult)`
+/// - `total >= width * comp_mult * height * eff_depth >= 512`, so checking
+///   `[base, base + total)` against the shadow VA hole proves EVERY hardware
+///   block-linear byte access is strictly disjoint from the hole.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+pub fn ce_blocklinear_surface_bytes(
+    blk_size: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    layer: u32,
+    origin_x: u32,
+    origin_y: u32,
+    line_len: u32,
+    line_cnt: u32,
+    comp_mult: u64,
+) -> (r: Option<u64>)
+    ensures
+        r matches Some(n) ==> (
+            n >= 512u64
+            && (blk_size & !0xffffu32) == 0u32
+            && (origin_x as int + line_len as int) <= (width as int)
+            && (origin_y as int + (if line_cnt == 0u32 { 1int } else { line_cnt as int })) <= (height as int)
+            && (layer as int) < (if depth == 0u32 { 1int } else { depth as int })
+            && (n as int) == spec_bl_total_bytes(blk_size, width, height, depth, comp_mult)
+            && (n as int) >= ((width as int) * (comp_mult as int))
+                * (height as int) * (if depth == 0u32 { 1int } else { depth as int })
+        ),
+{
+    if (blk_size & !0xffffu32) != 0u32 {
+        return None;
+    }
+    let bw_log2 = blk_size & 0xfu32;
+    let bh_log2 = (blk_size >> 4u32) & 0xfu32;
+    let bd_log2 = (blk_size >> 8u32) & 0xfu32;
+    let gob_h = (blk_size >> 12u32) & 0xfu32;
+    if bw_log2 > 5u32 || bh_log2 > 5u32 || bd_log2 > 5u32 || gob_h > 1u32 {
+        return None;
+    }
+    if width == 0u32 || height == 0u32 || comp_mult == 0u64 || comp_mult > 16u64 {
+        return None;
+    }
+    let eff_depth: u64 = if depth == 0u32 { 1u64 } else { depth as u64 };
+    if (layer as u64) >= eff_depth {
+        return None;
+    }
+    let eff_lc: u64 = if line_cnt == 0u32 { 1u64 } else { line_cnt as u64 };
+    let x_end = (origin_x as u64).checked_add(line_len as u64)?;
+    let y_end = (origin_y as u64).checked_add(eff_lc)?;
+    if x_end > (width as u64) || y_end > (height as u64) {
+        return None;
+    }
+    let width_bytes = (width as u64).checked_mul(comp_mult)?;
+    let blk_w: u64 = 64u64 << (bw_log2 as u64);
+    let blk_h: u64 = 8u64 << (bh_log2 as u64);
+    let blk_d: u64 = 1u64 << (bd_log2 as u64);
+    proof {
+        assert(bw_log2 <= 5u32 ==> (64u64 << (bw_log2 as u64)) >= 64u64 && (64u64 << (bw_log2 as u64)) <= 2048u64) by (bit_vector);
+        assert(bh_log2 <= 5u32 ==> (8u64 << (bh_log2 as u64)) >= 8u64 && (8u64 << (bh_log2 as u64)) <= 256u64) by (bit_vector);
+        assert(bd_log2 <= 5u32 ==> (1u64 << (bd_log2 as u64)) >= 1u64 && (1u64 << (bd_log2 as u64)) <= 32u64) by (bit_vector);
+    }
+    let aw_rem = width_bytes.checked_add(blk_w - 1u64)?;
+    let aligned_w = (aw_rem / blk_w).checked_mul(blk_w)?;
+    let ah_rem = (height as u64).checked_add(blk_h - 1u64)?;
+    let aligned_h = (ah_rem / blk_h).checked_mul(blk_h)?;
+    let ad_rem = eff_depth.checked_add(blk_d - 1u64)?;
+    let aligned_d = (ad_rem / blk_d).checked_mul(blk_d)?;
+    let wh = aligned_w.checked_mul(aligned_h)?;
+    let total = wh.checked_mul(aligned_d)?;
+    if total < 512u64 {
+        return None;
+    }
+    proof {
+        assert((aligned_w as int) == spec_ceil_align((width as int) * (comp_mult as int), blk_w as int));
+        assert((aligned_h as int) == spec_ceil_align(height as int, blk_h as int));
+        assert((aligned_d as int) == spec_ceil_align(eff_depth as int, blk_d as int));
+        assert((aligned_w as int) >= (width as int) * (comp_mult as int)) by (nonlinear_arith)
+            requires
+                blk_w >= 64u64,
+                (width_bytes as int) == (width as int) * (comp_mult as int),
+                (aw_rem as int) == (width_bytes as int) + (blk_w as int) - 1,
+                (aligned_w as int) == ((aw_rem as int) / (blk_w as int)) * (blk_w as int);
+        assert((aligned_h as int) >= (height as int)) by (nonlinear_arith)
+            requires
+                blk_h >= 8u64,
+                (ah_rem as int) == (height as int) + (blk_h as int) - 1,
+                (aligned_h as int) == ((ah_rem as int) / (blk_h as int)) * (blk_h as int);
+        assert((aligned_d as int) >= (eff_depth as int)) by (nonlinear_arith)
+            requires
+                blk_d >= 1u64,
+                (ad_rem as int) == (eff_depth as int) + (blk_d as int) - 1,
+                (aligned_d as int) == ((ad_rem as int) / (blk_d as int)) * (blk_d as int);
+        assert((width as int) * (comp_mult as int) >= 1) by (nonlinear_arith)
+            requires width >= 1u32, comp_mult >= 1u64;
+        assert(((width as int) * (comp_mult as int)) * (height as int) >= 1) by (nonlinear_arith)
+            requires (width as int) * (comp_mult as int) >= 1, height >= 1u32;
+        assert((wh as int) >= ((width as int) * (comp_mult as int)) * (height as int)) by (nonlinear_arith)
+            requires
+                (aligned_w as int) >= (width as int) * (comp_mult as int),
+                (aligned_h as int) >= (height as int),
+                (width as int) * (comp_mult as int) >= 1,
+                (height as int) >= 1,
+                (wh as int) == (aligned_w as int) * (aligned_h as int);
+        assert((total as int) >= ((width as int) * (comp_mult as int)) * (height as int) * (eff_depth as int))
+            by (nonlinear_arith)
+            requires
+                (wh as int) >= ((width as int) * (comp_mult as int)) * (height as int),
+                (aligned_d as int) >= (eff_depth as int),
+                ((width as int) * (comp_mult as int)) * (height as int) >= 1,
+                (eff_depth as int) >= 1,
+                (total as int) == (wh as int) * (aligned_d as int);
+    }
+    Some(total)
+}
+
 /// Compute overflow-checked `(src_span, dst_span)` byte extents for a CE
 /// `LAUNCH_DMA` method word (`0x0300`), accounting for 2D `MULTI_LINE_ENABLE`
 /// (bit 9) and `REMAP_ENABLE` (bit 10).
 ///
-/// Guarantees: on `Some((src_span, dst_span))`, both spans are `>= 1` and
-/// computed without `u64` overflow.
+/// Guarantees: on `Some((src_span, dst_span))`, both spans are `>= 1`,
+/// computed without `u64` overflow, and upper-bound EVERY byte offset
+/// `row * pitch + col` for `0 <= row < lc`, `0 <= col < line_len * comp_mult`.
+#[allow(clippy::too_many_lines)]
 pub fn ce_launch_spans(
     val: u32,
     line_len: u32,
@@ -145,7 +573,17 @@ pub fn ce_launch_spans(
     remap_comp: u32,
 ) -> (r: Option<(u64, u64)>)
     ensures
-        r matches Some((s, d)) ==> (s >= 1u64 && d >= 1u64),
+        r matches Some((s, d)) ==> ({
+            let lc: int = if (val & (1u32 << 9u32)) != 0u32 && line_cnt > 1u32 { line_cnt as int } else { 1int };
+            let remap = (val & (1u32 << 10u32)) != 0u32;
+            let csz: int = (((remap_comp >> 16u32) & 3u32) + 1u32) as int;
+            let src_cm: int = if remap { csz * ((((remap_comp >> 20u32) & 3u32) + 1u32) as int) } else { 1int };
+            let dst_cm: int = if remap { csz * ((((remap_comp >> 24u32) & 3u32) + 1u32) as int) } else { 1int };
+            &&& s >= 1u64
+            &&& d >= 1u64
+            &&& (s as int) >= (lc - 1) * (pitch_in as int) + (line_len as int) * src_cm
+            &&& (d as int) >= (lc - 1) * (pitch_out as int) + (line_len as int) * dst_cm
+        }),
 {
     let multi = (val & (1u32 << 9)) != 0;
     let remap = (val & (1u32 << 10)) != 0;
@@ -242,6 +680,18 @@ pub fn ce_launch_spans(
         Some(v) => v,
         None => return None,
     };
+    proof {
+        assert((src_rows as int) >= (lm1 as int) * (pitch_in as int)) by (nonlinear_arith)
+            requires
+                (src_stride as int) >= (pitch_in as int),
+                (lm1 as int) >= 1,
+                (src_rows as int) == (lm1 as int) * (src_stride as int);
+        assert((dst_rows as int) >= (lm1 as int) * (pitch_out as int)) by (nonlinear_arith)
+            requires
+                (dst_stride as int) >= (pitch_out as int),
+                (lm1 as int) >= 1,
+                (dst_rows as int) == (lm1 as int) * (dst_stride as int);
+    }
     Some((src_span, dst_span))
 }
 

@@ -697,6 +697,10 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	kvfree(d->rpc_rx_buf);
 	d->rpc_rx_buf = NULL;
 
+	if (d->rusd_va) {
+		dma_free_coherent(&d->pdev->dev, 4096, d->rusd_va, d->rusd_dma);
+		d->rusd_va = NULL;
+	}
 	if (d->booter_unload_va) {
 		dma_free_coherent(&d->pdev->dev, d->booter_unload_size,
 				  d->booter_unload_va, d->booter_unload_dma);
@@ -880,8 +884,11 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		u32 reg_val = (u32)(win_base >> 16);
 		u64 win_avail = 0x100000ULL - win_off;
 		u32 chunk = (u32)min_t(u64, len - done, min_t(u64, win_avail, 65536ULL));
+		u32 rb;
+		u64 t_chunk, hw_ns;
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
+		t_chunk = ktime_get_ns();
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
 			mb();
 			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
@@ -892,9 +899,19 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		}
 		memset_io(d->pramin_wc + win_off, 0, chunk);
 		mb();
-		(void)readl(d->pramin_wc + ((win_off + chunk - 1u) & ~3u));
+		rb = readl(d->pramin_wc + ((win_off + chunk - 1u) & ~3u));
 		rmb();
+		hw_ns = ktime_get_ns() - t_chunk;
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
+
+		/* Fail fast & quarantine if GPU FBHUB/PRI is wedged instead of spinning 65k slow chunks.
+		 * Measure hardware elapsed time strictly inside pramin_lock so host scheduling/lock
+		 * contention never causes spurious slice quarantine (Astra H6). */
+		if (rb != 0u || hw_ns > 50000000ULL) {
+			pr_err("vgpu_rs: phys_vram_zero abort at +0x%llx rb=0x%08x chunk_ms=%llu\n",
+			       done, rb, hw_ns / 1000000ULL);
+			return -EIO;
+		}
 
 		done += chunk;
 		if ((done & 0xfffffULL) == 0)
@@ -1495,6 +1512,26 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 				}
 			}
 		}
+		/* Reserve 2 MiB host-only VRAM pool for Phase C physical BAR1 PT_SMALL/PT_BIG
+		 * BEFORE vgpu_fbheap_build so Verus FbHeap guarantees zero guest slice overlap. */
+		if (usable_size >= (4ULL << 20)) {
+			d->bar1_vram_pt_pool = usable_base + usable_size - (2ULL << 20);
+			usable_size -= (2ULL << 20);
+			rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->bar1_vram_pt_pool, 2ULL << 20);
+			if (rc != VGPU_OK)
+				goto err_hw;
+			if (vgpu_rs_phys_vram_zero(d, d->bar1_vram_pt_pool, 2ULL << 20) != 0) {
+				pr_err("vgpu_rs: BAR1 VRAM PT pool scrub FAILED\n");
+				rc = -EIO;
+				goto err_hw;
+			}
+		}
+		d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096, &d->rusd_dma, GFP_KERNEL);
+		if (!d->rusd_va) {
+			rc = -ENOMEM;
+			goto err_hw;
+		}
+		memset(d->rusd_va, 0, 4096);
 		rc = vgpu_fbheap_build(d->fbheap, d->static_info.fb_length,
 				       usable_base, usable_size);
 		if (rc != VGPU_OK) {
@@ -1612,7 +1649,11 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		return rc;
 	d->dev_enabled = true;
 
-	rc = dma_set_mask_and_coherent(&d->pdev->dev, DMA_BIT_MASK(64));
+	/* Constrain IOMMU IOVAs to 40 bits (1 TiB): fits inside every GA102
+	 * 40-bit (GP_BASE/PB/RAMIN) and 47-bit (GMMU V2 SYS_MEM) hardware field
+	 * and prevents AMD-Vi top-down 64-bit/47-bit IOVA allocation under
+	 * multi-VM load. */
+	rc = dma_set_mask_and_coherent(&d->pdev->dev, DMA_BIT_MASK(40));
 	if (rc)
 		return rc;
 

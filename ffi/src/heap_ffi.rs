@@ -32,8 +32,8 @@ const HEAP_MAX_BLOCKS_32G: usize = 16_384;
 /// Magic sentinel proving [`VgpuFbHeap`] was initialized via [`vgpu_fbheap_init`].
 const VGPU_FBHEAP_MAGIC: u64 = 0x5647_5055_4845_4150;
 
-/// RPC reply timeout for M4 host RM discovery calls (10 s).
-const RM_RPC_TIMEOUT_US: u64 = 10_000_000;
+/// RPC reply timeout for M4 host RM discovery and client-teardown calls (30 s).
+const RM_RPC_TIMEOUT_US: u64 = 30_000_000;
 
 /// Heap-allocated opaque storage holding the Verus-verified [`FbHeap`] plus
 /// its per-2 MiB block state and owner arrays (supports up to 32 GiB VRAM).

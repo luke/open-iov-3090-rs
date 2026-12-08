@@ -388,6 +388,23 @@ impl GuestBar0Model {
         GuestTrapAction::RaiseMsix0
     }
 
+    /// Raise GA102 Subtree 0 (`LEAF[0..1]`, vectors `0..63`) non-stall engine
+    /// completion interrupts (GR0/CE/NVDEC/NVENC), masked by guest `LEAF_EN[0..1]`.
+    /// Returns `true` when at least one enabled bit was raised and `TOP_EN[0]` bit 0
+    /// is enabled so the caller should inject MSI-X vector 0.
+    #[must_use]
+    pub fn raise_nonstall_mask(&mut self, leaf0_mask: u32, leaf1_mask: u32) -> bool {
+        let m0 = leaf0_mask & self.intr_leaf_en[0];
+        let m1 = leaf1_mask & self.intr_leaf_en[1];
+        if m0 == 0 && m1 == 0 {
+            return false;
+        }
+        self.intr_leaf[0] |= m0;
+        self.intr_leaf[1] |= m1;
+        self.recompute_intr_top_for_leaf(0);
+        (self.intr_top_en[0] & 1) != 0
+    }
+
     /// Read a 32-bit BAR0 register at byte offset `off`, returning `Some(val)`
     /// if the register is modeled by [`GuestBar0Model`] or `None` if unmodeled.
     #[must_use]

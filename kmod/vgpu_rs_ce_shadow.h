@@ -113,6 +113,7 @@ struct vgpu_ce_shadow_chan {
 
 	/* Reusable per-channel GPE snapshot array (used under chan_lock). */
 	struct vgpu_ce_shadow_snap_gpe *snap_gpes;
+	u32 snap_gpe_raw[64 * 2];
 
 	/* Staged unpublished transaction metadata (populated while ring is Sealed). */
 	struct vgpu_ce_shadow_reservation staged_res;

@@ -1777,7 +1777,7 @@ bool mdev_is_shadow_token(struct vgpu_rs_mdev *m, u32 host_tok)
 	bool is_sh = false;
 
 	mutex_lock(&m->chan_lock);
-	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+	for (ci = 0; ci < m->chan_hi_water; ci++) {
 		if (m->chans[ci].active && m->chans[ci].token_bound &&
 		    m->chans[ci].work_token == host_tok) {
 			is_sh = (m->chans[ci].shadow != NULL);
@@ -1852,7 +1852,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				sc = ch->shadow;
 			}
 		} else {
-			for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+			for (ci = 0; ci < m->chan_hi_water; ci++) {
 				if (m->chans[ci].active && m->chans[ci].token_bound &&
 				    m->chans[ci].work_token == host_tok) {
 					ch = &m->chans[ci];
@@ -1936,64 +1936,74 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		overhead_dw = VGPU_CE_SHADOW_COMP_PB_DW +
 			      (need_restore ? VGPU_CE_SHADOW_RESTORE_PB_DW : 0u);
 
-		/* Snapshot all guest GPEs ONCE before reserving or copying pushbuffers. */
+		/* Snapshot all guest GPEs ONCE before reserving or copying pushbuffers,
+		 * batching contiguous GPEs in up-to-64-entry chunks to cut VA-walk/PRAMIN churn. */
 		cur = ch->last_gp_put;
 		batch_pb_ext_base = ch->gp_pb_ext_base;
-		while (cur != guest_gp_put) {
-			u32 gpe[2] = { 0, 0 };
-			u64 pb_va;
-			u32 dw;
+		while (cur != guest_gp_put && ok_all) {
+			u32 *gpe_buf = sc->snap_gpe_raw;
+			u32 avail = (guest_gp_put > cur) ? (guest_gp_put - cur) : (entries - cur);
+			u32 chunk_cnt = min_t(u32, avail, 64u);
+			u32 gi;
 
-			if (snap_cnt >= VGPU_CE_SHADOW_MAX_BATCH_GPES) {
+			if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL,
+					  gpe_buf, (size_t)chunk_cnt * 8u, false)) {
 				ok_all = false;
 				break;
 			}
-			if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL, gpe, 8, false)) {
-				ok_all = false;
-				break;
-			}
-			if ((gpe[0] & 3u) != 0u || (gpe[1] & (1u << 8)) != 0u) {
-				pr_warn_ratelimited("vgpu_rs[vm%u]: shadow CE reject conditional/reserved GPE=[0x%x,0x%x]\n",
-						    m->vm_id, gpe[0], gpe[1]);
-				ok_all = false;
-				break;
-			}
-			dw = (gpe[1] >> 10) & 0x1fffffu;
-			if (dw > 65536u) {
-				ok_all = false;
-				break;
-			}
-			if (dw == 0u) {
-				/* Allow pure OPCODE_NOP (0) and, on GB202/V3,
-				 * NVC86F/NVC96F OPCODE_SET_PB_SEGMENT_EXTENDED_BASE (4)
-				 * which supplies 57-bit pushbuffer VA bits [56:40] in
-				 * GP_ENTRY0[24:8]. Reject ILLEGAL / CRC control GPEs. */
-				if (mdev_is_v3(m) &&
-				    (gpe[1] & 0x7fffffffu) == 0x04u &&
-				    (gpe[0] & ~0x01ffff00u) == 0u) {
-					batch_pb_ext_base = ((u64)((gpe[0] >> 8) & 0x1ffffu)) << 40;
-				} else if (gpe[0] != 0u || (gpe[1] & 0x7fffffffu) != 0u) {
+			for (gi = 0; gi < chunk_cnt; gi++) {
+				u32 gpe0 = gpe_buf[gi * 2u];
+				u32 gpe1 = gpe_buf[gi * 2u + 1u];
+				u64 pb_va;
+				u32 dw;
+
+				if (snap_cnt >= VGPU_CE_SHADOW_MAX_BATCH_GPES) {
 					ok_all = false;
 					break;
 				}
-			} else {
-				pb_va = (mdev_is_v3(m) ? batch_pb_ext_base : 0ULL) |
-					((u64)(gpe[1] & 0xffu) << 32) | (u64)(gpe[0] & ~3u);
-				if (total_dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw ||
-				    dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw - total_dw) {
+				if ((gpe0 & 3u) != 0u || (gpe1 & (1u << 8)) != 0u) {
+					pr_warn_ratelimited("vgpu_rs[vm%u]: shadow CE reject conditional/reserved GPE=[0x%x,0x%x]\n",
+							    m->vm_id, gpe0, gpe1);
 					ok_all = false;
 					break;
 				}
-				sc->snap_gpes[snap_cnt].gpe0 = gpe[0];
-				sc->snap_gpes[snap_cnt].gpe1 = gpe[1];
-				sc->snap_gpes[snap_cnt].pb_va = pb_va;
-				sc->snap_gpes[snap_cnt].dw = dw;
-				sc->snap_gpes[snap_cnt].rel_off_dw = 0;
-				total_dw += dw;
-				nonempty_cnt++;
-				snap_cnt++;
+				dw = (gpe1 >> 10) & 0x1fffffu;
+				if (dw > 65536u) {
+					ok_all = false;
+					break;
+				}
+				if (dw == 0u) {
+					/* Allow pure OPCODE_NOP (0) and, on GB202/V3,
+					 * NVC86F/NVC96F OPCODE_SET_PB_SEGMENT_EXTENDED_BASE (4)
+					 * which supplies 57-bit pushbuffer VA bits [56:40] in
+					 * GP_ENTRY0[24:8]. Reject ILLEGAL / CRC control GPEs. */
+					if (mdev_is_v3(m) &&
+					    (gpe1 & 0x7fffffffu) == 0x04u &&
+					    (gpe0 & ~0x01ffff00u) == 0u) {
+						batch_pb_ext_base = ((u64)((gpe0 >> 8) & 0x1ffffu)) << 40;
+					} else if (gpe0 != 0u || (gpe1 & 0x7fffffffu) != 0u) {
+						ok_all = false;
+						break;
+					}
+				} else {
+					pb_va = (mdev_is_v3(m) ? batch_pb_ext_base : 0ULL) |
+						((u64)(gpe1 & 0xffu) << 32) | (u64)(gpe0 & ~3u);
+					if (total_dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw ||
+					    dw > VGPU_CE_SHADOW_PB_CAP_DW - overhead_dw - total_dw) {
+						ok_all = false;
+						break;
+					}
+					sc->snap_gpes[snap_cnt].gpe0 = gpe0;
+					sc->snap_gpes[snap_cnt].gpe1 = gpe1;
+					sc->snap_gpes[snap_cnt].pb_va = pb_va;
+					sc->snap_gpes[snap_cnt].dw = dw;
+					sc->snap_gpes[snap_cnt].rel_off_dw = 0;
+					total_dw += dw;
+					nonempty_cnt++;
+					snap_cnt++;
+				}
 			}
-			cur = (cur + 1u) % entries;
+			cur = (cur + chunk_cnt) % entries;
 		}
 		if (!ok_all) {
 			mutex_unlock(&m->chan_lock);

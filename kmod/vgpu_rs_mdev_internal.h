@@ -228,6 +228,7 @@ struct vgpu_rs_mdev {
 	u64 bar1_new_2m_pa[VGPU_MDEV_BAR1_MAX_PD0_SLOTS]; /* scratch under pt_lock (off stack) */
 	u32 bar1_2m_cnt;
 	bool bar1_has_mapped_vram;
+	bool bar1_has_pt_overlap; /* pt_lock writer / acquire-release reader: skips pt_list scan on doorbell when false */
 	bool bar1_revoked;
 	spinlock_t bar_root_lock;  /* atomic BAR1/BAR2 root + revocation + epoch (Astra R9 #3) */
 	u32 bar_root_epoch;
@@ -438,6 +439,8 @@ struct vgpu_rs_mdev {
 		u32 pd3_cache_gen;
 		u32 pd3_cache_pdb_epoch;
 	} chans[VGPU_MDEV_MAX_CHANS];
+	u32 chan_hi_water;                  /* pdb_lock & chan_lock monotonic high-water slot bound (<= ARRAY_SIZE(chans)) */
+	DECLARE_BITMAP(inst_pdb_bloom, 4096); /* pdb_lock monotonic bloom of 4K VRAM pages containing channel inst+0x200 */
 	struct {
 		bool active;
 		u32 hc;
@@ -665,6 +668,7 @@ int mdev_pt_sync_shared_shadow_root_locked(struct vgpu_rs_mdev *m,
 					   bool force_refresh);
 void mdev_pt_free_shadow_root(struct vgpu_rs_dev *d, struct vgpu_pt_node *pt);
 int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
+void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
 u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap);
 u64 mdev_encode_sys_pde4k(u64 guest_pde, dma_addr_t child_dma);
 int mdev_flush_phys_mmu(struct vgpu_rs_dev *d);

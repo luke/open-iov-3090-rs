@@ -243,6 +243,12 @@ pub trait RpcMedOps {
         false
     }
 
+    /// Look up the inherited `engineType` of an active parent TSG `(hc, hp)`,
+    /// returning `0` if `hp` is not a tracked TSG or has no `engineType`.
+    fn lookup_tsg_eng_type(&mut self, _hc: u32, _hp: u32) -> u32 {
+        0
+    }
+
     /// Commit newly allocated channel, enforce Astra C1 `inst_base` protection,
     /// and bind initial work submit token.
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit);
@@ -828,8 +834,19 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     return;
                 };
 
-                let wants_phys_ce =
-                    profile_chan_requests_phys_ce(Some(cfg.profile), saved_cflags, saved_eng_type);
+                let effective_eng_type = if saved_eng_type != 0 {
+                    saved_eng_type
+                } else {
+                    ops.lookup_tsg_eng_type(hc, hp)
+                };
+                if saved_eng_type == 0 {
+                    saved_eng_type = effective_eng_type;
+                }
+                let wants_phys_ce = profile_chan_requests_phys_ce(
+                    Some(cfg.profile),
+                    saved_cflags,
+                    effective_eng_type,
+                );
                 let mut prep = ChanShadowPrep::default();
                 if wants_phys_ce {
                     let g_inst_base = saved_descs
@@ -3296,6 +3313,9 @@ mod tests {
             fn is_shadowed_chan(&mut self, _: u32, ho: u32) -> bool {
                 ho == self.shadow_chan_ho
             }
+            fn lookup_tsg_eng_type(&mut self, _: u32, hp: u32) -> u32 {
+                if hp == 0x5c00_0039 { self.tsg_eng } else { 0 }
+            }
             fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
                 self.commits += 1;
                 self.last_commit_shadowed = info.is_shadowed;
@@ -3552,7 +3572,9 @@ mod tests {
         }
 
         // 8. KEPLER_CHANNEL_GROUP_A (0xa06c) extracts NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.engineType (+12)
-        //    so child channels inherit COPY4/COPY5 engine type on GB202 per-runlist ChRAM.
+        //    so child channels inherit COPY4/COPY5 engine type on GB202 per-runlist ChRAM,
+        //    AND a child channel with engineType==0 under a CE parent TSG inherits the CE engine
+        //    BEFORE shadow allocation so it takes the shadowed physical-CE path cleanly.
         {
             let mut tsg_req = [0u8; 64];
             let _ = wr_u32(&mut tsg_req, 0, 0xc1d0_0001);
@@ -3566,6 +3588,31 @@ mod tests {
             mdev_handle_rpc_v1(&gb_cfg, &mut tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 10, &tsg_req, &mut tx, &mut rsp);
             assert_eq!(tops.tsg_commits, 1);
             assert_eq!(tops.tsg_eng, 0x0d);
+
+            // Child channel (BLACKWELL_CHANNEL_GPFIFO_A = 0xc96f) under TSG 0x5c00_0039 with
+            // engineType==0 and DENY_PHYSICAL_MODE_CE==0 MUST inherit COPY4 and shadow!
+            let mut inh_req = [0u8; 32 + 296];
+            let _ = wr_u32(&mut inh_req, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut inh_req, 4, 0x5c00_0039); // parent TSG
+            let _ = wr_u32(&mut inh_req, 8, 0x5c00_003a);
+            let _ = wr_u32(&mut inh_req, 12, 0xc96f); // BLACKWELL_CHANNEL_GPFIFO_A
+            let _ = wr_u64(&mut inh_req, 32 + 8, 0x1200_64000);
+            let _ = wr_u32(&mut inh_req, 32 + 16, 4096);
+            let _ = wr_u32(&mut inh_req, 32 + 20, 0x0020_0520); // bit 7 = 0 (phys-CE permitted)
+            let _ = wr_u32(&mut inh_req, 32 + 128, 0); // engineType == 0 (inherit from TSG!)
+            let _ = wr_u64(&mut inh_req, 32 + 144, 0x10_0000);
+            let _ = wr_u64(&mut inh_req, 32 + 152, 0x1000);
+            let _ = wr_u32(&mut inh_req, 32 + 160, 0);
+            let _ = wr_u64(&mut inh_req, 32 + 168, 0x20_0000);
+            let _ = wr_u64(&mut inh_req, 32 + 176, 0x200);
+            let _ = wr_u32(&mut inh_req, 32 + 184, 0);
+            let mut inh_ops = ShOps { tsg_eng: 0x0d, ..ShOps::base() };
+            mdev_handle_rpc_v1(&gb_cfg, &mut inh_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &inh_req, &mut tx, &mut rsp);
+            assert_eq!(inh_ops.replied_res, 0);
+            assert_eq!(inh_ops.prep_calls, 1, "TSG-inherited CE channel must prepare shadow");
+            assert_eq!(inh_ops.commits, 1);
+            assert!(inh_ops.last_commit_shadowed, "TSG-inherited CE channel must commit shadowed");
+            assert_eq!(inh_ops.tx_flags & (1u32 << 7), 0, "shadowed CE channel keeps phys-CE enabled");
         }
     }
 }

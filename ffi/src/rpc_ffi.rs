@@ -252,6 +252,7 @@ pub struct VgpuRpcMedOpsC {
     pub alloc_chan_prep_shadow: Option<VgpuRpcAllocChanPrepShadowFn>,
     pub alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
     pub is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
+    pub lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
 }
 
 struct CRpcOps {
@@ -290,6 +291,7 @@ struct CRpcOps {
     alloc_chan_prep_shadow: Option<VgpuRpcAllocChanPrepShadowFn>,
     alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
     is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
+    lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
 }
 
 impl RpcMedOps for CRpcOps {
@@ -446,6 +448,14 @@ impl RpcMedOps for CRpcOps {
             unsafe { f(self.ctx, hc, chan_ho) != 0 }
         } else {
             false
+        }
+    }
+    fn lookup_tsg_eng_type(&mut self, hc: u32, hp: u32) -> u32 {
+        if let Some(f) = self.lookup_tsg_eng_type {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx, hc, hp) }
+        } else {
+            0
         }
     }
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
@@ -844,6 +854,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
         alloc_chan_prep_shadow: c_ops.alloc_chan_prep_shadow,
         alloc_chan_abort_shadow: c_ops.alloc_chan_abort_shadow,
         is_shadowed_chan: c_ops.is_shadowed_chan,
+        lookup_tsg_eng_type: c_ops.lookup_tsg_eng_type,
     };
 
     mdev_handle_rpc_v1(

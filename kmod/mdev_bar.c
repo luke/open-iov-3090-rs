@@ -105,12 +105,53 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	}
 }
 
+static u8 mdev_cfg_byte_wmask(bool is_v3, loff_t pos)
+{
+	/* Standard PCI Type 0 header writable fields:
+	 * 0x04..0x05 Command, 0x0c..0x0d CacheLine/Latency, 0x3c IntLine.
+	 * Never overwrite RO Status (0x06..0x07), HeaderType (0x0e), IntPin (0x3d). */
+	if (pos == 0x04 || pos == 0x05 || pos == 0x0c || pos == 0x0d || pos == 0x3c)
+		return 0xffu;
+	/* 0x40 PM Cap: 0x44..0x45 PMCSR writable; 0x40..0x43 and 0x46..0x47 RO. */
+	if (pos == 0x44 || pos == 0x45)
+		return 0xffu;
+	/* 0x48 MSI Cap (64-bit): 0x4a..0x5b MsgCtl/Addr/Data/Mask writable; 0x48..0x49 RO. */
+	if (pos >= 0x4a && pos <= 0x5b)
+		return 0xffu;
+	if (is_v3) {
+		/* GB202: 0x60 PCIe Cap v2 (DevCtl 0x68..0x69, LinkCtl 0x70..0x71,
+		 * DevCtl2 0x88..0x89, LinkCtl2 0x90..0x91); 0x6a..0x6f & 0x72..0x73 RO! */
+		if (pos == 0x68 || pos == 0x69 ||
+		    pos == 0x70 || pos == 0x71 ||
+		    pos == 0x88 || pos == 0x89 ||
+		    pos == 0x90 || pos == 0x91)
+			return 0xffu;
+		/* 0xa0 MSI-X Cap: 0xa2..0xa3 MsgCtl; bits [10:0] TableSize RO, [15:14] RW. */
+		if (pos == 0xa3)
+			return 0xc0u;
+	} else {
+		/* GA102: 0x68 MSI-X Cap: 0x6a..0x6b MsgCtl; bits [15:14] RW, TableSize RO. */
+		if (pos == 0x6b)
+			return 0xc0u;
+		/* 0x78 PCIe Cap v2: DevCtl 0x80..0x81, LinkCtl 0x88..0x89,
+		 * DevCtl2 0xa0..0xa1, LinkCtl2 0xa8..0xa9; DevSta/LinkCap/LinkSta RO! */
+		if (pos == 0x80 || pos == 0x81 ||
+		    pos == 0x88 || pos == 0x89 ||
+		    pos == 0xa0 || pos == 0xa1 ||
+		    pos == 0xa8 || pos == 0xa9)
+			return 0xffu;
+	}
+	return 0x00u;
+}
+
 void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 				 const u8 *src, size_t len)
 {
 	u32 val32;
+	size_t i;
+	bool is_v3 = mdev_is_v3(m);
 
-	if (off + len > VGPU_MDEV_CFG_SIZE)
+	if (off < 0 || off + len > VGPU_MDEV_CFG_SIZE)
 		return;
 
 	/* BAR0 / BAR1 sizing probes */
@@ -156,22 +197,13 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 		put_unaligned_le32(val32, m->pci_cfg + 0x24);
 		return;
 	}
-	/* Command, cache line, latency, interrupt line, PM, MSI, MSI-X control,
-	 * and writable PCIe Cap registers (never overwrite RO LinkCap or LinkSta) */
-	if (mdev_is_v3(m)) {
-		if (off == 0x04 || off == 0x0c || off == 0x3c ||
-		    (off >= 0x44 && off < 0x60) ||
-		    (off >= 0x68 && off < 0x6c) || (off >= 0x70 && off < 0x72) ||
-		    (off >= 0x80 && off < 0x98) || (off >= 0xa2 && off < 0xa4)) {
-			memcpy(m->pci_cfg + off, src, len);
-		}
-	} else {
-		if (off == 0x04 || off == 0x0c || off == 0x3c ||
-		    (off >= 0x44 && off < 0x60) || (off >= 0x6a && off < 0x6c) ||
-		    (off >= 0x80 && off < 0x84) || (off >= 0x88 && off < 0x8a) ||
-		    (off >= 0x98 && off < 0x9c) || (off >= 0xa0 && off < 0xb0)) {
-			memcpy(m->pci_cfg + off, src, len);
-		}
+	/* Apply per-byte writable mask across every affected byte so multi-byte
+	 * writes (e.g. 4-byte write at 0x04 or 0x70) never overwrite RO fields. */
+	for (i = 0; i < len; i++) {
+		u8 wmask = mdev_cfg_byte_wmask(is_v3, off + (loff_t)i);
+		if (wmask)
+			m->pci_cfg[off + i] = (u8)((m->pci_cfg[off + i] & ~wmask) |
+						   (src[i] & wmask));
 	}
 }
 
@@ -496,12 +528,13 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 				 * Token bitfield layout:
 				 * - GA102: [31:16] = runlistId, [15:0] = chId
 				 * - GB202 (dev_vm.h NV_VIRTUAL_FUNCTION_DOORBELL):
-				 *   bit 30 = RUNLIST_DOORBELL_ENABLE (0x40000000),
+				 *   bit 30 = RUNLIST_DOORBELL_ENABLE (0x40000000, REQUIRED),
 				 *   [22:16] = RUNLIST_ID, [11:0] = VECTOR (chId),
 				 *   reserved bits 0xbf80f000 MUST be zero (fail-closed). */
 				bool is_v3 = mdev_is_v3(m);
-				bool tok_shape_ok = is_v3 ? ((act.arg_u32 & 0xbf80f000u) == 0u) : true;
-				u32 rl_enable_bit = is_v3 ? (act.arg_u32 & 0x40000000u) : 0u;
+				bool tok_shape_ok = is_v3
+					? ((act.arg_u32 & 0xff80f000u) == 0x40000000u)
+					: true;
 				u32 req_runlist = is_v3 ? ((act.arg_u32 >> 16) & 0x7fu)
 							: (act.arg_u32 >> 16);
 				u32 req_chid = is_v3 ? (act.arg_u32 & 0xfffu)
@@ -590,7 +623,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 							if (is_v3 && host_chid >= 4096u)
 								continue;
 							bound_host_tok = is_v3
-								? (rl_enable_bit | (req_runlist << 16) | (host_chid & 0xfffu))
+								? (0x40000000u | (req_runlist << 16) | (host_chid & 0xfffu))
 								: ((req_runlist << 16) | (host_chid & 0xffffu));
 							mutex_lock(&m->map_lock);
 							if (ch->guest_token && ch->guest_token != act.arg_u32)

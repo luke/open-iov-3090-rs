@@ -90,6 +90,7 @@ void mdev_shadow_clear_hw_maps(struct vgpu_ce_shadow_chan *sc)
 		WRITE_ONCE(sc->shared_pd0_cpu[sc->slot * 2u], 0ULL);
 		WRITE_ONCE(sc->shared_pd0_cpu[sc->slot * 2u + 1u], 0ULL);
 	}
+	sc->shared_pd0_cpu = NULL;
 	if (sc->priv_pd4_cpu)
 		memset(sc->priv_pd4_cpu, 0, PAGE_SIZE);
 	if (sc->priv_pd3_cpu)

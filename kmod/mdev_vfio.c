@@ -164,12 +164,15 @@ bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m)
 	return true;
 }
 
-/* Acquire a real driver-owned FOLL_PIN via Linux 7.0 folio_add_pins() BEFORE
+/* Acquire a real driver-owned FOLL_PIN via Linux >= 6.13 folio_add_pins() BEFORE
  * installing any DMA mapping, rejecting reserved/zone-device/zero/unpinned
  * pages upfront so catastrophic PF-stop failure can discharge VFIO's external
- * pin without losing Linux DMA-pin semantics (Astra R11/R12 #10). */
+ * pin without losing Linux DMA-pin semantics (Astra R11/R12 #10).
+ * Kernels < 6.13 lack an exported FOLL_PIN acquisition API for an arbitrary
+ * struct page; fail closed instead of downgrading to an ordinary refcount. */
 static int mdev_acquire_drv_dma_pin(struct page *page)
 {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	struct folio *folio;
 
 	if (!page || PageReserved(page) || is_zone_device_page(page))
@@ -177,11 +180,10 @@ static int mdev_acquire_drv_dma_pin(struct page *page)
 	folio = page_folio(page);
 	if (is_zero_folio(folio) || !folio_maybe_dma_pinned(folio))
 		return -EOPNOTSUPP;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	return folio_add_pins(folio, 1);
 #else
-	get_page(page);
-	return 0;
+	(void)page;
+	return -EOPNOTSUPP;
 #endif
 }
 
@@ -189,28 +191,14 @@ static void mdev_release_drv_dma_pin(struct page *page)
 {
 	if (!page)
 		return;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	unpin_user_page(page);
-#else
-	put_page(page);
-#endif
 }
 
 static void mdev_release_drv_dma_pins(struct page **pages, unsigned long npages)
 {
 	if (!pages || !npages)
 		return;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	unpin_user_pages(pages, npages);
-#else
-	{
-		unsigned long i;
-		for (i = 0; i < npages; i++) {
-			if (pages[i])
-				put_page(pages[i]);
-		}
-	}
-#endif
 }
 
 static void mdev_quarantine_pin_entry(struct vgpu_pin_entry *pe)
@@ -363,10 +351,15 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		kfree(pt->gcopy);
 		kfree(pt);
 	}
-	if (m->shadow_pd0_cpu && list_empty(&m->shadow_unresolved_free)) {
+	/* Dispose all active/confirmed/unresolved shadow channels BEFORE freeing
+	 * the shared shadow_pd0 page so no shadow detach ever touches freed memory. */
+	mdev_dispose_all_shadows_locked(m, true, true);
+	if (m->shadow_pd0_cpu) {
 		dma_free_coherent(&d->pdev->dev, PAGE_SIZE, m->shadow_pd0_cpu, m->shadow_pd0_dma);
 		m->shadow_pd0_cpu = NULL;
 		m->shadow_pd0_dma = 0;
+		kfree(m->shadow_pd0_qnode);
+		m->shadow_pd0_qnode = NULL;
 		bitmap_zero(m->shadow_slot_bm, VGPU_CE_SHADOW_SLOT_COUNT);
 	}
 	{
@@ -380,7 +373,6 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	}
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
-	mdev_dispose_all_shadows_locked(m, true, true);
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
@@ -1370,18 +1362,37 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 			mdev_quarantine_pt_entry(pt);
 		}
 	}
+	/* Detach and dispose/quarantine all channel shadow references BEFORE freeing
+	 * or quarantining m->shadow_pd0_cpu so detach never writes freed memory. */
+	mdev_dispose_all_shadows_locked(m, allow_dma_release, owner_ok);
 	if (m->shadow_pd0_cpu) {
-		if (allow_dma_release && list_empty(&m->shadow_unresolved_free)) {
+		if (allow_dma_release) {
 			dma_free_coherent(&d->pdev->dev, PAGE_SIZE, m->shadow_pd0_cpu, m->shadow_pd0_dma);
 			m->shadow_pd0_cpu = NULL;
 			m->shadow_pd0_dma = 0;
+			kfree(m->shadow_pd0_qnode);
+			m->shadow_pd0_qnode = NULL;
 			bitmap_zero(m->shadow_slot_bm, VGPU_CE_SHADOW_SLOT_COUNT);
 		} else {
-			/* Quarantine: detach from mdev without freeing DMA page so any
-			 * unquiesced GPU fetch never hits freed host memory (no UAF). */
+			/* Quarantine: hand off to reclaimable global quarantine list so any
+			 * unquiesced GPU fetch never hits freed host memory and confirmed PF
+			 * stop can reclaim the coherent allocation without leaking it. */
+			struct vgpu_contig_entry *qce = m->shadow_pd0_qnode;
+			m->shadow_pd0_qnode = NULL;
+			if (owner_ok && qce) {
+				qce->cpu = m->shadow_pd0_cpu;
+				qce->dma = m->shadow_pd0_dma;
+				qce->size = PAGE_SIZE;
+				mdev_quarantine_contig_entry(qce);
+			} else {
+				kfree(qce);
+			}
 			m->shadow_pd0_cpu = NULL;
 			m->shadow_pd0_dma = 0;
 		}
+	} else if (m->shadow_pd0_qnode) {
+		kfree(m->shadow_pd0_qnode);
+		m->shadow_pd0_qnode = NULL;
 	}
 	list_for_each_entry_safe(spre, spre_tmp, &m->ce_pre_overlays, lnode) {
 		list_del(&spre->lnode);
@@ -1477,7 +1488,6 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		kfree(me);
 	}
 	m->meta_pin_count = 0;
-	mdev_dispose_all_shadows_locked(m, allow_dma_release, owner_ok);
 	if (!allow_dma_release)
 		vgpu_fault_note_quarantine_stats(vgpu_ce_shadow_quarantined_bytes(), discharged_pins);
 
@@ -2912,6 +2922,7 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 
 	list_for_each_entry_safe(pt, pt_tmp, &pts, lnode) {
 		list_del(&pt->lnode);
+		mdev_pt_free_shadow_root(d, pt);
 		if (pt->cpu)
 			dma_free_coherent(&d->pdev->dev, 4096, pt->cpu, pt->dma);
 		kfree(pt->gcopy);

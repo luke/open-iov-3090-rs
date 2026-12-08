@@ -2055,20 +2055,28 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                 if split_2m {
                     let mut j: usize = 0;
                     while j < 512 {
-                        let nv = u64::try_from(j)
-                            .ok()
-                            .and_then(|sub| v3_synth_4k_from_large(g_big, sub))
-                            .map_or(0, |sub_gp| {
-                                let r = v3_translate_bar1_vid_leaf(
-                                    sl, sub_gp, PAGE_4K, insts, inst_cnt,
-                                );
-                                if r != 0 {
-                                    stats.vid_cnt = stats.vid_cnt.saturating_add(1);
-                                }
-                                r
-                            });
-                        if let Some(dst) = scratch.h_pt.get_mut(j) {
-                            *dst = nv;
+                        let keep_native = scratch
+                            .h_pt
+                            .get(j)
+                            .is_some_and(|&cur| (cur & 1u64) != 0);
+                        if !keep_native {
+                            let nv = u64::try_from(j)
+                                .ok()
+                                .and_then(|sub| v3_synth_4k_from_large(g_big, sub))
+                                .map_or(0, |sub_gp| {
+                                    let r = v3_translate_bar1_vid_leaf(
+                                        sl, sub_gp, PAGE_4K, insts, inst_cnt,
+                                    );
+                                    if r != 0 {
+                                        stats.vid_cnt = stats.vid_cnt.saturating_add(1);
+                                    }
+                                    r
+                                });
+                            if let Some(dst) = scratch.h_pt.get_mut(j)
+                                && (nv != 0 || (!g_sml_present && !g_sml_sparse))
+                            {
+                                *dst = nv;
+                            }
                         }
                         j = j.saturating_add(1);
                     }
@@ -2082,23 +2090,33 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                         {
                             let mut k: usize = 0;
                             while k < 16 {
-                                let nv = u64::try_from(k)
-                                    .ok()
-                                    .and_then(|sub| v3_synth_4k_from_large(gp, sub))
-                                    .map_or(0, |sub_gp| {
-                                        let r = v3_translate_bar1_vid_leaf(
-                                            sl, sub_gp, PAGE_4K, insts, inst_cnt,
-                                        );
-                                        if r != 0 {
-                                            stats.vid_cnt = stats.vid_cnt.saturating_add(1);
-                                        }
-                                        r
-                                    });
                                 if let Some(slot_idx) =
                                     j.checked_mul(16).and_then(|b| b.checked_add(k))
-                                    && let Some(dst) = scratch.h_pt.get_mut(slot_idx)
                                 {
-                                    *dst = nv;
+                                    let keep_native = scratch
+                                        .h_pt
+                                        .get(slot_idx)
+                                        .is_some_and(|&cur| (cur & 1u64) != 0);
+                                    if !keep_native {
+                                        let nv = u64::try_from(k)
+                                            .ok()
+                                            .and_then(|sub| v3_synth_4k_from_large(gp, sub))
+                                            .map_or(0, |sub_gp| {
+                                                let r = v3_translate_bar1_vid_leaf(
+                                                    sl, sub_gp, PAGE_4K, insts, inst_cnt,
+                                                );
+                                                if r != 0 {
+                                                    stats.vid_cnt =
+                                                        stats.vid_cnt.saturating_add(1);
+                                                }
+                                                r
+                                            });
+                                        if let Some(dst) = scratch.h_pt.get_mut(slot_idx)
+                                            && (nv != 0 || (!g_sml_present && !g_sml_sparse))
+                                        {
+                                            *dst = nv;
+                                        }
+                                    }
                                 }
                                 k = k.saturating_add(1);
                             }
@@ -2311,6 +2329,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         let mut h_big: u64 = 0;
         let mut h_sml: u64 = 0;
         let mut sml_hdl: u64 = 0;
+        let mut sml_rewritten = false;
 
         // 1. 4 KiB PT_SMALL
         match decode_v3_pde(g_sml, false) {
@@ -2332,6 +2351,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     }
                     let h = fnv1a_u64s(&scratch.g_sml);
                     if !snode.hash_valid || snode.last_hash != h {
+                        sml_rewritten = true;
                         let mut j: usize = 0;
                         while j < 512 {
                             let gp = scratch.g_sml.get(j).copied().unwrap_or(0);
@@ -2355,13 +2375,14 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
             let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
-            if !pd0_was_dirty && (prev_big != 0 || prev_sml != 0) {
+            if !pd0_was_dirty && !sml_rewritten && (prev_big != 0 || prev_sml != 0) {
                 h_big = prev_big;
                 h_sml = prev_sml;
             } else {
                 let (nv_big, spl) =
                     mirror_vas_leaf_v3(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
                 if spl {
+                    let had_g_sml = sml_hdl != 0;
                     let synth_key = u64::try_from(i)
                         .ok()
                         .and_then(|v| v.checked_mul(16))
@@ -2379,18 +2400,24 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     {
                         let mut j: usize = 0;
                         while j < 512 {
-                            let nv = u64::try_from(j)
-                                .ok()
-                                .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
-                                .and_then(|gpa| ops.pin_gpa(gpa))
-                                .and_then(|(hdma, _)| {
-                                    v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
-                                })
-                                .map_or(0, |hpte| {
-                                    *sys_cnt = sys_cnt.saturating_add(1);
-                                    hpte
-                                });
-                            ops.pt_write_host(sml_hdl, j, nv);
+                            let keep_native =
+                                had_g_sml && (ops.pt_read_host(sml_hdl, j) & 1u64) != 0;
+                            if !keep_native {
+                                let nv = u64::try_from(j)
+                                    .ok()
+                                    .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
+                                    .and_then(|gpa| ops.pin_gpa(gpa))
+                                    .and_then(|(hdma, _)| {
+                                        v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
+                                    })
+                                    .map_or(0, |hpte| {
+                                        *sys_cnt = sys_cnt.saturating_add(1);
+                                        hpte
+                                    });
+                                if nv != 0 || !had_g_sml {
+                                    ops.pt_write_host(sml_hdl, j, nv);
+                                }
+                            }
                             j = j.saturating_add(1);
                         }
                         ops.pt_finish(sml_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true);
@@ -2500,25 +2527,37 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                                             .checked_mul(16)
                                                             .and_then(|b| b.checked_add(s))
                                                         {
-                                                            let nv = u64::try_from(s)
-                                                                .ok()
-                                                                .and_then(|v| {
-                                                                    bg.checked_add(
-                                                                        v.wrapping_mul(PAGE_4K),
-                                                                    )
-                                                                })
-                                                                .and_then(|gpa| ops.pin_gpa(gpa))
-                                                                .and_then(|(hdma, _)| {
-                                                                    v3_build_sys_leaf_sanitized(
-                                                                        gp, hdma, PAGE_4K,
-                                                                    )
-                                                                })
-                                                                .map_or(0, |hpte| {
-                                                                    *sys_cnt =
-                                                                        sys_cnt.saturating_add(1);
-                                                                    hpte
-                                                                });
-                                                            ops.pt_write_host(sml_hdl, idx, nv);
+                                                            let keep_native = had_g_sml
+                                                                && (ops.pt_read_host(sml_hdl, idx)
+                                                                    & 1u64)
+                                                                    != 0;
+                                                            if !keep_native {
+                                                                let nv = u64::try_from(s)
+                                                                    .ok()
+                                                                    .and_then(|v| {
+                                                                        bg.checked_add(
+                                                                            v.wrapping_mul(PAGE_4K),
+                                                                        )
+                                                                    })
+                                                                    .and_then(|gpa| {
+                                                                        ops.pin_gpa(gpa)
+                                                                    })
+                                                                    .and_then(|(hdma, _)| {
+                                                                        v3_build_sys_leaf_sanitized(
+                                                                            gp, hdma, PAGE_4K,
+                                                                        )
+                                                                    })
+                                                                    .map_or(0, |hpte| {
+                                                                        *sys_cnt = sys_cnt
+                                                                            .saturating_add(1);
+                                                                        hpte
+                                                                    });
+                                                                if nv != 0 || !had_g_sml {
+                                                                    ops.pt_write_host(
+                                                                        sml_hdl, idx, nv,
+                                                                    );
+                                                                }
+                                                            }
                                                         }
                                                         s = s.saturating_add(1);
                                                     }
@@ -2531,26 +2570,35 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                                         .checked_mul(16)
                                                         .and_then(|b| b.checked_add(s))
                                                     {
-                                                        let nv = u64::try_from(s)
-                                                            .ok()
-                                                            .and_then(|sub| {
-                                                                v3_synth_4k_from_large(gp, sub)
-                                                            })
-                                                            .map_or(0, |sub_gp| {
-                                                                let r = v3_translate_vas_vid_leaf(
-                                                                    sl,
-                                                                    sub_gp,
-                                                                    PAGE_4K,
-                                                                    insts,
-                                                                    insts.len(),
-                                                                );
-                                                                if r != 0 {
-                                                                    *vid_cnt =
-                                                                        vid_cnt.saturating_add(1);
-                                                                }
-                                                                r
-                                                            });
-                                                        ops.pt_write_host(sml_hdl, idx, nv);
+                                                        let keep_native = had_g_sml
+                                                            && (ops.pt_read_host(sml_hdl, idx)
+                                                                & 1u64)
+                                                                != 0;
+                                                        if !keep_native {
+                                                            let nv = u64::try_from(s)
+                                                                .ok()
+                                                                .and_then(|sub| {
+                                                                    v3_synth_4k_from_large(gp, sub)
+                                                                })
+                                                                .map_or(0, |sub_gp| {
+                                                                    let r =
+                                                                        v3_translate_vas_vid_leaf(
+                                                                            sl,
+                                                                            sub_gp,
+                                                                            PAGE_4K,
+                                                                            insts,
+                                                                            insts.len(),
+                                                                        );
+                                                                    if r != 0 {
+                                                                        *vid_cnt = vid_cnt
+                                                                            .saturating_add(1);
+                                                                    }
+                                                                    r
+                                                                });
+                                                            if nv != 0 || !had_g_sml {
+                                                                ops.pt_write_host(sml_hdl, idx, nv);
+                                                            }
+                                                        }
                                                     }
                                                     s = s.saturating_add(1);
                                                 }
@@ -3601,5 +3649,112 @@ mod tests {
         );
         assert!(w1.found && !w1.is_msg_kind && !w1.is_sys);
         assert_eq!(w1.pa_pg, 0x0030_0000);
+    }
+
+    #[test]
+    fn v3_bar1_2m_split_preserves_native_4k_pt_small_precedence() {
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        let inst_base = 0x20_0000u64;
+        let native_4k_pa = 0x55_0000u64;
+        let pt_sml_pa = 0x1_0000u64;
+        let mut backend = RecBar1Backend {
+            guest_mem: BTreeMap::new(),
+            vram_writes: Vec::new(),
+            fail_write: false,
+        };
+        // Native PT_SMALL has a valid 4 KiB mapping at slot 3 (VA + 0x3000)
+        let mut pt_sml = alloc::vec![0u64; 512];
+        pt_sml[3] = native_4k_pa | 1u64;
+        backend.guest_mem.insert((pt_sml_pa, false), pt_sml);
+        // PD0[0]: big = 2 MiB VRAM leaf overlapping inst_base (forces split_2m),
+        //         small = native PT_SMALL with valid entry at slot 3.
+        let g_pd0 = [inst_base | 1u64, v3_encode_vram_pde4k(pt_sml_pa)];
+        let insts = [inst_base];
+        let mut pd0_cache = [0u64; 2];
+        let mut pt_hash = [0u64; 2];
+        let mut scratch = Bar1MirrorScratch {
+            tmp_sml: [0; 512],
+            tmp_pt: [0; 32],
+            h_pt: [0; 512],
+        };
+        let st = bar1_mirror_pd0_v3(
+            &mut backend,
+            sl,
+            &g_pd0,
+            1,
+            0x2_0000_0000,
+            0x2_0100_0000,
+            0x100,
+            &insts,
+            &mut pd0_cache,
+            &mut pt_hash,
+            &mut scratch,
+        );
+        assert!(st.ok);
+        assert_eq!(backend.vram_writes.len(), 1);
+        let written = &backend.vram_writes[0].1;
+        // Slot 0 (inst_base): excluded -> 0
+        assert_eq!(written[0], 0);
+        // Slot 1: synthesized from 2 MiB leaf
+        assert_eq!(written[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_4K);
+        // Slot 3: native 4 KiB PT_SMALL entry MUST win over synthesized 2 MiB leaf!
+        assert_eq!(written[3] & 0x0000_00ff_ffff_f000u64, sl.base + native_4k_pa);
+    }
+
+    #[test]
+    fn v3_vas_2m_sys_split_preserves_native_4k_pt_small_precedence() {
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        let pd0_pa = 0x4_0000u64;
+        let pt_sml_pa = 0x5_0000u64;
+        let native_4k_vid = 0x77_0000u64;
+        // Non-2M-aligned sys GPA forces mirror_vas_leaf_v3 to return split=true (2M -> 4K)
+        let sys_2m_gpa = 0x81_0000u64;
+
+        let mut ops = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        // PD0[0]: big = 2 MiB SYS leaf (not in 2M run -> splits to 4K), small = native PT_SMALL
+        let mut pd0 = alloc::vec![0u64; 512];
+        pd0[0] = sys_2m_gpa | 5u64; // VALID=1, AP=SYS_COH (2<<1 = 4)
+        pd0[1] = v3_encode_vram_pde4k(pt_sml_pa);
+        ops.guest_pages.insert((pd0_pa, false), pd0);
+
+        let mut pt_sml = alloc::vec![0u64; 512];
+        pt_sml[7] = native_4k_vid | 1u64; // Native valid 4K VRAM leaf at slot 7
+        ops.guest_pages.insert((pt_sml_pa, false), pt_sml);
+
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let mut vid_cnt = 0u32;
+        let mut sys_cnt = 0u32;
+        let res = mirror_pd0_v3(
+            &mut ops,
+            sl,
+            0,
+            pd0_pa,
+            false,
+            &[],
+            &mut scratch,
+            &mut vid_cnt,
+            &mut sys_cnt,
+        );
+        assert!(res.is_some());
+        let sml_idx = ops.nodes[&(pt_sml_pa, false, 4)];
+        let host_sml = &ops.pool[sml_idx].host_entries;
+        // Slot 7 MUST retain native 4K VRAM mapping rather than being overwritten by 2M SYS split!
+        assert_eq!(host_sml[7] & 0x0000_00ff_ffff_f000u64, sl.base + native_4k_vid);
+        assert_eq!(v3_pte_ap(host_sml[7]), Some(Ap::Fb));
+        // Slot 0 (no native 4K entry) MUST receive the synthesized 4K SYS mapping!
+        assert_eq!(v3_pte_ap(host_sml[0]), Some(Ap::Sys));
+        assert_ne!(host_sml[0] & 1u64, 0);
     }
 }

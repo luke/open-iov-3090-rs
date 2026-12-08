@@ -468,7 +468,7 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 		u32 ev_fn = le32_to_cpu(*(const __le32 *)(out + 0x3c));
 		u32 ev_len = le32_to_cpu(*(const __le32 *)(out + 0x40));
 		u32 ev_res = le32_to_cpu(*(const __le32 *)(out + 0x44));
-		bool in_boot = vgpu_boot_state(&d->boot) < VGPU_BOOT_STATE_RM_INIT_DONE;
+		bool in_boot = READ_ONCE(d->boot_in_progress);
 		if ((ev_fn >= 4096u && ev_fn != 4128u) || in_boot) {
 			u32 w0 = le32_to_cpu(*(const __le32 *)(out + 0x50));
 			u32 w1 = le32_to_cpu(*(const __le32 *)(out + 0x54));
@@ -1732,9 +1732,11 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 		rc = -ENOMEM;
 		goto err_hw;
 	}
+	WRITE_ONCE(d->boot_in_progress, true);
 	rc = vgpu_boot_wait_init_done(&d->boot, &mmio, &clk, &qops,
 				      bl_desc.app_version, d->libos_args.dma,
 				      rx_buf, VGPU_RX_BUF_SIZE);
+	WRITE_ONCE(d->boot_in_progress, false);
 	kvfree(rx_buf);
 	rx_buf = NULL;
 	if (rc != VGPU_OK) {
@@ -2020,9 +2022,11 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		rc = -ENOMEM;
 		goto err_hw;
 	}
+	WRITE_ONCE(d->boot_in_progress, true);
 	rc = vgpu_boot_wait_init_done(&d->boot, &mmio, &clk, &qops,
 				      bl_desc.app_version, d->libos_args.dma,
 				      rx_buf, VGPU_RX_BUF_SIZE);
+	WRITE_ONCE(d->boot_in_progress, false);
 	kvfree(rx_buf);
 	rx_buf = NULL;
 	if (rc != VGPU_OK) {

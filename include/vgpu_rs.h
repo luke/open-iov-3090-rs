@@ -1259,6 +1259,7 @@ struct vgpu_rpc_med_ops {
     int32_t  (*alloc_chan_prep_shadow)(void *ctx, uint32_t guest_gp_entries, uint64_t guest_inst_base, uint32_t guest_inst_is_sys, uint64_t guest_mthdbuf_sz, struct vgpu_chan_shadow_prep *out_prep);
     void     (*alloc_chan_abort_shadow)(void *ctx, uint64_t shadow_hdl, uint32_t definitely_rejected);
     uint32_t (*is_shadowed_chan)(void *ctx, uint32_t hc, uint32_t chan_ho);
+    uint32_t (*lookup_tsg_eng_type)(void *ctx, uint32_t hc, uint32_t hp);
 };
 
 int32_t  vgpu_mdev_handle_rpc_v1(

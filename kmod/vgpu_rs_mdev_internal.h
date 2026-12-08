@@ -452,6 +452,7 @@ struct vgpu_rs_mdev {
 	DECLARE_BITMAP(pt_page_bloom, 65536);
 	u64 *shadow_pd0_cpu;                      /* pt_lock: shared 256-slot PD0 for all VM shadow channels */
 	dma_addr_t shadow_pd0_dma;
+	struct vgpu_contig_entry *shadow_pd0_qnode; /* pre-allocated quarantine wrapper for shadow_pd0_cpu */
 	DECLARE_BITMAP(shadow_slot_bm, VGPU_CE_SHADOW_SLOT_COUNT);
 
 	/* Per-page dirty tracker for VRAM page tables (avoids re-reading clean PTs over PRAMIN) */

@@ -1014,14 +1014,22 @@ static int32_t mdev_rpc_alloc_chan_prep_shadow_cb(void *vctx,
 
 		mutex_lock(&m->pt_lock);
 		if (!m->shadow_pd0_cpu) {
-			m->shadow_pd0_cpu = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
-							       &m->shadow_pd0_dma, GFP_KERNEL);
-			if (!m->shadow_pd0_cpu) {
+			struct vgpu_contig_entry *qnode = kzalloc(sizeof(*qnode), GFP_KERNEL);
+			if (!qnode) {
 				mutex_unlock(&m->pt_lock);
 				kfree(init_inst);
 				return VGPU_ERR_BUF_TOO_SMALL;
 			}
+			m->shadow_pd0_cpu = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
+							       &m->shadow_pd0_dma, GFP_KERNEL);
+			if (!m->shadow_pd0_cpu) {
+				mutex_unlock(&m->pt_lock);
+				kfree(qnode);
+				kfree(init_inst);
+				return VGPU_ERR_BUF_TOO_SMALL;
+			}
 			memset(m->shadow_pd0_cpu, 0, PAGE_SIZE);
+			m->shadow_pd0_qnode = qnode;
 		}
 		slot_ul = find_first_zero_bit(m->shadow_slot_bm, VGPU_CE_SHADOW_SLOT_COUNT);
 		if (slot_ul >= VGPU_CE_SHADOW_SLOT_COUNT) {
@@ -1121,6 +1129,25 @@ static void mdev_rpc_alloc_chan_abort_shadow_cb(void *vctx, uint64_t shadow_hdl,
 			m->vm_id, sc->owner_root, sc->owner_host_root, root_tracked ? 1 : 0,
 			sc->owner_h_obj, sc->owner_tx_id);
 	}
+}
+
+static uint32_t mdev_rpc_lookup_tsg_eng_type_cb(void *vctx, uint32_t hc, uint32_t hp)
+{
+	struct vgpu_rs_mdev *m = vctx;
+	u32 tk;
+	u32 eng_type = 0u;
+
+	mutex_lock(&m->chan_lock);
+	for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
+		if (m->tsgs[tk].active &&
+		    m->tsgs[tk].hc == hc &&
+		    m->tsgs[tk].ho == hp) {
+			eng_type = m->tsgs[tk].eng_type;
+			break;
+		}
+	}
+	mutex_unlock(&m->chan_lock);
+	return eng_type;
 }
 
 static uint32_t mdev_rpc_is_shadowed_chan_cb(void *vctx, uint32_t hc, uint32_t chan_ho)
@@ -2203,6 +2230,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.alloc_chan_prep_shadow = mdev_rpc_alloc_chan_prep_shadow_cb,
 		.alloc_chan_abort_shadow = mdev_rpc_alloc_chan_abort_shadow_cb,
 		.is_shadowed_chan = mdev_rpc_is_shadowed_chan_cb,
+		.lookup_tsg_eng_type = mdev_rpc_lookup_tsg_eng_type_cb,
 	};
 
 	atomic_set(&m->pt_vram_dirty, 1);

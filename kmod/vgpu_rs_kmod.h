@@ -76,6 +76,7 @@ struct vgpu_rs_dev {
 	bool dev_enabled;
 	bool pm_locked;
 	bool gsp_booted;
+	bool boot_in_progress;
 	bool boot_leaked;
 
 	/* Cached physical GPU VBIOS PROM image (for guest PROM reads) */

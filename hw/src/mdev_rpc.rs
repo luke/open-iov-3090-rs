@@ -804,7 +804,15 @@ fn handle_rm_alloc<O: RpcMedOps>(
             }
             AllocClassKind::Tsg => {
                 if !ops.alloc_tsg_has_slot() {
-                    ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                    post_rpc_reject(
+                        ops,
+                        RPC_FN_GSP_RM_ALLOC,
+                        NV_ERR_GENERIC,
+                        rpc_seq,
+                        req,
+                        rsp,
+                        16,
+                    );
                     return;
                 }
                 if tx_slice.len() >= 32 + 16 {
@@ -3631,10 +3639,12 @@ mod tests {
             assert!(inh_ops.last_commit_shadowed, "TSG-inherited CE channel must commit shadowed");
             assert_eq!(inh_ops.tx_flags & (1u32 << 7), 0, "shadowed CE channel keeps phys-CE enabled");
 
-            // Full TSG tracking table MUST reject 0xa06c before forwarding to firmware.
+            // Full TSG tracking table MUST reject 0xa06c before forwarding to firmware,
+            // stamping BOTH outer RPC result and inner RM status at offset 16.
             let mut full_tops = ShOps { rsp_len: 64, tsg_has_slot: false, ..ShOps::base() };
             mdev_handle_rpc_v1(&gb_cfg, &mut full_tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 12, &tsg_req, &mut tx, &mut rsp);
             assert_eq!(full_tops.replied_res, NV_ERR_GENERIC);
+            assert_eq!(rd_u32(&rsp, 16), Some(NV_ERR_GENERIC), "inner RM status at +16 must also be NV_ERR_GENERIC");
             assert_eq!(full_tops.raw_calls, 0, "full TSG table must fail closed with zero firmware calls");
             assert_eq!(full_tops.tsg_commits, 0);
         }

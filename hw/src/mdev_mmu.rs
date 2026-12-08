@@ -2339,7 +2339,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         let mut h_sml: u64 = 0;
         let mut native_sml_hdl: u64 = 0;
         let mut g_sml_sparse = false;
-        let mut sml_rewritten = false;
+        let mut g_sml_loaded = false;
 
         // 1. 4 KiB PT_SMALL (always kept pure/unmutated so shared native PT_SMALL
         //    tables never pick up slot-specific large-page fallback PTEs).
@@ -2361,9 +2361,9 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     if !ops.pt_read_guest(snode.hdl, &mut scratch.g_sml) {
                         return None;
                     }
+                    g_sml_loaded = true;
                     let h = fnv1a_u64s(&scratch.g_sml);
                     if !snode.hash_valid || snode.last_hash != h {
-                        sml_rewritten = true;
                         let mut j: usize = 0;
                         while j < 512 {
                             let gp = scratch.g_sml.get(j).copied().unwrap_or(0);
@@ -2386,14 +2386,23 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         // 2. 2 MiB leaf OR 64 KiB PT_BIG
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
-            let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
-            if !pd0_was_dirty && !sml_rewritten && (prev_big != 0 || prev_sml != 0) {
+            // Only reuse cached 2 MiB leaf PDE when it was NOT previously split
+            // (`prev_big != 0`). Previously split slots (`prev_big == 0`) always
+            // rebuild their slot-private synthetic PT_SMALL from current native
+            // PT_SMALL state so updates to a shared PT_SMALL never leave a second
+            // sharing slot with stale synthetic entries.
+            if !pd0_was_dirty && prev_big != 0 {
                 h_big = prev_big;
-                h_sml = prev_sml;
             } else {
                 let (nv_big, spl) =
                     mirror_vas_leaf_v3(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
                 if spl {
+                    if native_sml_hdl != 0
+                        && !g_sml_loaded
+                        && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
+                    {
+                        return None;
+                    }
                     // Always materialize a slot-private synthetic PT_SMALL node so shared
                     // native PT_SMALL nodes are never mutated and every slot is rebuilt
                     // cleanly from current guest state.
@@ -2420,7 +2429,17 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                             } else {
                                 0u64
                             };
-                            if (base_entry & 1u64) != 0 {
+                            // Determine 4 KiB precedence from the *guest* PT_SMALL leaf so a
+                            // valid native leaf whose pin/relocation failed stays `0` (hole)
+                            // instead of being overwritten by the 2 MiB fallback.
+                            let native_valid = native_sml_hdl != 0
+                                && scratch.g_sml.get(j).is_some_and(|&gp| {
+                                    matches!(
+                                        decode_v3_leaf(gp),
+                                        V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
+                                    )
+                                });
+                            if native_valid {
                                 ops.pt_write_host(synth_hdl, j, base_entry);
                             } else {
                                 let nv = u64::try_from(j)
@@ -2498,6 +2517,12 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                             ops.pt_finish(
                                 bnode.hdl, node.hdl, b_sys, false, true, 0, false, false, false,
                             );
+                            if native_sml_hdl != 0
+                                && !g_sml_loaded
+                                && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
+                            {
+                                return None;
+                            }
                             let synth_key = u64::try_from(i)
                                 .ok()
                                 .and_then(|v| v.checked_mul(16))
@@ -2527,7 +2552,14 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                         } else {
                                             0u64
                                         };
-                                        if (base_entry & 1u64) != 0 {
+                                        let native_valid = native_sml_hdl != 0
+                                            && scratch.g_sml.get(idx).is_some_and(|&sgp| {
+                                                matches!(
+                                                    decode_v3_leaf(sgp),
+                                                    V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
+                                                )
+                                            });
+                                        if native_valid {
                                             ops.pt_write_host(synth_hdl, idx, base_entry);
                                         } else if (gp & 1u64) == 0 {
                                             let out = if v3_pte_is_sparse(gp) && base_entry == 0 {
@@ -3220,6 +3252,9 @@ mod tests {
             }
         }
         fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
+            if gpa == 0xdead_0000u64 {
+                return None;
+            }
             Some((0x8_0000_0000u64 + gpa, false))
         }
         fn cond_resched(&mut self) {}
@@ -3713,6 +3748,7 @@ mod tests {
 
         let mut pt_sml = alloc::vec![0u64; 512];
         pt_sml[7] = native_4k_vid | 1u64; // Native valid 4K VRAM leaf at slot 7
+        pt_sml[9] = 0xdead_0000u64 | 5u64; // Native valid 4K SYS leaf whose pin_gpa fails -> MUST stay 0!
         ops.guest_pages.insert((pt_sml_pa, false), pt_sml);
 
         let mut scratch = VasMirrorScratch {
@@ -3764,6 +3800,29 @@ mod tests {
         assert_eq!(
             ops.pool[synth1_idx].host_entries[0] & 0x000f_ffff_ffff_f000u64,
             0x8_0000_0000u64 + sys_2m_gpa_1
+        );
+        // Slot 9 (native valid SYS leaf whose pin failed): MUST stay 0 (hole), NEVER overwritten by 2M split!
+        assert_eq!(ops.pool[synth0_idx].host_entries[9], 0);
+        assert_eq!(ops.pool[synth1_idx].host_entries[9], 0);
+
+        // Now guest unmaps native slot 7 in the shared PT_SMALL while PD0 itself stays clean
+        // (`pd0.dirty = false, pd0.child_dirty = true, pt_sml.dirty = true`): BOTH slot 0 AND
+        // slot 1 MUST rebuild their synthetic tables so slot 1 does NOT retain stale native_4k_vid!
+        ops.guest_pages.get_mut(&(pt_sml_pa, false)).unwrap()[7] = 0;
+        let pd0_idx = ops.nodes[&(pd0_pa, false, 0)];
+        ops.pool[pd0_idx].dirty = false;
+        ops.pool[pd0_idx].child_dirty = true;
+        ops.pool[native_idx].dirty = true;
+        assert!(mirror_pd0_v3(&mut ops, sl, 0, pd0_pa, false, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt).is_some());
+        assert_eq!(
+            ops.pool[synth0_idx].host_entries[7] & 0x000f_ffff_ffff_f000u64,
+            0x8_0000_0000u64 + sys_2m_gpa_0 + 7 * PAGE_4K,
+            "slot 0 must refresh when shared PT_SMALL updates"
+        );
+        assert_eq!(
+            ops.pool[synth1_idx].host_entries[7] & 0x000f_ffff_ffff_f000u64,
+            0x8_0000_0000u64 + sys_2m_gpa_1 + 7 * PAGE_4K,
+            "slot 1 must ALSO refresh when shared PT_SMALL updates (no stale prev_sml reuse)"
         );
     }
 

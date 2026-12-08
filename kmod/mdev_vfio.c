@@ -1820,12 +1820,13 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 	}
 	if (cmd == VFIO_DEVICE_RESET) {
 		unsigned long flags;
+		reinit_completion(&m->reset_done);
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_reset(m->bar0_model);
-		spin_unlock_irqrestore(&m->bar0_lock, flags);
-		reinit_completion(&m->reset_done);
-		m->pending_rmargs_gpa = 0;
+		m->pending_gb202_cot = false;
+		WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
 		atomic_set(&m->reset_pending, 1);
+		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		wake_up_interruptible(&m->gsp_wq);
 		/* Complete reset synchronously with timeout exceeding the 5 s quiesce
 		 * drain window, and always prioritize quarantined -EIO over -ETIMEDOUT

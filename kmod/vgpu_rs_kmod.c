@@ -1421,6 +1421,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 			}
 		}
 	}
+	d->usable_size = usable_size;
 	d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096, &d->rusd_dma, GFP_KERNEL);
 	if (!d->rusd_va)
 		return -ENOMEM;

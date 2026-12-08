@@ -593,6 +593,7 @@ int32_t vgpu_fbheap_scrub_done(struct vgpu_fbheap *h, const struct vgpu_scrub_ti
 int32_t vgpu_fbheap_alloc_slice(struct vgpu_fbheap *h, uint32_t vm_id, uint64_t generation, uint64_t size_bytes, struct vgpu_slice_handle *out_handle);
 uint8_t vgpu_fbheap_in_slice(const struct vgpu_fbheap *h, const struct vgpu_slice_handle *handle, uint64_t addr, uint64_t len);
 int32_t vgpu_fbheap_release_slice(struct vgpu_fbheap *h, const struct vgpu_slice_handle *handle, uint8_t clean);
+uint32_t vgpu_fbheap_avail_slices_v1(const struct vgpu_fbheap *h, uint64_t slice_bytes);
 
 int32_t vgpu_rm_probe_static_info(
     struct vgpu_host_boot       *ctx,
@@ -1019,10 +1020,11 @@ uint32_t vgpu_gmmu_decode_pde_v3(uint64_t entry, uint32_t is_big_pt, uint64_t *o
 uint64_t vgpu_gmmu_encode_vram_pde4k_v3(uint64_t vram_pa);
 uint64_t vgpu_gmmu_encode_vram_pde_big_v3(uint64_t vram_pa);
 uint64_t vgpu_gmmu_build_vid_leaf_v3(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes);
-int32_t  vgpu_bar1_mirror_pd0_v3(
+int32_t  vgpu_bar1_mirror_pd0_v3_ept(
     const struct vgpu_bar1_mirror_ops *ops,
     uint64_t slice_base, uint64_t slice_size,
     const uint64_t *g_pd0, uint32_t pd0_slots,
+    uint32_t ept_slot_lo, uint32_t ept_slot_hi,
     uint64_t pt_small_base, uint64_t pt_big_base, uint64_t pt_big_stride,
     const uint64_t *insts, uint32_t inst_cnt,
     uint64_t *pd0_cache, uint64_t *pt_hash,
@@ -1267,6 +1269,22 @@ int32_t  vgpu_mdev_handle_rpc_v1(
     const struct vgpu_rpc_vm_cfg *cfg,
     const struct vgpu_rpc_med_ops *ops,
     uint64_t *inst_snap,
+    uint32_t fn_num,
+    uint32_t rpc_seq,
+    const uint8_t *req,
+    size_t req_len,
+    uint8_t *tx,
+    size_t tx_cap,
+    uint8_t *rsp,
+    size_t rsp_cap
+);
+typedef uint32_t (*vgpu_rpc_update_bar_pde_checked_fn)(void *ctx, uint32_t bar_type, uint64_t entry, uint64_t shift);
+int32_t  vgpu_mdev_handle_rpc_v2(
+    const struct vgpu_rpc_vm_cfg *cfg,
+    const struct vgpu_rpc_med_ops *ops,
+    vgpu_rpc_update_bar_pde_checked_fn on_update_bar_pde_checked,
+    uint64_t *inst_snap,
+    uint32_t inst_cap,
     uint32_t fn_num,
     uint32_t rpc_seq,
     const uint8_t *req,

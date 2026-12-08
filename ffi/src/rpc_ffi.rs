@@ -18,8 +18,8 @@ use vgpu_core::rpc_med::{
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_rpc::{
     ChanAllocCommit, ChanShadowPrep, EnginePreAction, GoldenPromoteAction, PromoteEntryMeta,
-    RPC_MAX_CHAN_INSTS, RpcMedOps, RpcRawResult, RpcVmCfg, SingletonClaim, VasReserveLevel,
-    mdev_handle_rpc_v1,
+    RPC_MAX_CHAN_INSTS, RPC_MAX_CHAN_INSTS_V1, RpcMedOps, RpcRawResult, RpcVmCfg, SingletonClaim,
+    VasReserveLevel, mdev_handle_rpc_v1, mdev_handle_rpc_v2,
 };
 
 use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -137,6 +137,8 @@ pub type VgpuRpcSnapInstsFn =
     unsafe extern "C" fn(ctx: *mut c_void, out_insts: *mut u64, cap: u32) -> u32;
 pub type VgpuRpcUpdateBarPdeFn =
     unsafe extern "C" fn(ctx: *mut c_void, bar_type: u32, entry: u64, shift: u64);
+pub type VgpuRpcUpdateBarPdeCheckedFn =
+    unsafe extern "C" fn(ctx: *mut c_void, bar_type: u32, entry: u64, shift: u64) -> u32;
 pub type VgpuRpcSimpleVoidFn = unsafe extern "C" fn(ctx: *mut c_void);
 pub type VgpuRpcSimpleBoolFn = unsafe extern "C" fn(ctx: *mut c_void) -> u32;
 pub type VgpuRpcAllocRootCommitFn =
@@ -267,6 +269,7 @@ struct CRpcOps {
     pin_contig_or_dma: VgpuRpcPinContigFn,
     snapshot_insts: VgpuRpcSnapInstsFn,
     on_update_bar_pde: VgpuRpcUpdateBarPdeFn,
+    on_update_bar_pde_checked: Option<VgpuRpcUpdateBarPdeCheckedFn>,
     on_unload_guest: VgpuRpcSimpleBoolFn,
     alloc_root_has_slot: VgpuRpcSimpleBoolFn,
     alloc_root_commit: VgpuRpcAllocRootCommitFn,
@@ -375,7 +378,7 @@ impl RpcMedOps for CRpcOps {
         let rc = unsafe { (self.pin_contig_or_dma)(self.ctx, gpa, sz, &raw mut hdma) };
         if rc == 0 { Some(hdma) } else { None }
     }
-    fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+    fn snapshot_insts(&mut self, out: &mut [u64]) -> usize {
         let cap = u32::try_from(out.len()).unwrap_or(0);
         // SAFETY: `out` points to `cap` writable `u64`s.
         let n = unsafe { (self.snapshot_insts)(self.ctx, out.as_mut_ptr(), cap) };
@@ -384,6 +387,15 @@ impl RpcMedOps for CRpcOps {
     fn on_update_bar_pde(&mut self, bar_type: u32, entry: u64, shift: u64) {
         // SAFETY: Valid C callback.
         unsafe { (self.on_update_bar_pde)(self.ctx, bar_type, entry, shift) };
+    }
+    fn on_update_bar_pde_checked(&mut self, bar_type: u32, entry: u64, shift: u64) -> bool {
+        if let Some(cb) = self.on_update_bar_pde_checked {
+            // SAFETY: Valid C callback.
+            unsafe { cb(self.ctx, bar_type, entry, shift) != 0 }
+        } else {
+            self.on_update_bar_pde(bar_type, entry, shift);
+            true
+        }
     }
     fn on_unload_guest(&mut self) -> bool {
         // SAFETY: Valid C callback.
@@ -690,18 +702,105 @@ impl RpcMedOps for CRpcOps {
     }
 }
 
-/// Top-level Rust GSP-RM RPC mediator (`replaces guest_handle_one_rpc`).
+/// Legacy v1 GSP-RM RPC mediator preserving the original 128-entry `inst_snap` ABI contract.
+/// Callers supporting >128 channels MUST use [`vgpu_mdev_handle_rpc_v2`] with explicit `inst_cap`.
 ///
 /// # Safety
 /// `cfg`, `ops`, `inst_snap` (128 `u64`s), `req` (`req_len` bytes),
 /// `tx` (`tx_cap` bytes), and `rsp` (`rsp_cap` bytes) must be valid pointers
 /// with disjoint `tx` and `rsp` buffers.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
     cfg: *const VgpuRpcVmCfgC,
     ops: *const VgpuRpcMedOpsC,
     inst_snap: *mut u64,
+    fn_num: u32,
+    rpc_seq: u32,
+    req: *const u8,
+    req_len: usize,
+    tx: *mut u8,
+    tx_cap: usize,
+    rsp: *mut u8,
+    rsp_cap: usize,
+) -> i32 {
+    // SAFETY: Caller upholds the legacy v1 128-entry `inst_snap` contract.
+    unsafe {
+        mdev_handle_rpc_inner(
+            cfg,
+            ops,
+            None,
+            inst_snap,
+            false,
+            fn_num,
+            rpc_seq,
+            req,
+            req_len,
+            tx,
+            tx_cap,
+            rsp,
+            rsp_cap,
+        )
+    }
+}
+
+/// Top-level Rust GSP-RM RPC mediator requiring full `RPC_MAX_CHAN_INSTS` (`256`) `inst_snap` capacity
+/// and an optional checked `UPDATE_BAR_PDE` callback to propagate BAR1 rejection errors to the guest.
+///
+/// # Safety
+/// `cfg`, `ops`, `inst_snap` (`256` `u64`s), `req` (`req_len` bytes),
+/// `tx` (`tx_cap` bytes), and `rsp` (`rsp_cap` bytes) must be valid pointers
+/// with disjoint `tx` and `rsp` buffers.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
+    cfg: *const VgpuRpcVmCfgC,
+    ops: *const VgpuRpcMedOpsC,
+    on_update_bar_pde_checked: Option<VgpuRpcUpdateBarPdeCheckedFn>,
+    inst_snap: *mut u64,
+    inst_cap: u32,
+    fn_num: u32,
+    rpc_seq: u32,
+    req: *const u8,
+    req_len: usize,
+    tx: *mut u8,
+    tx_cap: usize,
+    rsp: *mut u8,
+    rsp_cap: usize,
+) -> i32 {
+    let Ok(icap) = usize::try_from(inst_cap) else {
+        return VGPU_ERR_INVAL;
+    };
+    if icap != RPC_MAX_CHAN_INSTS {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `icap == RPC_MAX_CHAN_INSTS` validated above.
+    unsafe {
+        mdev_handle_rpc_inner(
+            cfg,
+            ops,
+            on_update_bar_pde_checked,
+            inst_snap,
+            true,
+            fn_num,
+            rpc_seq,
+            req,
+            req_len,
+            tx,
+            tx_cap,
+            rsp,
+            rsp_cap,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn mdev_handle_rpc_inner(
+    cfg: *const VgpuRpcVmCfgC,
+    ops: *const VgpuRpcMedOpsC,
+    on_update_bar_pde_checked: Option<VgpuRpcUpdateBarPdeCheckedFn>,
+    inst_snap: *mut u64,
+    use_v2_256: bool,
     fn_num: u32,
     rpc_seq: u32,
     req: *const u8,
@@ -809,8 +908,6 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
     let tx_slice = unsafe { slice::from_raw_parts_mut(tx, tx_cap) };
     // SAFETY: Caller guarantees `rsp` points to `rsp_cap` writable bytes disjoint from `req`/`tx`.
     let rsp_slice = unsafe { slice::from_raw_parts_mut(rsp, rsp_cap) };
-    // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` writable `u64`s.
-    let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS]>() };
 
     let Some(profile) = profile_from_id(c_cfg.profile_id) else {
         return VGPU_ERR_DENIED;
@@ -839,6 +936,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
         pin_contig_or_dma,
         snapshot_insts,
         on_update_bar_pde,
+        on_update_bar_pde_checked,
         on_unload_guest,
         alloc_root_has_slot,
         alloc_root_commit,
@@ -868,16 +966,19 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
         alloc_tsg_has_slot: c_ops.alloc_tsg_has_slot,
     };
 
-    mdev_handle_rpc_v1(
-        &vm_cfg,
-        &mut rust_ops,
-        inst_arr,
-        fn_num,
-        rpc_seq,
-        req_slice,
-        tx_slice,
-        rsp_slice,
-    );
+    if use_v2_256 {
+        // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` (256) writable `u64`s.
+        let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS]>() };
+        mdev_handle_rpc_v2(
+            &vm_cfg, &mut rust_ops, inst_arr, fn_num, rpc_seq, req_slice, tx_slice, rsp_slice,
+        );
+    } else {
+        // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS_V1` (128) writable `u64`s.
+        let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS_V1]>() };
+        mdev_handle_rpc_v1(
+            &vm_cfg, &mut rust_ops, inst_arr, fn_num, rpc_seq, req_slice, tx_slice, rsp_slice,
+        );
+    }
     VGPU_OK
 }
 

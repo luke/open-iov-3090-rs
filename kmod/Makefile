@@ -24,7 +24,7 @@ SYMS := \
 	vgpu_fbheap_storage_size vgpu_fbheap_storage_align vgpu_fbheap_init \
 	vgpu_fbheap_note_rm_alloc vgpu_fbheap_build vgpu_fbheap_scrub_begin \
 	vgpu_fbheap_scrub_submit vgpu_fbheap_scrub_done vgpu_fbheap_alloc_slice \
-	vgpu_fbheap_in_slice vgpu_fbheap_release_slice \
+	vgpu_fbheap_in_slice vgpu_fbheap_release_slice vgpu_fbheap_avail_slices_v1 \
 	vgpu_rm_probe_static_info vgpu_rm_alloc_host_client \
 	vgpu_rm_get_fb_regions vgpu_rm_free_object \
 	vgpu_guest_bar0_storage_size vgpu_guest_bar0_init \
@@ -68,7 +68,7 @@ SYMS := \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
-	vgpu_gmmu_build_vid_leaf_v3 vgpu_bar1_mirror_pd0_v3 \
+	vgpu_gmmu_build_vid_leaf_v3 vgpu_bar1_mirror_pd0_v3_ept \
 	vgpu_vas_mirror_pd4_v3 vgpu_vas_mirror_node_level_v3 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
@@ -85,7 +85,7 @@ SYMS := \
 	vgpu_ce_shadow_rebuild_gpe_slot_v1 \
 	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_comp_pb_slot_v1 \
 	vgpu_ce_shadow_build_restore_pb_v1 \
-	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
+	vgpu_mdev_handle_rpc_v1 vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
 	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
@@ -103,7 +103,7 @@ TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
 	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
-	vgpu_allowlist_decide \
+	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
 	vgpu_release_storage_size vgpu_release_storage_align \
 	vgpu_release_init vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
@@ -131,7 +131,7 @@ TCB_SYMS := \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
-	vgpu_gmmu_build_vid_leaf_v3 vgpu_bar1_mirror_pd0_v3 \
+	vgpu_gmmu_build_vid_leaf_v3 vgpu_bar1_mirror_pd0_v3_ept \
 	vgpu_vas_mirror_pd4_v3 vgpu_vas_mirror_node_level_v3 \
 	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
@@ -148,7 +148,7 @@ TCB_SYMS := \
 	vgpu_ce_shadow_rebuild_gpe_slot_v1 \
 	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_comp_pb_slot_v1 \
 	vgpu_ce_shadow_build_restore_pb_v1 \
-	vgpu_mdev_handle_rpc_v1 vgpu_rpc_guest_work_token_v1 \
+	vgpu_mdev_handle_rpc_v1 vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
 	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
 	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \

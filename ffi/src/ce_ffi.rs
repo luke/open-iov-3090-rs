@@ -436,9 +436,12 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
     if st_ptr.is_null() || !st_ptr.is_aligned() || regs.is_null() || !regs.is_aligned() {
         return VGPU_ERR_INVAL;
     }
-    let ic = usize::try_from(inst_cnt)
-        .unwrap_or(CE_MAX_CHAN_INSTS)
-        .min(CE_MAX_CHAN_INSTS);
+    let Ok(ic) = usize::try_from(inst_cnt) else {
+        return VGPU_ERR_INVAL;
+    };
+    if ic > CE_MAX_CHAN_INSTS {
+        return VGPU_ERR_INVAL;
+    }
     if ic > 0 && (insts.is_null() || !insts.is_aligned()) {
         return VGPU_ERR_INVAL;
     }

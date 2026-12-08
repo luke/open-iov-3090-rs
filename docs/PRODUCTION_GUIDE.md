@@ -119,9 +119,10 @@ Once `kmod/vgpu_rs_rust.o_shipped` has been built, register the module with DKMS
 ```bash
 VER=0.6.0
 sudo mkdir -p "/usr/src/vgpu_rs-${VER}"
-sudo cp kmod/dkms.conf kmod/Kbuild kmod/vgpu_rs_kmod.c kmod/vgpu_rs_kmod.h \
-        kmod/vgpu_rs_mdev.c kmod/vgpu_rs_rust.o_shipped \
-        include/vgpu_rs.h "/usr/src/vgpu_rs-${VER}/"
+sudo cp kmod/dkms.conf kmod/Kbuild kmod/*.h kmod/mdev_*.c \
+        kmod/vgpu_rs_kmod.c kmod/vgpu_rs_ce_shadow.c \
+        kmod/vgpu_rs_rust.o_shipped include/vgpu_rs.h \
+        "/usr/src/vgpu_rs-${VER}/"
 
 sudo dkms add -m vgpu_rs -v "${VER}"
 sudo dkms build -m vgpu_rs -v "${VER}"

@@ -142,14 +142,25 @@ struct vgpu_rs_dev {
 	struct list_head mdev_list;
 	u32 next_vm_id;
 	unsigned long vm_id_bitmap;     /* recycled VM IDs 1..24 (bits 0..23) */
-	unsigned long bar1_slot_bitmap; /* Phase C EPT BAR1 slots 0..2 (bits 0..2) */
+	unsigned long bar1_slot_bitmap; /* Phase C EPT BAR1 slots (up to 24 bits) */
 	u64 next_generation;
 
-	/* Phase C: Partitioned physical BAR1 hardware aperture (3x 64 MiB in [64M..256M)) */
+	/* Phase C: Partitioned physical BAR1 hardware aperture:
+	 * - Native PF ReBAR mode (bar1_phys_len >= 4 GiB): up to 24 x 256 MiB full-BAR1 EPT
+	 *   slots across host-owned PD1[1..12] ([512 MiB..6.5 GiB)), leaving GSP-RM PD1[0]
+	 *   ([0..512 MiB)) 100% untouched.
+	 * - Legacy 256 MiB fallback: 3 x 64 MiB EPT slots inside GSP-RM PD0[32..127]. */
 	phys_addr_t bar1_phys_base;
 	resource_size_t bar1_phys_len;
-	u64 bar1_vram_pd0_pa;  /* GSP-RM's live VRAM BAR1 PD0 (slots 0..31 reserved for GSP-RM) */
-	u64 bar1_vram_pt_pool; /* 2 MiB host-only VRAM pool for BAR1 PT_SMALL/PT_BIG (Verus RM-reserved) */
+	u64 bar1_vram_pd1_pa;      /* GSP-RM's live VRAM BAR1 PD1 (for wiring/clearing PD1[1..N]) */
+	u64 bar1_vram_pd0_pa;      /* Legacy: GSP-RM PD0; ReBAR: host-only VRAM PD0[0..N-1] array */
+	u64 bar1_vram_pt_pool;     /* Host-only VRAM pool for BAR1 PD0/PT_SMALL/PT_BIG (Verus RM-reserved) */
+	u64 bar1_vram_pt_pool_size;/* 16 MiB in ReBAR mode, 2 MiB in legacy fallback */
+	u64 bar1_mmap_size;        /* 256 MiB (ReBAR) or 64 MiB (legacy) */
+	u32 bar1_pd0_slots;        /* 128 (ReBAR) or 32 (legacy) 2 MiB slots per VM */
+	u32 bar1_max_slots;        /* up to 24 (8 GiB ReBAR), 14 (4 GiB ReBAR), or 3 (legacy) */
+	u32 bar1_pd1_count;        /* number of host-wired PD1 entries (1..12 in ReBAR mode, 0 legacy) */
+	bool bar1_rebar_mode;
 	bool bar1_hw_ready;
 	void *rusd_va;
 	dma_addr_t rusd_dma;

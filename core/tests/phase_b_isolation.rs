@@ -700,3 +700,56 @@ fn ce_guard_scanner_and_phys_ce_planner() {
     assert_eq!(plan_phys_ce_vid_fill(sl, 0x4000, 0x1000), Some(sl.base + 0x4000));
     assert!(plan_phys_ce_vid_fill(sl, sl.size - 0x100, 0x200).is_none());
 }
+
+#[test]
+fn rebar_bar1_multi_pd0_partition_and_fallback() {
+    use vgpu_core::bar1_rebar::{
+        bar1_slot_hw_offset, compute_bar1_layout, rebar_slot_pd0_location,
+        rebar_slot_pt_pool_offsets, BAR1_FULL_PD0_HALF_BYTES, BAR1_FULL_SLOT_BYTES,
+        BAR1_LEGACY_POOL_BYTES, BAR1_LEGACY_SLOT_BYTES, BAR1_PD0_SPAN_BYTES,
+        BAR1_REBAR_PD0_POOL_OFF, BAR1_REBAR_POOL_BYTES, BAR1_REBAR_SCRATCH_OFF,
+        BAR1_REBAR_SLOT_PT_STRIDE,
+    };
+
+    // 8 GiB Native PF ReBAR -> 24 x 256 MiB slots across PD1[1..=12]
+    let l8 = compute_bar1_layout(8 << 30, BAR1_REBAR_POOL_BYTES);
+    assert!(l8.rebar_mode);
+    assert_eq!(l8.pd1_count, 12);
+    assert_eq!(l8.max_slots, 24);
+    assert_eq!(l8.mmap_size, BAR1_FULL_SLOT_BYTES);
+    assert_eq!(bar1_slot_hw_offset(l8, 0), Some(BAR1_PD0_SPAN_BYTES));
+    assert_eq!(bar1_slot_hw_offset(l8, 23), Some((512 << 20) + 23 * (256 << 20)));
+    assert_eq!(bar1_slot_hw_offset(l8, 24), None);
+
+    // Every pair of slots is strictly disjoint in BAR1 VA, PD0 half, and PT pool
+    for s in 0..24u32 {
+        let (pd1, pd0_off) = rebar_slot_pd0_location(l8, s).unwrap();
+        assert!((1..=12).contains(&pd1));
+        assert!(pd0_off >= BAR1_REBAR_PD0_POOL_OFF);
+        assert!(pd0_off + BAR1_FULL_PD0_HALF_BYTES <= BAR1_REBAR_SCRATCH_OFF);
+        let (pts, ptb) = rebar_slot_pt_pool_offsets(l8, s).unwrap();
+        assert_eq!(pts % 4096, 0);
+        assert_eq!(ptb % 256, 0);
+        assert!(pts + BAR1_REBAR_SLOT_PT_STRIDE <= BAR1_REBAR_PD0_POOL_OFF);
+    }
+
+    // 4 GiB fallback -> 14 x 256 MiB slots across PD1[1..=7]
+    let l4 = compute_bar1_layout(4 << 30, BAR1_REBAR_POOL_BYTES);
+    assert!(l4.rebar_mode);
+    assert_eq!(l4.pd1_count, 7);
+    assert_eq!(l4.max_slots, 14);
+    assert_eq!(bar1_slot_hw_offset(l4, 13), Some((512 << 20) + 13 * (256 << 20)));
+    assert_eq!(bar1_slot_hw_offset(l4, 14), None);
+
+    // 256 MiB legacy fallback -> 3 x 64 MiB slots inside PD1[0]
+    let l256 = compute_bar1_layout(256 << 20, BAR1_LEGACY_POOL_BYTES);
+    assert!(!l256.rebar_mode);
+    assert_eq!(l256.pd1_count, 0);
+    assert_eq!(l256.max_slots, 3);
+    assert_eq!(l256.mmap_size, BAR1_LEGACY_SLOT_BYTES);
+    assert_eq!(bar1_slot_hw_offset(l256, 0), Some(64 << 20));
+    assert_eq!(bar1_slot_hw_offset(l256, 2), Some(192 << 20));
+    assert_eq!(bar1_slot_hw_offset(l256, 3), None);
+    assert_eq!(rebar_slot_pd0_location(l256, 0), None);
+    assert_eq!(rebar_slot_pt_pool_offsets(l256, 0), None);
+}

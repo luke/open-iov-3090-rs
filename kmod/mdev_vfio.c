@@ -261,6 +261,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		memset(m->chans, 0, sizeof(m->chans));
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		memset(m->tsgs, 0, sizeof(m->tsgs));
 		memset(m->set_pd3, 0, sizeof(m->set_pd3));
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
@@ -1298,6 +1299,8 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 		       !list_empty(&m->run_list) ||
 		       !list_empty(&m->meta_pin_list) ||
 		       !list_empty(&m->contig_list) ||
+		       m->shadow_pd0_cpu != NULL ||
+		       m->shadow_pd0_qnode != NULL ||
 		       mdev_has_any_shadow_locked(m);
 	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->pt_lock);

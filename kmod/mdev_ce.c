@@ -596,8 +596,12 @@ bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m)
 static int mdev_ce_rw_va(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			 u64 va, void *buf, size_t len, bool write)
 {
+	u64 va_limit = mdev_is_v3(m) ? (1ULL << 57) : (1ULL << 49);
 	u8 *p = buf;
 	size_t done = 0;
+
+	if (len > 0 && (va >= va_limit || (u64)len > va_limit - va))
+		return -EINVAL;
 
 	while (done < len) {
 		u64 cur = va + done;

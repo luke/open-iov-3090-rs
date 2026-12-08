@@ -1131,6 +1131,23 @@ static void mdev_rpc_alloc_chan_abort_shadow_cb(void *vctx, uint64_t shadow_hdl,
 	}
 }
 
+static uint32_t mdev_rpc_alloc_tsg_has_slot_cb(void *vctx)
+{
+	struct vgpu_rs_mdev *m = vctx;
+	u32 tk;
+	bool has_free = false;
+
+	mutex_lock(&m->chan_lock);
+	for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
+		if (!m->tsgs[tk].active) {
+			has_free = true;
+			break;
+		}
+	}
+	mutex_unlock(&m->chan_lock);
+	return has_free ? 1u : 0u;
+}
+
 static uint32_t mdev_rpc_lookup_tsg_eng_type_cb(void *vctx, uint32_t hc, uint32_t hp)
 {
 	struct vgpu_rs_mdev *m = vctx;
@@ -2231,6 +2248,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.alloc_chan_abort_shadow = mdev_rpc_alloc_chan_abort_shadow_cb,
 		.is_shadowed_chan = mdev_rpc_is_shadowed_chan_cb,
 		.lookup_tsg_eng_type = mdev_rpc_lookup_tsg_eng_type_cb,
+		.alloc_tsg_has_slot = mdev_rpc_alloc_tsg_has_slot_cb,
 	};
 
 	atomic_set(&m->pt_vram_dirty, 1);
@@ -2566,16 +2584,27 @@ int vgpu_rs_gsp_thread(void *data)
 			}
 		}
 
-		if (m->pending_rmargs_gpa && atomic_read(&m->open_count) > 0) {
-			bool is_cot = m->pending_gb202_cot;
-			u64 gpa = xchg(&m->pending_rmargs_gpa, 0);
+		if (READ_ONCE(m->pending_rmargs_gpa) && atomic_read(&m->open_count) > 0) {
+			unsigned long bflags;
+			bool is_cot;
+			u64 gpa;
+
+			spin_lock_irqsave(&m->bar0_lock, bflags);
+			gpa = m->pending_rmargs_gpa;
+			is_cot = m->pending_gb202_cot;
+			WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+			m->pending_gb202_cot = false;
+			spin_unlock_irqrestore(&m->bar0_lock, bflags);
 			if (gpa) {
 				if (READ_ONCE(m->queue_linked)) {
 					/* Guest reloaded driver without an explicit Booter Unload;
 					 * run full checked quiesce/drain/unpin, keep admission closed
-					 * across queue teardown, and abort reload on failure (Astra R7 #4). */
+					 * across queue teardown, clear TSGs, and abort on failure (Astra R7 #4). */
 					if (!mdev_quiesce_and_unpin(m, false))
 						continue;
+					mutex_lock(&m->chan_lock);
+					memset(m->tsgs, 0, sizeof(m->tsgs));
+					mutex_unlock(&m->chan_lock);
 					WRITE_ONCE(m->queue_linked, false);
 					kfree(m->q_ptes);
 					m->q_ptes = NULL;
@@ -2598,7 +2627,7 @@ int vgpu_rs_gsp_thread(void *data)
 			kthread_should_stop() ||
 			atomic_xchg(&m->gsp_kick, 0) ||
 			atomic_read(&m->reset_pending) ||
-			m->pending_rmargs_gpa != 0,
+			READ_ONCE(m->pending_rmargs_gpa) != 0,
 			msecs_to_jiffies(1));
 	}
 	spin_lock_irqsave(&g_nonstall_lock, ns_flags);

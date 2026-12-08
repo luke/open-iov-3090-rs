@@ -1468,16 +1468,13 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
         };
         i = i.saturating_add(1);
 
-        // On GB202, NVIDIA Vulkan/OpenGL UMD emits 1-dword `GRP0_SET_SUB_DEV_MASK`
-        // (`0x0001_fff0` = all subdevices enabled) on shadowed CE transfer channels.
-        // On a single-GPU host, enabling all subdevices is semantically identical to
-        // `NOP`; rewrite exact `0x0001_fff0` in place to `0x0000_0000` in the host
-        // shadow PB so hardware executes only `NOP`, while continuing to reject every
-        // other `op == 0` / `SET/STORE/USE_SUB_DEV_MASK` header and keeping GA102 strict.
-        if st.is_shadowed
-            && st.profile_id == vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090
-            && hdr == 0x0001_fff0u32
-        {
+        // NVIDIA Vulkan/OpenGL UMD emits 1-dword `GRP0_SET_SUB_DEV_MASK(0xfff)`
+        // (`0x0001_fff0` = all subdevices enabled) on shadowed CE transfer channels
+        // on both GA102 and GB202. On a single-GPU host, enabling all subdevices is
+        // semantically identical to `NOP`; rewrite exact `0x0001_fff0` in place to
+        // `0x0000_0000` in the host shadow PB so hardware executes only `NOP`, while
+        // continuing to reject every other `op == 0` / `SET/STORE/USE_SUB_DEV_MASK`.
+        if st.is_shadowed && hdr == 0x0001_fff0u32 {
             if let Some(slot) = pb.get_mut(hdr_idx) {
                 *slot = 0u32;
                 dirty = true;
@@ -2645,25 +2642,24 @@ mod tests {
             let mut pb17_ga = [inc_hdr(4, 0x06fc, 1), 0];
             assert!(!ce_scan_pb_v1(&mut st17_ga, &mut ops17, &mut pb17_ga).ok);
 
-            // On GB202, Vulkan/OpenGL UMD `GRP0_SET_SUB_DEV_MASK(0xfff)` (`0x0001_fff0`)
-            // is sanitized in place to hardware NOP (`0`). Every other subdev mask or
-            // STORE/USE header MUST still be rejected on GB202, and even `0x0001_fff0`
-            // remains rejected on GA102!
-            let mut st17_sd = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
-            st17_sd.is_shadowed = true;
-            st17_sd.profile_id = vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090;
-            let mut pb17_sd = [0x0001_fff0u32, 0x0000_0000u32];
-            let r17_sd = ce_scan_pb_v1(&mut st17_sd, &mut ops17, &mut pb17_sd);
-            assert!(r17_sd.ok && r17_sd.dirty);
-            assert_eq!(pb17_sd, [0u32, 0u32]);
+            // Vulkan/OpenGL UMD `GRP0_SET_SUB_DEV_MASK(0xfff)` (`0x0001_fff0`) is
+            // sanitized in place to hardware NOP (`0`) on both GB202 and GA102. Every
+            // other subdev mask (`0x0001_0010`, `0x0001_0000`, `0x0001_ffe0`) and
+            // STORE/USE header MUST still be rejected!
+            for prof in [
+                vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090,
+                vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090,
+            ] {
+                let mut st17_sd = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st17_sd.is_shadowed = true;
+                st17_sd.profile_id = prof;
+                let mut pb17_sd = [0x0001_fff0u32, 0x0000_0000u32];
+                let r17_sd = ce_scan_pb_v1(&mut st17_sd, &mut ops17, &mut pb17_sd);
+                assert!(r17_sd.ok && r17_sd.dirty);
+                assert_eq!(pb17_sd, [0u32, 0u32]);
+            }
 
-            let mut st17_sd_ga = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
-            st17_sd_ga.is_shadowed = true;
-            st17_sd_ga.profile_id = vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090;
-            let mut pb17_sd_ga = [0x0001_fff0u32];
-            assert!(!ce_scan_pb_v1(&mut st17_sd_ga, &mut ops17, &mut pb17_sd_ga).ok);
-
-            for bad_sd in [0x0001_0000u32, 0x0001_ffe0u32, 0x0002_fff0u32, 0x0003_fff0u32, 0x0001_fff1u32] {
+            for bad_sd in [0x0001_0010u32, 0x0001_0000u32, 0x0001_ffe0u32, 0x0002_fff0u32, 0x0003_fff0u32, 0x0001_fff1u32] {
                 let mut st_bad = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
                 st_bad.is_shadowed = true;
                 st_bad.profile_id = vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090;

@@ -253,6 +253,7 @@ pub struct VgpuRpcMedOpsC {
     pub alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
     pub is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
     pub lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
+    pub alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
 }
 
 struct CRpcOps {
@@ -292,6 +293,7 @@ struct CRpcOps {
     alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
     is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
     lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
+    alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
 }
 
 impl RpcMedOps for CRpcOps {
@@ -456,6 +458,14 @@ impl RpcMedOps for CRpcOps {
             unsafe { f(self.ctx, hc, hp) }
         } else {
             0
+        }
+    }
+    fn alloc_tsg_has_slot(&mut self) -> bool {
+        if let Some(f) = self.alloc_tsg_has_slot {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx) != 0 }
+        } else {
+            true
         }
     }
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
@@ -855,6 +865,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
         alloc_chan_abort_shadow: c_ops.alloc_chan_abort_shadow,
         is_shadowed_chan: c_ops.is_shadowed_chan,
         lookup_tsg_eng_type: c_ops.lookup_tsg_eng_type,
+        alloc_tsg_has_slot: c_ops.alloc_tsg_has_slot,
     };
 
     mdev_handle_rpc_v1(

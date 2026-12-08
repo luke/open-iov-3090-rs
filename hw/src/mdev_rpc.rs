@@ -249,6 +249,12 @@ pub trait RpcMedOps {
         0
     }
 
+    /// Check whether a free TSG tracking slot exists before forwarding `0xa06c`
+    /// so committed TSG allocations are never silently dropped on table exhaustion.
+    fn alloc_tsg_has_slot(&mut self) -> bool {
+        true
+    }
+
     /// Commit newly allocated channel, enforce Astra C1 `inst_base` protection,
     /// and bind initial work submit token.
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit);
@@ -796,9 +802,15 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     let _ = wr_u32(tx_slice, 36, rh);
                 }
             }
-            AllocClassKind::Tsg if tx_slice.len() >= 32 + 16 => {
-                // NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.engineType is at offset +12.
-                saved_tsg_eng_type = rd_u32(tx_slice, 32 + 12).unwrap_or(0);
+            AllocClassKind::Tsg => {
+                if !ops.alloc_tsg_has_slot() {
+                    ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                }
+                if tx_slice.len() >= 32 + 16 {
+                    // NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.engineType is at offset +12.
+                    saved_tsg_eng_type = rd_u32(tx_slice, 32 + 12).unwrap_or(0);
+                }
             }
             AllocClassKind::Channel => {
                 if tx_slice.len() < 32 + 296 || !ops.alloc_chan_has_slot() {
@@ -3205,6 +3217,7 @@ mod tests {
             last_commit_shadowed: bool,
             tsg_eng: u32,
             tsg_commits: u32,
+            tsg_has_slot: bool,
             raw_mode: u8, // 0=ok, 1=SubmittedUnknown, 2=NeverSubmitted
             inner_st: u32,
             rsp_len: usize,
@@ -3231,6 +3244,7 @@ mod tests {
                     last_commit_shadowed: false,
                     tsg_eng: 0,
                     tsg_commits: 0,
+                    tsg_has_slot: true,
                     raw_mode: 0,
                     inner_st: 0,
                     rsp_len: 328,
@@ -3315,6 +3329,9 @@ mod tests {
             }
             fn lookup_tsg_eng_type(&mut self, _: u32, hp: u32) -> u32 {
                 if hp == 0x5c00_0039 { self.tsg_eng } else { 0 }
+            }
+            fn alloc_tsg_has_slot(&mut self) -> bool {
+                self.tsg_has_slot
             }
             fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
                 self.commits += 1;
@@ -3613,6 +3630,13 @@ mod tests {
             assert_eq!(inh_ops.commits, 1);
             assert!(inh_ops.last_commit_shadowed, "TSG-inherited CE channel must commit shadowed");
             assert_eq!(inh_ops.tx_flags & (1u32 << 7), 0, "shadowed CE channel keeps phys-CE enabled");
+
+            // Full TSG tracking table MUST reject 0xa06c before forwarding to firmware.
+            let mut full_tops = ShOps { rsp_len: 64, tsg_has_slot: false, ..ShOps::base() };
+            mdev_handle_rpc_v1(&gb_cfg, &mut full_tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 12, &tsg_req, &mut tx, &mut rsp);
+            assert_eq!(full_tops.replied_res, NV_ERR_GENERIC);
+            assert_eq!(full_tops.raw_calls, 0, "full TSG table must fail closed with zero firmware calls");
+            assert_eq!(full_tops.tsg_commits, 0);
         }
     }
 }

@@ -1219,10 +1219,13 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			       u64 va, u64 *out_pa, bool *out_sys)
 {
+	u64 va_limit = mdev_is_v3(m) ? (1ULL << 57) : (1ULL << 49);
 	u32 attempt;
 
 	if (!ch || !ch->inst_base)
 		return -ENOENT;
+	if (va >= va_limit)
+		return -EINVAL;
 
 	for (attempt = 0; attempt < 4u; attempt++) {
 		u32 pdb[2] = { 0, 0 };
@@ -1344,13 +1347,14 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
  * in `ch`'s VAS dirty via Verus-verified Rust vgpu_gmmu_walk_v1 (8-bit PD0 index). */
 void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch, u64 va)
 {
+	u64 va_limit = mdev_is_v3(m) ? (1ULL << 57) : (1ULL << 49);
 	u32 pdb[2] = { 0, 0 };
 	u64 pdb_pa;
 	bool pdb_sys;
 	u32 target, i;
 	struct vgpu_walk_result wres;
 
-	if (!ch || !ch->inst_base)
+	if (!ch || !ch->inst_base || va >= va_limit)
 		return;
 	if (ch->guest_pdb_valid) {
 		pdb[0] = get_unaligned_le32(ch->guest_pdb + 0);

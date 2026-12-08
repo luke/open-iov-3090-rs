@@ -425,6 +425,16 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		memset(&act, 0, sizeof(act));
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_write32(m->bar0_model, off, val, &act);
+		if (act.kind == VGPU_TRAP_BOOTER_LOADED) {
+			m->pending_gb202_cot = false;
+			WRITE_ONCE(m->pending_rmargs_gpa, act.arg_u64);
+		} else if (act.kind == VGPU_TRAP_GB202_COT_BOOT) {
+			m->pending_gb202_cot = true;
+			WRITE_ONCE(m->pending_rmargs_gpa, act.arg_u64);
+		} else if (act.kind == VGPU_TRAP_BOOTER_UNLOADED) {
+			m->pending_gb202_cot = false;
+			WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+		}
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 
 		switch (act.kind) {
@@ -434,23 +444,18 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		case VGPU_TRAP_BOOTER_LOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Load -> rmargs_gpa=0x%llx\n",
 				m->vm_id, act.arg_u64);
-			m->pending_gb202_cot = false;
-			m->pending_rmargs_gpa = act.arg_u64;
 			atomic_set(&m->gsp_kick, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_GB202_COT_BOOT:
 			pr_info("vgpu_rs[vm%u]: guest GB202 FSP-COT boot -> boot_params_gpa=0x%llx\n",
 				m->vm_id, act.arg_u64);
-			m->pending_gb202_cot = true;
-			m->pending_rmargs_gpa = act.arg_u64;
 			atomic_set(&m->gsp_kick, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			break;
 		case VGPU_TRAP_BOOTER_UNLOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Unload -> cold reset\n", m->vm_id);
 			reinit_completion(&m->reset_done);
-			m->pending_rmargs_gpa = 0;
 			atomic_set(&m->reset_pending, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			if (m->gsp_thread)
@@ -558,25 +563,22 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						if (ch->work_token && cur_rl != 0u)
 							continue;
 						/* On GB202 (per-runlist ChRAM), distinct runlists reuse the same
-						 * per-runlist ChID (e.g. ChID 1 on GR0 runlist 0 AND ChID 1 on
-						 * LCE4 runlist 13). Match ch->eng_type to req_runlist so an async
-						 * CE channel never steals GR0's runlist-0 doorbell or vice versa. */
+						 * per-runlist ChID. Restrict the fallback STRICTLY to:
+						 * 1. Guest-banked channels (`flags & 0x200000`, disjoint per-VM
+						 *    128-ChID bank on every runlist; NEVER firmware-assigned
+						 *    `!(flags & 0x200000)` channels, which require authoritative
+						 *    GSP-RM `GET_WORK_SUBMIT_TOKEN`), AND
+						 * 2. Strictly unique 1-to-1 engine->runlist mappings (reject all
+						 *    ambiguous multi-runlist classes such as COPY1..3/NVDEC/NVENC). */
 						if (is_v3) {
 							bool eng_match = false;
+							if (!(ch->flags & 0x200000u))
+								continue;
 							switch (ch->eng_type) {
-							case 0x00u: /* NULL (default GR) */
+							case 0x00u: /* NULL (default GR0) */
 							case 0x01u: /* GR0 */
 							case 0x09u: /* COPY0 / GRCE0 */
 								eng_match = (req_runlist == 0u);
-								break;
-							case 0x0au: /* COPY1 / GRCE1 */
-								eng_match = (req_runlist == 0u || req_runlist == 1u);
-								break;
-							case 0x0bu: /* COPY2 / GRCE2 */
-								eng_match = (req_runlist == 0u || req_runlist == 2u);
-								break;
-							case 0x0cu: /* COPY3 / GRCE3 */
-								eng_match = (req_runlist == 0u || req_runlist == 3u);
 								break;
 							case 0x0du: /* COPY4 / LCE4 */
 								eng_match = (req_runlist == 13u);
@@ -591,10 +593,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 								eng_match = (req_runlist == 16u);
 								break;
 							default:
-								if (ch->eng_type >= 0x13u && ch->eng_type <= 0x1au)
-									eng_match = (req_runlist >= 9u && req_runlist <= 12u);
-								else if (ch->eng_type >= 0x1bu && ch->eng_type <= 0x1du)
-									eng_match = (req_runlist >= 6u && req_runlist <= 8u);
+								eng_match = false;
 								break;
 							}
 							if (!eng_match)
@@ -614,7 +613,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						gchid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
 						if ((ch->flags & 0x200000u) && req_chid < 128u && gchid == req_chid)
 							matched_gchid = true;
-						else if (!(ch->flags & 0x200000u) && ch->cid == req_chid)
+						else if (!is_v3 && !(ch->flags & 0x200000u) && ch->cid == req_chid)
 							matched_cid = true;
 						if (matched_gchid || matched_cid) {
 							u32 host_chid = matched_gchid ? (req_chid + vm_chid_off) : ch->cid;

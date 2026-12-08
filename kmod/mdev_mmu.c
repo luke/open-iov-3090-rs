@@ -261,8 +261,9 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 			}
 		}
 		if (any_multi) {
+			u8 max_dir_lvl = mdev_is_v3(m) ? 3u : 2u;
 			list_for_each_entry(node, &m->pt_list, lnode) {
-				if ((node->level & 0x7fu) <= 2u)
+				if ((node->level & 0x7fu) <= max_dir_lvl)
 					node->child_dirty = true;
 			}
 		}
@@ -816,8 +817,10 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 		/* Release temporary snapshot ref: on success root node holds refcnt>=1
 		 * continuously; on failure before node creation refcnt drops to 0. */
 		mdev_meta_pin_release(m, pdb_pa);
-		if (mrc != VGPU_OK || !out_mres->ok)
+		if (mrc != VGPU_OK || !out_mres->ok) {
+			mdev_mark_pt_full_resync(m);
 			return -ENOMEM;
+		}
 		return 0;
 	}
 
@@ -827,8 +830,10 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 	if (mdev_apply_ce_pre_overlays_locked(m, pdb_pa, g_pd3, root_u64s))
 		atomic_set(&m->pt_vram_dirty, 1);
 	mrc = mdev_run_vas_mirror_locked(m, pdb_pa, false, g_pd3, out_mres);
-	if (mrc != VGPU_OK || !out_mres->ok)
+	if (mrc != VGPU_OK || !out_mres->ok) {
+		mdev_mark_pt_full_resync(m);
 		return -ENOMEM;
+	}
 	return 0;
 }
 
@@ -1154,6 +1159,11 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	any_changed = m->pt_any_changed;
 	if (any_changed)
 		m->mmu_flush_pending = true;
+	/* If any VAS mirror failed (e.g. synthetic PT allocation failure after
+	 * clearing a node's dirty flag), force a full resync and re-arm
+	 * pt_vram_dirty so a subsequent doorbell cannot take the clean fast path. */
+	if (ret != 0)
+		mdev_mark_pt_full_resync(m);
 	atomic64_inc(&m->prof_vas_slow);
 	atomic64_add(ktime_get_ns() - vas_t0, &m->prof_vas_slow_ns);
 	}
@@ -2230,8 +2240,9 @@ static void mdev_mark_bar1_mapped_pts_dirty_locked(struct vgpu_rs_mdev *m)
 		}
 	}
 	if (any_multi) {
+		u8 max_dir_lvl = mdev_is_v3(m) ? 3u : 2u;
 		list_for_each_entry(node, &m->pt_list, lnode) {
-			if ((node->level & 0x7fu) <= 2u)
+			if ((node->level & 0x7fu) <= max_dir_lvl)
 				node->child_dirty = true;
 		}
 	}

@@ -184,7 +184,9 @@ struct vgpu_rs_mdev {
 	struct task_struct *gsp_thread;
 	wait_queue_head_t gsp_wq;
 	atomic_t gsp_kick;
-	atomic_t reset_pending;
+	u64 reset_req_gen;
+	u64 reset_done_gen;
+	wait_queue_head_t reset_wq;
 	u64 pending_rmargs_gpa;
 	bool pending_gb202_cot;
 	bool queue_linked;
@@ -288,7 +290,6 @@ struct vgpu_rs_mdev {
 	bool in_mdev_list;
 	u32 *ce_orig_scratch; /* reusable under chan_lock; avoids alloc on clean PBs (Astra R4) */
 	size_t ce_orig_scratch_dw;
-	struct completion reset_done;
 	u64 rpc_count;
 	u8 *rpc_req_buf;
 	u8 *rpc_tx_host_buf;

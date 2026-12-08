@@ -2540,13 +2540,36 @@ int vgpu_rs_gsp_thread(void *data)
 
 	pr_info("vgpu_rs[vm%u]: GSP proxy kthread started\n", m->vm_id);
 	while (!kthread_should_stop()) {
-		if (atomic_xchg(&m->reset_pending, 0)) {
+		unsigned long bflags;
+		bool do_reset = false;
+		u64 reset_target = 0ULL;
+		u64 boot_gpa = 0ULL;
+		bool boot_is_cot = false;
+
+		/* Claim reset or boot under ONE bar0_lock critical section with strict
+		 * reset priority so a post-reset boot is never linked before its reset. */
+		spin_lock_irqsave(&m->bar0_lock, bflags);
+		if (m->reset_req_gen > m->reset_done_gen) {
+			do_reset = true;
+			reset_target = m->reset_req_gen;
+		} else if (m->pending_rmargs_gpa && atomic_read(&m->open_count) > 0) {
+			boot_gpa = m->pending_rmargs_gpa;
+			boot_is_cot = m->pending_gb202_cot;
+			WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+			m->pending_gb202_cot = false;
+		}
+		spin_unlock_irqrestore(&m->bar0_lock, bflags);
+
+		if (do_reset) {
 			/* Propagate drain failure: if quiesce/drain timed out or quarantined,
 			 * do NOT revoke BAR1 or clear TSG/queue state while an admitted op
 			 * may still be active. Keep admission CLOSED until all BAR1/TSG/queue
 			 * cleanup finishes, then reopen (Astra R6/R7 #4). */
 			if (!mdev_quiesce_and_unpin(m, false)) {
-				complete_all(&m->reset_done);
+				spin_lock_irqsave(&m->bar0_lock, bflags);
+				WRITE_ONCE(m->reset_done_gen, reset_target);
+				spin_unlock_irqrestore(&m->bar0_lock, bflags);
+				wake_up_all(&m->reset_wq);
 				continue;
 			}
 			m->emul_golden_hc = 0;
@@ -2580,40 +2603,32 @@ int vgpu_rs_gsp_thread(void *data)
 				m->q_pte_count = 0;
 				if (rev_ok)
 					(void)mdev_restart_admission_after_reset(m);
-				complete_all(&m->reset_done);
+				spin_lock_irqsave(&m->bar0_lock, bflags);
+				WRITE_ONCE(m->reset_done_gen, reset_target);
+				spin_unlock_irqrestore(&m->bar0_lock, bflags);
+				wake_up_all(&m->reset_wq);
 			}
+			continue;
 		}
 
-		if (READ_ONCE(m->pending_rmargs_gpa) && atomic_read(&m->open_count) > 0) {
-			unsigned long bflags;
-			bool is_cot;
-			u64 gpa;
-
-			spin_lock_irqsave(&m->bar0_lock, bflags);
-			gpa = m->pending_rmargs_gpa;
-			is_cot = m->pending_gb202_cot;
-			WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
-			m->pending_gb202_cot = false;
-			spin_unlock_irqrestore(&m->bar0_lock, bflags);
-			if (gpa) {
-				if (READ_ONCE(m->queue_linked)) {
-					/* Guest reloaded driver without an explicit Booter Unload;
-					 * run full checked quiesce/drain/unpin, keep admission closed
-					 * across queue teardown, clear TSGs, and abort on failure (Astra R7 #4). */
-					if (!mdev_quiesce_and_unpin(m, false))
-						continue;
-					mutex_lock(&m->chan_lock);
-					memset(m->tsgs, 0, sizeof(m->tsgs));
-					mutex_unlock(&m->chan_lock);
-					WRITE_ONCE(m->queue_linked, false);
-					kfree(m->q_ptes);
-					m->q_ptes = NULL;
-					m->q_pte_count = 0;
-					mdev_restart_admission_after_reset(m);
-				}
-				if (mdev_rpc_dispatch_allowed(m))
-					guest_parse_and_link_queues(m, gpa, is_cot);
+		if (boot_gpa) {
+			if (READ_ONCE(m->queue_linked)) {
+				/* Guest reloaded driver without an explicit Booter Unload;
+				 * run full checked quiesce/drain/unpin, keep admission closed
+				 * across queue teardown, clear TSGs, and abort on failure (Astra R7 #4). */
+				if (!mdev_quiesce_and_unpin(m, false))
+					continue;
+				mutex_lock(&m->chan_lock);
+				memset(m->tsgs, 0, sizeof(m->tsgs));
+				mutex_unlock(&m->chan_lock);
+				WRITE_ONCE(m->queue_linked, false);
+				kfree(m->q_ptes);
+				m->q_ptes = NULL;
+				m->q_pte_count = 0;
+				mdev_restart_admission_after_reset(m);
 			}
+			if (mdev_rpc_dispatch_allowed(m))
+				guest_parse_and_link_queues(m, boot_gpa, boot_is_cot);
 		}
 
 		if (READ_ONCE(m->queue_linked) && mdev_rpc_dispatch_allowed(m)) {
@@ -2626,7 +2641,7 @@ int vgpu_rs_gsp_thread(void *data)
 			m->gsp_wq,
 			kthread_should_stop() ||
 			atomic_xchg(&m->gsp_kick, 0) ||
-			atomic_read(&m->reset_pending) ||
+			READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen) ||
 			READ_ONCE(m->pending_rmargs_gpa) != 0,
 			msecs_to_jiffies(1));
 	}

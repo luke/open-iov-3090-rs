@@ -901,15 +901,16 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		mutex_unlock(&m->chan_lock);
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_reset(m->bar0_model);
+		m->pending_gb202_cot = false;
+		WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+		WRITE_ONCE(m->reset_done_gen, m->reset_req_gen);
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		WRITE_ONCE(m->queue_linked, false);
-		m->pending_rmargs_gpa = 0;
 		m->emul_golden_hc = 0;
 		m->emul_golden_ho = 0;
 		m->split_rem = 0;
 		m->xp_cya1_init = false;
 		atomic_set(&m->doorbell_seen, 0);
-		atomic_set(&m->reset_pending, 0);
 		spin_lock_irqsave(&m->bar_root_lock, flags);
 		m->bar1_revoked = false;
 		m->bar1_pd3e = 0;
@@ -1820,23 +1821,28 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 	}
 	if (cmd == VFIO_DEVICE_RESET) {
 		unsigned long flags;
-		reinit_completion(&m->reset_done);
+		u64 reset_gen;
+
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_reset(m->bar0_model);
 		m->pending_gb202_cot = false;
 		WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
-		atomic_set(&m->reset_pending, 1);
+		reset_gen = m->reset_req_gen + 1ULL;
+		WRITE_ONCE(m->reset_req_gen, reset_gen);
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		wake_up_interruptible(&m->gsp_wq);
-		/* Complete reset synchronously with timeout exceeding the 5 s quiesce
-		 * drain window, and always prioritize quarantined -EIO over -ETIMEDOUT
-		 * (Astra #13, R3 #4, R6 #4). */
+		/* Complete reset synchronously waiting strictly for THIS request's
+		 * generation (never satisfied by an earlier in-flight reset), with
+		 * timeout exceeding the 5 s quiesce drain window, and always prioritize
+		 * quarantined -EIO over -ETIMEDOUT (Astra #13, R3 #4, R6 #4). */
 		{
 			bool timed_out = false;
 			bool reset_ok;
 
 			if (m->gsp_thread) {
-				if (!wait_for_completion_timeout(&m->reset_done, msecs_to_jiffies(7000)))
+				if (!wait_event_timeout(m->reset_wq,
+							READ_ONCE(m->reset_done_gen) >= reset_gen,
+							msecs_to_jiffies(7000)))
 					timed_out = true;
 			}
 			mutex_lock(&m->chan_lock);
@@ -2571,7 +2577,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);
 	mutex_init(&m->map_lock);
-	init_completion(&m->reset_done);
+	init_waitqueue_head(&m->reset_wq);
+	m->reset_req_gen = 0ULL;
+	m->reset_done_gen = 0ULL;
 	INIT_LIST_HEAD(&m->pin_list);
 	INIT_LIST_HEAD(&m->run_list);
 	INIT_LIST_HEAD(&m->contig_list);
@@ -2609,7 +2617,6 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	atomic_set(&m->drain_readers, 0);
 	atomic_set(&m->open_count, 0);
 	atomic_set(&m->gsp_kick, 0);
-	atomic_set(&m->reset_pending, 0);
 
 	m->bar0_model = kvzalloc(vgpu_guest_bar0_storage_size(), GFP_KERNEL);
 	m->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);

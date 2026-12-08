@@ -421,6 +421,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		struct vgpu_guest_trap_action act;
 		unsigned long flags;
 		u32 val = get_unaligned_le32(src);
+		u64 reset_gen = 0ULL;
 
 		memset(&act, 0, sizeof(act));
 		spin_lock_irqsave(&m->bar0_lock, flags);
@@ -434,6 +435,8 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		} else if (act.kind == VGPU_TRAP_BOOTER_UNLOADED) {
 			m->pending_gb202_cot = false;
 			WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
+			reset_gen = m->reset_req_gen + 1ULL;
+			WRITE_ONCE(m->reset_req_gen, reset_gen);
 		}
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 
@@ -455,11 +458,11 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			break;
 		case VGPU_TRAP_BOOTER_UNLOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Unload -> cold reset\n", m->vm_id);
-			reinit_completion(&m->reset_done);
-			atomic_set(&m->reset_pending, 1);
 			wake_up_interruptible(&m->gsp_wq);
 			if (m->gsp_thread)
-				(void)wait_for_completion_timeout(&m->reset_done, msecs_to_jiffies(5000));
+				(void)wait_event_timeout(m->reset_wq,
+							 READ_ONCE(m->reset_done_gen) >= reset_gen,
+							 msecs_to_jiffies(5000));
 			break;
 		case VGPU_TRAP_GSP_QUEUE_KICK:
 			atomic_set(&m->gsp_kick, 1);

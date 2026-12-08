@@ -904,6 +904,8 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		m->pending_gb202_cot = false;
 		WRITE_ONCE(m->pending_rmargs_gpa, 0ULL);
 		WRITE_ONCE(m->reset_done_gen, m->reset_req_gen);
+		WRITE_ONCE(m->reset_ok_gen, m->reset_req_gen);
+		m->reset_quarantined = false;
 		spin_unlock_irqrestore(&m->bar0_lock, flags);
 		WRITE_ONCE(m->queue_linked, false);
 		m->emul_golden_hc = 0;
@@ -1837,7 +1839,8 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 		 * quarantined -EIO over -ETIMEDOUT (Astra #13, R3 #4, R6 #4). */
 		{
 			bool timed_out = false;
-			bool reset_ok;
+			u64 done_gen, ok_gen;
+			bool quarantined;
 
 			if (m->gsp_thread) {
 				if (!wait_event_timeout(m->reset_wq,
@@ -1845,11 +1848,21 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 							msecs_to_jiffies(7000)))
 					timed_out = true;
 			}
+			spin_lock_irqsave(&m->bar0_lock, flags);
+			done_gen = m->reset_done_gen;
+			ok_gen = m->reset_ok_gen;
+			quarantined = m->reset_quarantined;
+			spin_unlock_irqrestore(&m->bar0_lock, flags);
+			if (done_gen >= reset_gen)
+				return (ok_gen >= reset_gen) ? 0 : -EIO;
+			if (quarantined)
+				return -EIO;
 			mutex_lock(&m->chan_lock);
-			reset_ok = !m->teardown_quarantined &&
-				   (!m->rel_fsm || vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_ACTIVE);
+			quarantined = m->teardown_quarantined ||
+				      (m->rel_fsm &&
+				       vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_QUARANTINED);
 			mutex_unlock(&m->chan_lock);
-			if (!reset_ok)
+			if (quarantined)
 				return -EIO;
 			return timed_out ? -ETIMEDOUT : 0;
 		}
@@ -2580,6 +2593,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	init_waitqueue_head(&m->reset_wq);
 	m->reset_req_gen = 0ULL;
 	m->reset_done_gen = 0ULL;
+	m->reset_ok_gen = 0ULL;
+	m->reset_quarantined = false;
 	INIT_LIST_HEAD(&m->pin_list);
 	INIT_LIST_HEAD(&m->run_list);
 	INIT_LIST_HEAD(&m->contig_list);

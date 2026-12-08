@@ -2144,18 +2144,23 @@ static int32_t mdev_rpc_set_pd_prep_cb(void *vctx, uint32_t hc, uint32_t hvas,
 	}
 	m->pt_any_changed = false;
 	if (mdev_mirror_pd3_root(m, gpa, pdb_sys != 0u, &mirror_dma, &vid_cnt, &sys_cnt)) {
+		if (m->pt_any_changed)
+			m->mmu_flush_pending = true;
 		mutex_unlock(&m->chan_lock);
 		pr_warn("vgpu_rs[vm%u]: SET_PAGE_DIR mirror failed gpa=0x%llx sys=%u\n",
 			m->vm_id, gpa, pdb_sys);
 		return -EIO;
 	}
-	if (m->pt_any_changed && mdev_flush_phys_mmu(m->parent) != 0) {
-		m->mmu_flush_pending = true;
-		m->teardown_quarantined = true;
-		mutex_unlock(&m->chan_lock);
-		pr_err("vgpu_rs[vm%u]: SET_PAGE_DIR MMU flush failed — rejecting publication\n",
-		       m->vm_id);
-		return -EIO;
+	if (m->pt_any_changed || m->mmu_flush_pending) {
+		if (mdev_flush_phys_mmu(m->parent) != 0) {
+			m->mmu_flush_pending = true;
+			m->teardown_quarantined = true;
+			mutex_unlock(&m->chan_lock);
+			pr_err("vgpu_rs[vm%u]: SET_PAGE_DIR MMU flush failed — rejecting publication\n",
+			       m->vm_id);
+			return -EIO;
+		}
+		m->mmu_flush_pending = false;
 	}
 	mutex_unlock(&m->chan_lock);
 	*out_slot = slot_idx;
@@ -2567,6 +2572,7 @@ int vgpu_rs_gsp_thread(void *data)
 			 * cleanup finishes, then reopen (Astra R6/R7 #4). */
 			if (!mdev_quiesce_and_unpin(m, false)) {
 				spin_lock_irqsave(&m->bar0_lock, bflags);
+				m->reset_quarantined = true;
 				WRITE_ONCE(m->reset_done_gen, reset_target);
 				spin_unlock_irqrestore(&m->bar0_lock, bflags);
 				wake_up_all(&m->reset_wq);
@@ -2580,6 +2586,7 @@ int vgpu_rs_gsp_thread(void *data)
 			{
 				unsigned long rflags;
 				bool rev_ok;
+				bool reset_ok = false;
 
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_revoked = true;
@@ -2597,13 +2604,18 @@ int vgpu_rs_gsp_thread(void *data)
 					m->teardown_quarantined = true;
 				}
 				mutex_unlock(&m->chan_lock);
+
 				WRITE_ONCE(m->queue_linked, false);
 				kfree(m->q_ptes);
 				m->q_ptes = NULL;
 				m->q_pte_count = 0;
 				if (rev_ok)
-					(void)mdev_restart_admission_after_reset(m);
+					reset_ok = mdev_restart_admission_after_reset(m);
 				spin_lock_irqsave(&m->bar0_lock, bflags);
+				if (reset_ok && !m->reset_quarantined)
+					WRITE_ONCE(m->reset_ok_gen, reset_target);
+				else
+					m->reset_quarantined = true;
 				WRITE_ONCE(m->reset_done_gen, reset_target);
 				spin_unlock_irqrestore(&m->bar0_lock, bflags);
 				wake_up_all(&m->reset_wq);

@@ -220,6 +220,19 @@ bool mdev_propagate_child_dirty(struct vgpu_pt_node *node)
 	return saw_multi;
 }
 
+/* Immediately invalidate all cached PT/PD nodes under pt_lock. */
+static void mdev_invalidate_all_pt_nodes_locked(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_pt_node *node;
+
+	lockdep_assert_held(&m->pt_lock);
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		node->dirty = true;
+		node->child_dirty = true;
+		node->hash_valid = false;
+	}
+}
+
 /* Drain recorded dirty VRAM PT pages into per-node dirty flags (caller holds pt_lock). */
 static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 {
@@ -240,11 +253,7 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 
 	if (full) {
 		atomic64_inc(&m->prof_full_resync);
-		list_for_each_entry(node, &m->pt_list, lnode) {
-			node->dirty = true;
-			node->child_dirty = true;
-			node->hash_valid = false;
-		}
+		mdev_invalidate_all_pt_nodes_locked(m);
 		return;
 	}
 	{
@@ -818,6 +827,7 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 		 * continuously; on failure before node creation refcnt drops to 0. */
 		mdev_meta_pin_release(m, pdb_pa);
 		if (mrc != VGPU_OK || !out_mres->ok) {
+			mdev_invalidate_all_pt_nodes_locked(m);
 			mdev_mark_pt_full_resync(m);
 			return -ENOMEM;
 		}
@@ -831,6 +841,7 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 		atomic_set(&m->pt_vram_dirty, 1);
 	mrc = mdev_run_vas_mirror_locked(m, pdb_pa, false, g_pd3, out_mres);
 	if (mrc != VGPU_OK || !out_mres->ok) {
+		mdev_invalidate_all_pt_nodes_locked(m);
 		mdev_mark_pt_full_resync(m);
 		return -ENOMEM;
 	}
@@ -1028,6 +1039,7 @@ int mdev_mirror_pd3_root(struct vgpu_rs_mdev *m, u64 gpa, bool pdb_sys,
 	int snap_rc;
 
 	mutex_lock(&m->pt_lock);
+	mdev_drain_dirty_pt_pages(m);
 	snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, gpa, pdb_sys, &mres);
 	if (snap_rc != 0) {
 		mutex_unlock(&m->pt_lock);

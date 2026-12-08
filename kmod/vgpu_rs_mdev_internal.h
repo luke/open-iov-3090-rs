@@ -186,6 +186,8 @@ struct vgpu_rs_mdev {
 	atomic_t gsp_kick;
 	u64 reset_req_gen;
 	u64 reset_done_gen;
+	u64 reset_ok_gen;
+	bool reset_quarantined;
 	wait_queue_head_t reset_wq;
 	u64 pending_rmargs_gpa;
 	bool pending_gb202_cot;

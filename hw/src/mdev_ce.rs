@@ -1,0 +1,1454 @@
+//! Safe, `#![no_std]`, `#![forbid(unsafe_code)]` Copy Engine pushbuffer
+//! scanner, physical SRC/DST validator & relocator, whole-batch pre-copy
+//! coordinator, and DST_VIRT bloom/miss tracker (Phase 4).
+//!
+//! All pure security decisions delegate to Verus-verified primitives in
+//! `vgpu_core::ce_precopy`:
+//! - [`decode_pb_header`] for GA102 PBDMA header decoding (12-bit method addr)
+//! - [`ce_launch_spans`] for overflow-checked 2D / REMAP span computation
+//! - [`ce_plan_phys_vid`] for VRAM slice containment + Astra C1 `inst_base`
+//!   exclusion
+//! - [`precopy_remap_fill_kind`] + [`PreCopyRangeLog`] for whole-batch
+//!   disjointness across BOTH sysmem/VA copies and REMAP constant fills
+//!   (closing Astra Finding #2).
+//!
+//! Panic-never: zero direct slice indexing (`[]`); all accesses use `.get()` /
+//! `.get_mut()` and checked arithmetic.
+
+#![allow(
+    missing_docs,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::struct_excessive_bools,
+    clippy::verbose_bit_mask
+)]
+
+use vgpu_core::ce_precopy::{
+    PbHeader, PreCopyRangeLog, ce_launch_spans, ce_plan_phys_vid, decode_pb_header, is_ce_class,
+    precopy_remap_fill_kind,
+};
+use vgpu_core::types::VramSlice;
+
+/// Maximum dirty PT pages recorded per GPFIFO batch (matches `m->ce_batch_dirty_pages`).
+pub const CE_BATCH_MAX_DIRTY_PAGES: usize = 256;
+
+/// Maximum miss 2 MiB VA slots recorded per GPFIFO batch (matches `m->ce_batch_miss_vas`).
+pub const CE_BATCH_MAX_MISS_VAS: usize = 64;
+
+/// Maximum channel `inst_base` entries checked for Astra C1 exclusion.
+pub const CE_MAX_CHAN_INSTS: usize = 128;
+
+/// Bloom filter hit flags returned by [`CeScanOps::test_bloom`].
+pub const CE_BLOOM_PT: u32 = 1 << 0;
+pub const CE_BLOOM_BAR: u32 = 1 << 1;
+
+/// Failure reason codes for diagnostics when `ce_scan_pb_v1` rejects a PB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum CeFailReason {
+    None = 0,
+    InvalidHeader = 1,
+    TruncatedPb = 2,
+    ImmdAddrBlocked = 3,
+    ImmdPhysLaunchBlocked = 4,
+    SetObjectNonCeChan = 5,
+    StrideOverflow = 6,
+    PhysSrcBlocked = 7,
+    PhysDstBlocked = 8,
+    WalkFailed = 9,
+}
+
+/// Tri-state channel VA walk outcome so the CE scanner distinguishes confirmed
+/// absent mappings (`-ENOENT`) from transient retry (`-EAGAIN`) or table-read
+/// I/O errors (`-EIO`) instead of collapsing errors into VA-miss handling (Astra R5 #3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CeWalkResult {
+    Found(u64, bool),
+    Absent,
+    Error,
+}
+
+/// Persistent CE channel register state mirrored across GPFIFO submissions
+/// (committed back to `struct vgpu_guest_chan` ONLY when the entire batch passes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CeChanRegs {
+    pub carry_non_ce_skip: u32,
+    pub subch_mask: u8,
+    pub src_pm: u32,
+    pub dst_pm: u32,
+    pub in_hi: u32,
+    pub in_lo: u32,
+    pub out_hi: u32,
+    pub out_lo: u32,
+    pub pitch_in: u32,
+    pub pitch_out: u32,
+    pub line_len: u32,
+    pub line_cnt: u32,
+    pub remap_ca: u32,
+    pub remap_cb: u32,
+    pub remap_comp: u32,
+    pub ce_sem_hi: u32,
+    pub ce_sem_lo: u32,
+    pub ce_sem_pay: u32,
+    pub host_sem_hi: u32,
+    pub host_sem_lo: u32,
+    pub host_sem_pay: u32,
+    pub host_sem_hi2: u32,
+    pub host_sem_lo2: u32,
+    pub host_sem_pay2: u32,
+}
+
+/// Mutable per-GPFIFO-batch state shared across all pushbuffers in one doorbell
+/// validation pass.
+#[derive(Debug, Clone, Copy)]
+pub struct CeBatchState {
+    pub regs: CeChanRegs,
+    pub is_ce_chan: bool,
+    pub fence_pending: bool,
+    pub slice: VramSlice,
+    pub insts: [u64; CE_MAX_CHAN_INSTS],
+    pub inst_cnt: usize,
+
+    pub precopy_log: PreCopyRangeLog,
+
+    pub batch_sem_valid: bool,
+    pub batch_sem_va: u64,
+    pub batch_sem_val: u32,
+    pub batch_unsat_acq: bool,
+    pub unsat_sva: u64,
+    pub unsat_want: u32,
+
+    pub batch_pre_copied: bool,
+    pub batch_unapplied_pt: bool,
+    pub batch_touched_pt: bool,
+    pub batch_did_phys: bool,
+    pub batch_dirty_bar: bool,
+    pub batch_dirty_full: bool,
+
+    pub dirty_cnt: usize,
+    pub dirty_pages: [u64; CE_BATCH_MAX_DIRTY_PAGES],
+    pub miss_va_cnt: usize,
+    pub miss_vas: [u64; CE_BATCH_MAX_MISS_VAS],
+
+    pub fail_reason: CeFailReason,
+    pub fail_word0: u64,
+    pub fail_word1: u64,
+}
+
+impl CeBatchState {
+    /// Create a fresh batch state from a channel's committed registers and slice.
+    #[must_use]
+    pub fn new(
+        regs: CeChanRegs,
+        is_ce_chan: bool,
+        fence_pending: bool,
+        slice: VramSlice,
+        insts: [u64; CE_MAX_CHAN_INSTS],
+        inst_cnt: usize,
+    ) -> Self {
+        let mut r = regs;
+        if r.line_cnt == 0 {
+            r.line_cnt = 1;
+        }
+        let ic = if inst_cnt <= CE_MAX_CHAN_INSTS {
+            inst_cnt
+        } else {
+            CE_MAX_CHAN_INSTS
+        };
+        Self {
+            regs: r,
+            is_ce_chan,
+            fence_pending,
+            slice,
+            insts,
+            inst_cnt: ic,
+            precopy_log: PreCopyRangeLog::new(),
+            batch_sem_valid: false,
+            batch_sem_va: 0,
+            batch_sem_val: 0,
+            batch_unsat_acq: false,
+            unsat_sva: 0,
+            unsat_want: 0,
+            batch_pre_copied: false,
+            batch_unapplied_pt: false,
+            batch_touched_pt: false,
+            batch_did_phys: false,
+            batch_dirty_bar: false,
+            batch_dirty_full: false,
+            dirty_cnt: 0,
+            dirty_pages: [0; CE_BATCH_MAX_DIRTY_PAGES],
+            miss_va_cnt: 0,
+            miss_vas: [0; CE_BATCH_MAX_MISS_VAS],
+            fail_reason: CeFailReason::None,
+            fail_word0: 0,
+            fail_word1: 0,
+        }
+    }
+
+    fn record_dirty_page(&mut self, pg: u64) {
+        if let Some(slot) = self.dirty_pages.get_mut(self.dirty_cnt) {
+            *slot = pg;
+            self.dirty_cnt = self.dirty_cnt.saturating_add(1);
+        } else {
+            self.batch_dirty_full = true;
+        }
+    }
+
+    fn record_miss_va(&mut self, sv: u64) -> bool {
+        if let Some(slot) = self.miss_vas.get_mut(self.miss_va_cnt) {
+            *slot = sv;
+            self.miss_va_cnt = self.miss_va_cnt.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn fail(&mut self, reason: CeFailReason, w0: u64, w1: u64) -> bool {
+        self.fail_reason = reason;
+        self.fail_word0 = w0;
+        self.fail_word1 = w1;
+        false
+    }
+}
+
+/// Result of scanning one pushbuffer segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CePbScanResult {
+    pub ok: bool,
+    pub dirty: bool,
+}
+
+/// Host kernel I/O callbacks supplied by `vgpu_rs_mdev.c`.
+pub trait CeScanOps {
+    /// Pin guest sysmem GPA `gpa` and return host DMA address (with page offset).
+    fn pin_gpa(&mut self, gpa: u64) -> Option<u64>;
+
+    /// Check/wait for a host semaphore ACQUIRE at guest VA `sva` reaching `want`.
+    fn wait_acquire_sem(&mut self, sva: u64, want: u32) -> bool;
+
+    /// Walk current channel GMMU for `va`, distinguishing absent (`-ENOENT`) from walk error.
+    fn walk_chan_va(&mut self, va: u64) -> CeWalkResult;
+
+    /// Test `pt_page_bloom` (`CE_BLOOM_PT`) and `bar_pt_bloom | bar1_pt_bloom`
+    /// (`CE_BLOOM_BAR`) for guest VRAM physical address `gpa`.
+    fn test_bloom(&mut self, gpa: u64) -> u32;
+
+    /// Return `true` iff host VRAM `[h_pa, h_pa + len)` is currently all zeroes.
+    fn is_host_vram_zero(&mut self, h_pa: u64, len: usize) -> bool;
+
+    /// Stage a sysmem-GPA copy pre-copy (`g_src_pa -> h_pa`, `len` bytes).
+    /// Implementations must validate `precopy_entries_all_valid` on the read
+    /// bytes and only enqueue & return `true` if ALL 8-byte words are valid.
+    fn stage_precopy_sys(&mut self, g_src_pa: u64, h_pa: u64, len: usize) -> bool;
+
+    /// Stage a guest-VA copy pre-copy (`src_va -> h_pa`, `len` bytes).
+    /// Implementations must validate `precopy_entries_all_valid` on the read
+    /// bytes and only enqueue & return `true` if ALL 8-byte words are valid.
+    fn stage_precopy_va(&mut self, src_va: u64, h_pa: u64, len: usize) -> bool;
+
+    /// Stage a REMAP constant-fill pre-copy (`kind`: 1 = 4-byte `ca`, 2 = 8-byte `ca,cb`).
+    fn stage_precopy_fill(
+        &mut self,
+        kind: u8,
+        ca: u32,
+        cb: u32,
+        h_pa: u64,
+        len: usize,
+    ) -> bool;
+}
+
+/// Pin a contiguous guest sysmem range `[g_pa, g_pa + span)`, requiring every
+/// 4 KiB page to pin contiguously in host DMA space.
+fn pin_contiguous_sys<O: CeScanOps>(ops: &mut O, g_pa: u64, span: u64) -> Option<u64> {
+    let end = g_pa.checked_add(span)?;
+    let last_byte = end.checked_sub(1)?;
+    let h_pa = ops.pin_gpa(g_pa)?;
+    let first_pg = g_pa & !0xfffu64;
+    let last_pg = last_byte & !0xfffu64;
+    let h_base_pg = h_pa & !0xfffu64;
+
+    let mut off: u64 = 0x1000;
+    while first_pg <= last_pg && off <= last_pg.saturating_sub(first_pg) {
+        let gp = first_pg.checked_add(off)?;
+        let hp = ops.pin_gpa(gp)?;
+        let expected = h_base_pg.checked_add(off)?;
+        if hp != expected {
+            return None;
+        }
+        off = match off.checked_add(0x1000) {
+            Some(n) => n,
+            None => break,
+        };
+    }
+    Some(h_pa)
+}
+
+fn record_2m_miss_slots(st: &mut CeBatchState, dst_va: u64, dst_span: u64, mark_full_on_ovf: bool) {
+    let Some(end) = dst_va.checked_add(dst_span) else {
+        st.batch_dirty_full = true;
+        return;
+    };
+    let Some(last) = end.checked_sub(1) else {
+        return;
+    };
+    let slot_lo = dst_va & !0x1f_ffffu64;
+    let slot_hi = last & !0x1f_ffffu64;
+    let mut sv = slot_lo;
+    while sv <= slot_hi {
+        if !st.record_miss_va(sv) && mark_full_on_ovf {
+            st.batch_dirty_full = true;
+        }
+        if sv > slot_hi.saturating_sub(0x20_0000u64) {
+            break;
+        }
+        sv = sv.saturating_add(0x20_0000u64);
+    }
+}
+
+fn handle_immd_virt_launch<O: CeScanOps>(st: &mut CeBatchState, ops: &mut O, val: u32) -> bool {
+    let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
+    let dspan = match ce_launch_spans(
+        val,
+        st.regs.line_len,
+        st.regs.line_cnt,
+        st.regs.pitch_in,
+        st.regs.pitch_out,
+        st.regs.remap_comp,
+    ) {
+        Some((_, d)) => d,
+        None => u64::MAX,
+    };
+    if dst_va != 0 && dspan <= 0x1_0000u64 {
+        let Some(end) = dst_va.checked_add(dspan) else {
+            st.precopy_log.mark_barrier();
+            st.batch_dirty_full = true;
+            st.batch_sem_valid = false;
+            st.batch_touched_pt = true;
+            st.batch_unapplied_pt = true;
+            return true;
+        };
+        let vp0 = dst_va & !0xfffu64;
+        let ve = end.saturating_sub(1) & !0xfffu64;
+        let mut vp = vp0;
+        while vp <= ve {
+            match ops.walk_chan_va(vp) {
+                CeWalkResult::Found(phys_pa, dst_sys) => {
+                    if !dst_sys {
+                        let b = ops.test_bloom(phys_pa);
+                        if (b & CE_BLOOM_PT) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.record_dirty_page(phys_pa & !0xfffu64);
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
+                        if (b & CE_BLOOM_BAR) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.batch_dirty_bar = true;
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
+                    }
+                }
+                CeWalkResult::Absent => {
+                    st.precopy_log.mark_barrier();
+                    st.batch_dirty_full = true;
+                    st.batch_sem_valid = false;
+                    st.batch_touched_pt = true;
+                    st.batch_unapplied_pt = true;
+                    break;
+                }
+                CeWalkResult::Error => {
+                    return st.fail(CeFailReason::WalkFailed, vp, dspan);
+                }
+            }
+            if vp > ve.saturating_sub(0x1000u64) {
+                break;
+            }
+            vp = vp.saturating_add(0x1000u64);
+        }
+    } else if dst_va != 0 {
+        st.precopy_log.mark_barrier();
+        st.batch_dirty_full = true;
+        st.batch_sem_valid = false;
+        st.batch_touched_pt = true;
+        st.batch_unapplied_pt = true;
+    }
+    true
+}
+
+fn handle_run_virt_launch<O: CeScanOps>(
+    st: &mut CeBatchState,
+    ops: &mut O,
+    dst_span: u64,
+) -> bool {
+    let dst_va = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
+    if dst_va == 0 {
+        return true;
+    }
+    if dst_span <= 0x1_0000u64 {
+        let Some(end) = dst_va.checked_add(dst_span) else {
+            st.precopy_log.mark_barrier();
+            record_2m_miss_slots(st, dst_va, dst_span, true);
+            st.batch_pre_copied = true;
+            return true;
+        };
+        let va_end = end.saturating_sub(1) & !0xfffu64;
+        let mut va_pg = dst_va & !0xfffu64;
+        while va_pg <= va_end {
+            match ops.walk_chan_va(va_pg) {
+                CeWalkResult::Found(phys_pa, dst_sys) => {
+                    if !dst_sys {
+                        // Record EVERY resolved VRAM virtual destination page (even outside the
+                        // current PT bloom!) so no later pre-copy in the same batch can leapfrog
+                        // it (Astra Round-2 #8).
+                        if phys_pa < st.slice.size
+                            && let Some(h_pa) = st.slice.base.checked_add(phys_pa & !0xfffu64)
+                        {
+                            st.precopy_log.record_deferred(h_pa, 0x1000u64);
+                        } else {
+                            st.precopy_log.mark_barrier();
+                        }
+                        let b = ops.test_bloom(phys_pa);
+                        if (b & CE_BLOOM_PT) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.record_dirty_page(phys_pa & !0xfffu64);
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
+                        if (b & CE_BLOOM_BAR) != 0 {
+                            st.precopy_log.mark_barrier();
+                            st.batch_dirty_bar = true;
+                            st.batch_sem_valid = false;
+                            st.batch_touched_pt = true;
+                            st.batch_unapplied_pt = true;
+                        }
+                    }
+                    if st.fence_pending {
+                        let _ = st.record_miss_va(va_pg & !0x1f_ffffu64);
+                        st.batch_pre_copied = true;
+                    }
+                }
+                CeWalkResult::Absent => {
+                    st.precopy_log.mark_barrier();
+                    record_2m_miss_slots(st, dst_va, dst_span, true);
+                    st.batch_pre_copied = true;
+                    break;
+                }
+                CeWalkResult::Error => {
+                    return st.fail(CeFailReason::WalkFailed, va_pg, dst_span);
+                }
+            }
+            if va_pg > va_end.saturating_sub(0x1000u64) {
+                break;
+            }
+            va_pg = va_pg.saturating_add(0x1000u64);
+        }
+    } else {
+        // Large virtual destination span (> 64 KiB): cannot enumerate every target
+        // page cheaply, so mark the pre-copy barrier unconditionally to prevent any
+        // subsequent pre-copy in this batch from leapfrogging it (Astra Round-2 #8).
+        st.precopy_log.mark_barrier();
+        match ops.walk_chan_va(dst_va) {
+            CeWalkResult::Found(phys_pa, dst_sys) => {
+                if !dst_sys && (ops.test_bloom(phys_pa) & CE_BLOOM_PT) != 0 {
+                    st.batch_dirty_full = true;
+                    st.batch_sem_valid = false;
+                    st.batch_touched_pt = true;
+                    st.batch_unapplied_pt = true;
+                } else if st.fence_pending {
+                    record_2m_miss_slots(st, dst_va, dst_span, false);
+                    st.batch_pre_copied = true;
+                }
+            }
+            CeWalkResult::Absent => {
+                record_2m_miss_slots(st, dst_va, dst_span, false);
+                st.batch_dirty_full = true;
+                st.batch_pre_copied = true;
+            }
+            CeWalkResult::Error => {
+                return st.fail(CeFailReason::WalkFailed, dst_va, dst_span);
+            }
+        }
+    }
+    true
+}
+
+fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
+    st: &mut CeBatchState,
+    ops: &mut O,
+    val: u32,
+    lc: u64,
+    g_pa: u64,
+    h_pa: u64,
+    dst_span: u64,
+) -> bool {
+    let small_phys_dst = dst_span <= 0x4_0000u64;
+    let mut this_pre_copied = false;
+    let mut can_pre_copy = !st.batch_unsat_acq;
+
+    if !can_pre_copy
+        && small_phys_dst
+        && lc == 1
+        && (val & 3u32) != 0
+        && dst_span <= 4096u64
+        && usize::try_from(dst_span).is_ok_and(|n| ops.is_host_vram_zero(h_pa, n))
+    {
+        can_pre_copy = true;
+    }
+
+    // Stage CPU-written sysmem/VA/REMAP->VRAM PT updates for commit AFTER full batch passes.
+    if small_phys_dst
+        && can_pre_copy
+        && lc == 1
+        && (val & 3u32) != 0
+        && let Ok(len_usize) = usize::try_from(dst_span)
+    {
+        let is_remap = (val & (1u32 << 10)) != 0;
+        let is_src_phys = (val & (1u32 << 12)) != 0;
+
+        if !is_remap && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
+            let g_src_pa =
+                ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+            if g_src_pa.checked_add(dst_span).is_some()
+                && st.precopy_log.can_record(h_pa, dst_span)
+                && ops.stage_precopy_sys(g_src_pa, h_pa, len_usize)
+                && st.precopy_log.check_and_record(h_pa, dst_span)
+            {
+                this_pre_copied = true;
+                st.batch_pre_copied = true;
+            }
+        } else if !is_remap && !is_src_phys {
+            let src_va =
+                ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+            if src_va != 0 {
+                match ops.walk_chan_va(src_va) {
+                    CeWalkResult::Found(_, true) => {
+                        if st.precopy_log.can_record(h_pa, dst_span)
+                            && ops.stage_precopy_va(src_va, h_pa, len_usize)
+                            && st.precopy_log.check_and_record(h_pa, dst_span)
+                        {
+                            this_pre_copied = true;
+                            st.batch_pre_copied = true;
+                        }
+                    }
+                    CeWalkResult::Found(_, false) | CeWalkResult::Absent => {}
+                    CeWalkResult::Error => {
+                        return st.fail(CeFailReason::WalkFailed, src_va, dst_span);
+                    }
+                }
+            }
+        } else if is_remap && !is_src_phys {
+            if let Some(kind) =
+                precopy_remap_fill_kind(st.regs.remap_comp, st.regs.remap_ca, dst_span)
+            {
+                if st.precopy_log.can_record(h_pa, dst_span)
+                    && ops.stage_precopy_fill(
+                        kind,
+                        st.regs.remap_ca,
+                        st.regs.remap_cb,
+                        h_pa,
+                        len_usize,
+                    )
+                    && st.precopy_log.check_and_record(h_pa, dst_span)
+                {
+                    this_pre_copied = true;
+                    st.batch_pre_copied = true;
+                }
+            }
+        }
+    }
+
+    // Track EVERY deferred (non-pre-copied) physical DST write so no later
+    // pre-copy in the same batch can leapfrog it (Astra Review Finding #8).
+    if !this_pre_copied {
+        st.precopy_log.record_deferred(h_pa, dst_span);
+    }
+
+    if let Some(end) = g_pa.checked_add(dst_span) {
+        let last_pg = end.saturating_sub(1) & !0xfffu64;
+        let mut pg = g_pa & !0xfffu64;
+        while pg <= last_pg {
+            let b = ops.test_bloom(pg);
+            if small_phys_dst || (b & CE_BLOOM_PT) != 0 {
+                st.record_dirty_page(pg);
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                if !this_pre_copied {
+                    st.batch_unapplied_pt = true;
+                }
+            }
+            if (b & CE_BLOOM_BAR) != 0 {
+                st.batch_dirty_bar = true;
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                if !this_pre_copied {
+                    st.batch_unapplied_pt = true;
+                }
+            }
+            if pg > last_pg.saturating_sub(0x1000u64) {
+                break;
+            }
+            pg = pg.saturating_add(0x1000u64);
+        }
+    }
+    true
+}
+
+/// Scan and validate one pushbuffer `pb` in place, rewriting physical SRC/DST
+/// addresses and `MEM_OP_C` `PDB_ALL` when allowed.
+pub fn ce_scan_pb_v1<O: CeScanOps>(
+    st: &mut CeBatchState,
+    ops: &mut O,
+    pb: &mut [u32],
+) -> CePbScanResult {
+    let dw = pb.len();
+    let skip = usize::try_from(st.regs.carry_non_ce_skip).unwrap_or(usize::MAX);
+    if skip >= dw {
+        st.regs.carry_non_ce_skip = u32::try_from(skip.saturating_sub(dw)).unwrap_or(0);
+        return CePbScanResult {
+            ok: true,
+            dirty: false,
+        };
+    }
+    let mut i: usize = skip;
+    st.regs.carry_non_ce_skip = 0;
+
+    let mut in_hi_p: Option<usize> = None;
+    let mut in_lo_p: Option<usize> = None;
+    let mut out_hi_p: Option<usize> = None;
+    let mut out_lo_p: Option<usize> = None;
+    let mut mem_op_c: u32 = 0;
+    let mut mem_op_c_p: Option<usize> = None;
+    let mut dirty = false;
+
+    while i < dw {
+        let Some(&hdr) = pb.get(i) else {
+            break;
+        };
+        i = i.saturating_add(1);
+
+        match decode_pb_header(hdr) {
+            PbHeader::EndSegment => break,
+            PbHeader::Nop => {}
+            PbHeader::Invalid => {
+                st.fail(
+                    CeFailReason::InvalidHeader,
+                    u64::from(hdr),
+                    u64::try_from(i).unwrap_or(u64::MAX),
+                );
+                return CePbScanResult { ok: false, dirty };
+            }
+            PbHeader::Immd { subch, meth, val } => {
+                if (st.regs.subch_mask & (1u8 << (subch & 7u8))) != 0 {
+                    match meth {
+                        0x0260 => st.regs.src_pm = val & 3u32,
+                        0x0264 => st.regs.dst_pm = val & 3u32,
+                        0x0400 | 0x0404 | 0x0408 | 0x040c => {
+                            st.fail(CeFailReason::ImmdAddrBlocked, u64::from(meth), u64::from(val));
+                            return CePbScanResult { ok: false, dirty };
+                        }
+                        0x0410 => st.regs.pitch_in = val,
+                        0x0414 => st.regs.pitch_out = val,
+                        0x0418 => st.regs.line_len = val,
+                        0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
+                        0x0700 => st.regs.remap_ca = val,
+                        0x0704 => st.regs.remap_cb = val,
+                        0x0708 => st.regs.remap_comp = val,
+                        0x0300 => {
+                            if (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
+                                st.fail(
+                                    CeFailReason::ImmdPhysLaunchBlocked,
+                                    u64::from(val),
+                                    0,
+                                );
+                                return CePbScanResult { ok: false, dirty };
+                            }
+                            if (val & 3u32) != 0 && !handle_immd_virt_launch(st, ops, val) {
+                                return CePbScanResult { ok: false, dirty };
+                            }
+                            if ((val >> 3) & 3u32) != 0 {
+                                let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
+                                    | u64::from(st.regs.ce_sem_lo);
+                                if sva != 0 {
+                                    st.batch_sem_va = sva;
+                                    st.batch_sem_val = st.regs.ce_sem_pay;
+                                    st.batch_sem_valid = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            PbHeader::Run {
+                op,
+                subch,
+                meth,
+                count,
+            } => {
+                let cnt = usize::try_from(count).unwrap_or(usize::MAX);
+                let dw_u64 = u64::try_from(dw).unwrap_or(u64::MAX);
+                let Some(end_i) = i.checked_add(cnt) else {
+                    st.fail(CeFailReason::TruncatedPb, u64::from(hdr), dw_u64);
+                    return CePbScanResult { ok: false, dirty };
+                };
+                if end_i > dw {
+                    if (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0 && meth >= 0x0080 {
+                        st.regs.carry_non_ce_skip = u32::try_from(end_i.saturating_sub(dw)).unwrap_or(u32::MAX);
+                        break;
+                    }
+                    st.fail(CeFailReason::TruncatedPb, u64::from(hdr), dw_u64);
+                    return CePbScanResult { ok: false, dirty };
+                }
+
+                let mut k: usize = 0;
+                while k < cnt {
+                    let pos = i.saturating_add(k);
+                    let Some(&val) = pb.get(pos) else {
+                        st.fail(
+                            CeFailReason::TruncatedPb,
+                            u64::from(hdr),
+                            u64::try_from(pos).unwrap_or(u64::MAX),
+                        );
+                        return CePbScanResult { ok: false, dirty };
+                    };
+                    let k_u32 = u32::try_from(k).unwrap_or(u32::MAX);
+                    let mcur = match op {
+                        0 | 1 => meth.wrapping_add(k_u32.wrapping_mul(4)) & 0x3ffc,
+                        5 => (if k == 0 { meth } else { meth.wrapping_add(4) }) & 0x3ffc,
+                        _ => meth & 0x3ffc,
+                    };
+
+                    if mcur == 0x0000 {
+                        let cls16 = val & 0xffffu32;
+                        if is_ce_class(cls16) {
+                            if !st.is_ce_chan {
+                                st.fail(CeFailReason::SetObjectNonCeChan, u64::from(cls16), 0);
+                                return CePbScanResult { ok: false, dirty };
+                            }
+                            st.regs.subch_mask |= 1u8 << (subch & 7u8);
+                        } else if cls16 == 0xc797
+                            || cls16 == 0xc7c0
+                            || cls16 == 0xc597
+                            || cls16 == 0xc5c0
+                        {
+                            st.regs.subch_mask &= !(1u8 << (subch & 7u8));
+                        }
+                        k = k.saturating_add(1);
+                        continue;
+                    }
+
+                    // Host channel semaphores & TLB invalidate (subch-independent).
+                    match mcur {
+                        0x0010 => {
+                            st.regs.host_sem_hi2 = val;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x0014 => {
+                            st.regs.host_sem_lo2 = val;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x0018 => {
+                            st.regs.host_sem_pay2 = val;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x001c => {
+                            let sop = val & 0xfu32;
+                            let sva = ((u64::from(st.regs.host_sem_hi2 & 0x1_ffffu32)) << 32)
+                                | u64::from(st.regs.host_sem_lo2);
+                            if sop == 2 {
+                                // Only trust as post-CE fence when RELEASE_WFI is enabled (bit 20 == 0).
+                                if ((val >> 20) & 1u32) == 0 {
+                                    st.batch_sem_va = sva;
+                                    st.batch_sem_val = st.regs.host_sem_pay2;
+                                    st.batch_sem_valid = sva != 0;
+                                }
+                            } else if (sop == 1 || sop == 4)
+                                && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay2))
+                            {
+                                st.batch_unsat_acq = true;
+                                if st.unsat_sva == 0 && sva != 0 {
+                                    st.unsat_sva = sva;
+                                    st.unsat_want = st.regs.host_sem_pay2;
+                                }
+                            }
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x005c => {
+                            st.regs.host_sem_lo = val;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x0060 => {
+                            st.regs.host_sem_hi = val;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x0064 => {
+                            st.regs.host_sem_pay = val;
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x006c => {
+                            let sop = val & 0x7u32;
+                            let sva = ((u64::from(st.regs.host_sem_hi & 0x1_ffffu32)) << 32)
+                                | u64::from(st.regs.host_sem_lo);
+                            if sop == 1 {
+                                // Only trust as post-CE fence when RELEASE_WFI is enabled (bit 16 == 0).
+                                if ((val >> 16) & 1u32) == 0 {
+                                    st.batch_sem_va = sva;
+                                    st.batch_sem_val = st.regs.host_sem_pay;
+                                    st.batch_sem_valid = sva != 0;
+                                }
+                            } else if (sop == 0 || sop == 2 || sop == 3)
+                                && (sva == 0 || !ops.wait_acquire_sem(sva, st.regs.host_sem_pay))
+                            {
+                                st.batch_unsat_acq = true;
+                                if st.unsat_sva == 0 && sva != 0 {
+                                    st.unsat_sva = sva;
+                                    st.unsat_want = st.regs.host_sem_pay;
+                                }
+                            }
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x0030 => {
+                            mem_op_c = val;
+                            mem_op_c_p = Some(pos);
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        0x0034 => {
+                            if ((val >> 27) & 0x1fu32) == 1 && (mem_op_c & 1u32) == 0 {
+                                if let Some(mp) = mem_op_c_p {
+                                    if let Some(slot) = pb.get_mut(mp) {
+                                        *slot = mem_op_c | 1u32; // PDB_ALL
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                            k = k.saturating_add(1);
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    if (st.regs.subch_mask & (1u8 << (subch & 7u8))) == 0 {
+                        k = k.saturating_add(1);
+                        continue;
+                    }
+
+                    match mcur {
+                        0x0240 => st.regs.ce_sem_hi = val,
+                        0x0244 => st.regs.ce_sem_lo = val,
+                        0x0248 => st.regs.ce_sem_pay = val,
+                        0x0260 => st.regs.src_pm = val & 3u32,
+                        0x0264 => st.regs.dst_pm = val & 3u32,
+                        0x0400 => {
+                            st.regs.in_hi = val;
+                            in_hi_p = Some(pos);
+                        }
+                        0x0404 => {
+                            st.regs.in_lo = val;
+                            in_lo_p = Some(pos);
+                        }
+                        0x0408 => {
+                            st.regs.out_hi = val;
+                            out_hi_p = Some(pos);
+                        }
+                        0x040c => {
+                            st.regs.out_lo = val;
+                            out_lo_p = Some(pos);
+                        }
+                        0x0410 => st.regs.pitch_in = val,
+                        0x0414 => st.regs.pitch_out = val,
+                        0x0418 => st.regs.line_len = val,
+                        0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
+                        0x0700 => st.regs.remap_ca = val,
+                        0x0704 => st.regs.remap_cb = val,
+                        0x0708 => st.regs.remap_comp = val,
+                        0x0300 => {
+                            let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
+                                u64::from(st.regs.line_cnt)
+                            } else {
+                                1
+                            };
+                            let Some((src_span, dst_span)) = ce_launch_spans(
+                                val,
+                                st.regs.line_len,
+                                st.regs.line_cnt,
+                                st.regs.pitch_in,
+                                st.regs.pitch_out,
+                                st.regs.remap_comp,
+                            ) else {
+                                st.fail(CeFailReason::StrideOverflow, lc, u64::from(val));
+                                return CePbScanResult { ok: false, dirty };
+                            };
+
+                            // Physical SRC validation & relocation.
+                            if (val & (1u32 << 12)) != 0 {
+                                let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32)
+                                    | u64::from(st.regs.in_lo);
+                                let pitch_neg = lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
+                                let (Some(hp_idx), Some(lp_idx)) = (in_hi_p, in_lo_p) else {
+                                    st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                                    return CePbScanResult { ok: false, dirty };
+                                };
+                                if (val & (1u32 << 7)) == 0 || pitch_neg {
+                                    st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                                    return CePbScanResult { ok: false, dirty };
+                                }
+                                let h_pa = if st.regs.src_pm == 0 {
+                                    ce_plan_phys_vid(st.slice, g_pa, src_span, false, &[], 0)
+                                } else if st.regs.src_pm == 1 || st.regs.src_pm == 2 {
+                                    pin_contiguous_sys(ops, g_pa, src_span)
+                                } else {
+                                    None
+                                };
+                                let Some(h_pa) = h_pa else {
+                                    st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                                    return CePbScanResult { ok: false, dirty };
+                                };
+                                if let Some(s) = pb.get_mut(hp_idx) {
+                                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                                }
+                                if let Some(s) = pb.get_mut(lp_idx) {
+                                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
+                                }
+                                dirty = true;
+                                st.batch_did_phys = true;
+                            }
+
+                            // Physical DST validation & relocation (with Astra C1 inst_base guard).
+                            if (val & (1u32 << 13)) != 0 {
+                                let g_pa = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32)
+                                    | u64::from(st.regs.out_lo);
+                                let pitch_neg = lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0;
+                                let (Some(hp_idx), Some(lp_idx)) = (out_hi_p, out_lo_p) else {
+                                    st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                                    return CePbScanResult { ok: false, dirty };
+                                };
+                                if (val & (1u32 << 8)) == 0 || pitch_neg {
+                                    st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                                    return CePbScanResult { ok: false, dirty };
+                                }
+                                let h_pa = if st.regs.dst_pm == 0 {
+                                    ce_plan_phys_vid(
+                                        st.slice,
+                                        g_pa,
+                                        dst_span,
+                                        true,
+                                        &st.insts,
+                                        st.inst_cnt,
+                                    )
+                                } else if st.regs.dst_pm == 1 || st.regs.dst_pm == 2 {
+                                    pin_contiguous_sys(ops, g_pa, dst_span)
+                                } else {
+                                    None
+                                };
+                                let Some(h_pa) = h_pa else {
+                                    st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                                    return CePbScanResult { ok: false, dirty };
+                                };
+                                if let Some(s) = pb.get_mut(hp_idx) {
+                                    *s = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
+                                }
+                                if let Some(s) = pb.get_mut(lp_idx) {
+                                    *s = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
+                                }
+                                dirty = true;
+                                st.batch_did_phys = true;
+                                if st.regs.dst_pm == 0
+                                    && !handle_phys_dst_precopy_and_dirty(
+                                        st, ops, val, lc, g_pa, h_pa, dst_span,
+                                    )
+                                {
+                                    return CePbScanResult { ok: false, dirty };
+                                }
+                            } else if (val & 3u32) != 0
+                                && !handle_run_virt_launch(st, ops, dst_span)
+                            {
+                                return CePbScanResult { ok: false, dirty };
+                            }
+
+                            if ((val >> 3) & 3u32) != 0 {
+                                let sva = ((u64::from(st.regs.ce_sem_hi & 0x1_ffffu32)) << 32)
+                                    | u64::from(st.regs.ce_sem_lo);
+                                if sva != 0 {
+                                    st.batch_sem_va = sva;
+                                    st.batch_sem_val = st.regs.ce_sem_pay;
+                                    st.batch_sem_valid = true;
+                                }
+                            }
+                            in_hi_p = None;
+                            in_lo_p = None;
+                            out_hi_p = None;
+                            out_lo_p = None;
+                        }
+                        _ => {}
+                    }
+                    k = k.saturating_add(1);
+                }
+                i = end_i;
+            }
+        }
+    }
+
+    CePbScanResult { ok: true, dirty }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vgpu_core::ce_precopy::precopy_entries_all_valid;
+
+    #[derive(Default)]
+    struct MockOps {
+        fill_calls: usize,
+        sys_calls: usize,
+        sys_bytes: [u8; 16],
+        vram_zero: bool,
+    }
+
+    impl CeScanOps for MockOps {
+        fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+            0x2_0000_0000u64.checked_add(gpa)
+        }
+        fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+            true
+        }
+        fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+            CeWalkResult::Absent
+        }
+        fn test_bloom(&mut self, _gpa: u64) -> u32 {
+            CE_BLOOM_PT
+        }
+        fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+            self.vram_zero
+        }
+        fn stage_precopy_sys(&mut self, _g_src_pa: u64, _h_pa: u64, len: usize) -> bool {
+            let Some(slice) = self.sys_bytes.get(..len) else {
+                return false;
+            };
+            if !precopy_entries_all_valid(slice) {
+                return false;
+            }
+            self.sys_calls = self.sys_calls.saturating_add(1);
+            true
+        }
+        fn stage_precopy_va(&mut self, _src_va: u64, _h_pa: u64, _len: usize) -> bool {
+            false
+        }
+        fn stage_precopy_fill(
+            &mut self,
+            _kind: u8,
+            _ca: u32,
+            _cb: u32,
+            _h_pa: u64,
+            _len: usize,
+        ) -> bool {
+            self.fill_calls = self.fill_calls.saturating_add(1);
+            true
+        }
+    }
+
+    fn inc_hdr(subch: u32, meth: u32, cnt: u32) -> u32 {
+        (1u32 << 29) | (cnt << 16) | (subch << 13) | ((meth >> 2) & 0xfff)
+    }
+
+    fn default_regs() -> CeChanRegs {
+        CeChanRegs {
+            carry_non_ce_skip: 0,
+            subch_mask: 1 << 4,
+            src_pm: 1,
+            dst_pm: 0,
+            in_hi: 0,
+            in_lo: 0,
+            out_hi: 0,
+            out_lo: 0,
+            pitch_in: 0,
+            pitch_out: 0,
+            line_len: 16,
+            line_cnt: 1,
+            remap_ca: 0,
+            remap_cb: 0,
+            remap_comp: 0,
+            ce_sem_hi: 0,
+            ce_sem_lo: 0,
+            ce_sem_pay: 0,
+            host_sem_hi: 0,
+            host_sem_lo: 0,
+            host_sem_pay: 0,
+            host_sem_hi2: 0,
+            host_sem_lo2: 0,
+            host_sem_pay2: 0,
+        }
+    }
+
+    #[test]
+    fn blocks_phys_dst_overlapping_inst_base() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut insts = [0u64; CE_MAX_CHAN_INSTS];
+        insts[0] = 0x0020_0000;
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, insts, 1);
+        let mut ops = MockOps::default();
+        // SRC phys SYS 0x1000 -> DST phys VID 0x20_0000 (overlaps inst_base!)
+        let mut pb = [
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0020_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+        ];
+        let r = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
+        assert!(!r.ok);
+        assert_eq!(st.fail_reason, CeFailReason::PhysDstBlocked);
+    }
+
+    #[test]
+    fn precopy_rejects_mixed_unmap_and_blocks_copy_vs_fill_overlap() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut st = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let mut ops = MockOps::default();
+        // Word 0 valid (low byte 0x01), Word 1 invalid 0x00 -> Astra #2 MUST reject pre-copy!
+        ops.sys_bytes[0] = 0x01;
+        ops.sys_bytes[8] = 0x00;
+        let mut pb = [
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0001_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+        ];
+        let r = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
+        assert!(r.ok && r.dirty);
+        assert_eq!(ops.sys_calls, 0);
+        assert!(st.batch_unapplied_pt);
+
+        // Now make BOTH words valid -> copy pre-copy succeeds at 0x1_0001_0000..+16,
+        // and a subsequent REMAP constant fill to overlapping 0x1_0001_0008..+16 MUST be blocked!
+        ops.sys_bytes[8] = 0x01;
+        let mut st2 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        // REMAP_COMP: dst_x=4, dst_y=5, csz=4 (3<<16), ndst=2 (1<<24)
+        let remap_comp = 4u32 | (5u32 << 4) | (3u32 << 16) | (1u32 << 24);
+        let mut pb2 = [
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0001_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+            // Overlapping REMAP fill to 0x1_0001_0008 (line_len=2 * 8 = 16 bytes)
+            inc_hdr(4, 0x0700, 3),
+            0x0000_0001,
+            0x0000_0000,
+            remap_comp,
+            inc_hdr(4, 0x0418, 1),
+            2,
+            inc_hdr(4, 0x0408, 2),
+            0,
+            0x0001_0008,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 10) | (1 << 8) | 2,
+        ];
+        let r2 = ce_scan_pb_v1(&mut st2, &mut ops, &mut pb2);
+        assert!(r2.ok);
+        assert_eq!(ops.sys_calls, 1);
+        assert_eq!(ops.fill_calls, 0); // Overlap blocked by shared PreCopyRangeLog!
+    }
+
+    #[test]
+    fn precopy_blocks_unaligned_dst_and_deferred_overlap_and_validates_monotonic_pd0() {
+        use vgpu_core::ce_precopy::precopy_monotonic_valid;
+
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let mut ops = MockOps::default();
+        ops.sys_bytes[0] = 0x01;
+        ops.sys_bytes[8] = 0x01;
+
+        // 1. Unaligned copy destination (0x0001_0004) MUST NOT pre-copy (Astra #8).
+        let mut st_unaligned = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let mut pb_unaligned = [
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0001_0004,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+        ];
+        let ru = ce_scan_pb_v1(&mut st_unaligned, &mut ops, &mut pb_unaligned);
+        assert!(ru.ok);
+        assert_eq!(ops.sys_calls, 0);
+        assert!(st_unaligned.batch_unapplied_pt);
+
+        // 2. Earlier deferred write (rejected unmap) to 0x0001_0000..+16 MUST block a later
+        //    REMAP constant fill pre-copy to overlapping 0x0001_0000..+16 (Astra #8)!
+        ops.sys_bytes[0] = 0x00;
+        ops.sys_bytes[8] = 0x00;
+        let mut st_def = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        let remap_comp = 4u32 | (5u32 << 4) | (3u32 << 16) | (1u32 << 24);
+        let mut pb_def = [
+            // Deferred unmap write to 0x0001_0000..+16
+            inc_hdr(4, 0x0400, 4),
+            0,
+            0x1000,
+            0,
+            0x0001_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 12) | (1 << 8) | (1 << 7) | 2,
+            // Later REMAP fill to same 0x0001_0000..+16 — MUST NOT leapfrog deferred write!
+            inc_hdr(4, 0x0700, 3),
+            0x0000_0001,
+            0x0000_0000,
+            remap_comp,
+            inc_hdr(4, 0x0418, 1),
+            2,
+            inc_hdr(4, 0x0408, 2),
+            0,
+            0x0001_0000,
+            inc_hdr(4, 0x0300, 1),
+            (1 << 13) | (1 << 10) | (1 << 8) | 2,
+        ];
+        let rd = ce_scan_pb_v1(&mut st_def, &mut ops, &mut pb_def);
+        assert!(rd.ok);
+        assert_eq!(ops.sys_calls, 0);
+        assert_eq!(ops.fill_calls, 0);
+
+        // 3. Monotonic GA102 16-byte PD0 safety:
+        //    - [0x0, valid_PDE] over [0x0, 0x0] => ALLOWED (zero-over-zero + valid install)
+        //    - [0x0, valid_PDE] over [old_PDE, 0x0] => REJECTED (would unmap old_PDE!)
+        //    - [0x8_sparse, valid_PDE] over [0x0, 0x0] => REJECTED (never pre-copy sparse!)
+        let old_zero = [0u8; 16];
+        let mut new_pd0 = [0u8; 16];
+        new_pd0[8] = 0x02; // valid VID PDE in small half
+        assert!(precopy_monotonic_valid(&old_zero, &new_pd0));
+
+        let mut old_nz = [0u8; 16];
+        old_nz[0] = 0x02; // previously valid big PDE
+        assert!(!precopy_monotonic_valid(&old_nz, &new_pd0));
+
+        let mut new_sparse = [0u8; 16];
+        new_sparse[0] = 0x08; // sparse
+        new_sparse[8] = 0x02;
+        assert!(!precopy_monotonic_valid(&old_zero, &new_sparse));
+
+        // 4. Astra R2 #8: replacing an existing valid word with a DIFFERENT valid word MUST
+        //    be rejected (deferred to hardware CE), while identical valid word + new valid word
+        //    over zero is allowed.
+        let mut old_valid = [0u8; 16];
+        old_valid[0] = 0x01;
+        old_valid[1] = 0x10;
+        let mut new_diff_valid = [0u8; 16];
+        new_diff_valid[0] = 0x01;
+        new_diff_valid[1] = 0x20; // different target PA!
+        new_diff_valid[8] = 0x01;
+        assert!(!precopy_monotonic_valid(&old_valid, &new_diff_valid));
+        let mut new_same_plus_fresh = old_valid;
+        new_same_plus_fresh[8] = 0x01;
+        assert!(precopy_monotonic_valid(&old_valid, &new_same_plus_fresh));
+
+        // 5. Astra R2 #8: virtual destination outside PT bloom MUST block a later pre-copy to
+        //    the same VRAM page, and a large-span (> 64 KiB) virtual destination MUST raise a
+        //    pre-copy barrier for all later ops in the batch.
+        {
+            struct VirtDstOps {
+                walk_pa: u64,
+                fill_calls: usize,
+            }
+            impl CeScanOps for VirtDstOps {
+                fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+                    CeWalkResult::Found(self.walk_pa, false) // VRAM page, NOT in bloom
+                }
+                fn test_bloom(&mut self, _gpa: u64) -> u32 {
+                    0
+                }
+                fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                    Some(gpa)
+                }
+                fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+                    true
+                }
+                fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+                    true
+                }
+                fn stage_precopy_sys(&mut self, _g_src_pa: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_va(&mut self, _src_va: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_fill(
+                    &mut self,
+                    _kind: u8,
+                    _ca: u32,
+                    _cb: u32,
+                    _h_pa: u64,
+                    _len: usize,
+                ) -> bool {
+                    self.fill_calls += 1;
+                    true
+                }
+            }
+            let mut vops = VirtDstOps {
+                walk_pa: 0x0002_0000,
+                fill_calls: 0,
+            };
+            let mut st_v =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_v = [
+                // Virtual DST write (not in bloom!) resolving to VRAM 0x0002_0000
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0010_0000,
+                inc_hdr(4, 0x0418, 2),
+                16,
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 8) | 2, // SRC_VIRT, DST_VIRT
+                // Later physical REMAP fill to same VRAM 0x0002_0000 — MUST NOT pre-copy!
+                inc_hdr(4, 0x0700, 3),
+                0x0000_0001,
+                0x0000_0000,
+                remap_comp,
+                inc_hdr(4, 0x0418, 1),
+                2,
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0002_0000,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 13) | (1 << 10) | (1 << 8) | 2,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_v, &mut vops, &mut pb_v).ok);
+            assert_eq!(vops.fill_calls, 0);
+
+            // Large-span (> 64 KiB) virtual destination -> barrier blocks later pre-copy even to other page!
+            let mut vops_lg = VirtDstOps {
+                walk_pa: 0x0003_0000,
+                fill_calls: 0,
+            };
+            let mut st_lg =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_lg = [
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0020_0000,
+                inc_hdr(4, 0x0418, 2),
+                0x0002_0000, // 128 KiB > 64 KiB
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 8) | 2,
+                // Later physical REMAP fill to DIFFERENT VRAM page 0x0005_0000 — blocked by large-span barrier!
+                inc_hdr(4, 0x0700, 3),
+                0x0000_0001,
+                0x0000_0000,
+                remap_comp,
+                inc_hdr(4, 0x0418, 1),
+                2,
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0005_0000,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 13) | (1 << 10) | (1 << 8) | 2,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_lg, &mut vops_lg, &mut pb_lg).ok);
+            assert_eq!(vops_lg.fill_calls, 0);
+        }
+
+        // 6. Astra R5 #3: walk error (-EAGAIN / -EIO) MUST fail-closed (WalkFailed) rather than
+        //    collapsing into VA-miss handling!
+        {
+            struct WalkErrOps;
+            impl CeScanOps for WalkErrOps {
+                fn walk_chan_va(&mut self, _va: u64) -> CeWalkResult {
+                    CeWalkResult::Error
+                }
+                fn test_bloom(&mut self, _gpa: u64) -> u32 {
+                    0
+                }
+                fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+                    Some(gpa)
+                }
+                fn wait_acquire_sem(&mut self, _sva: u64, _want: u32) -> bool {
+                    true
+                }
+                fn is_host_vram_zero(&mut self, _h_pa: u64, _len: usize) -> bool {
+                    true
+                }
+                fn stage_precopy_sys(&mut self, _g_src_pa: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_va(&mut self, _src_va: u64, _h_pa: u64, _len: usize) -> bool {
+                    false
+                }
+                fn stage_precopy_fill(
+                    &mut self,
+                    _kind: u8,
+                    _ca: u32,
+                    _cb: u32,
+                    _h_pa: u64,
+                    _len: usize,
+                ) -> bool {
+                    false
+                }
+            }
+            let mut st_err =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_err = [
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0010_0000,
+                inc_hdr(4, 0x0418, 2),
+                0x1000,
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 8) | 2,
+            ];
+            let res = ce_scan_pb_v1(&mut st_err, &mut WalkErrOps, &mut pb_err);
+            assert!(!res.ok, "walk error must fail-closed instead of treating as VA miss");
+            assert_eq!(st_err.fail_reason, CeFailReason::WalkFailed);
+
+            // Also verify virtual-source pre-copy probe fails closed on CeWalkResult::Error (Astra R6 #3).
+            let mut st_src_err =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_src_err = [
+                inc_hdr(4, 0x0400, 2),
+                0,
+                0x0010_0000, // virtual SRC VA
+                inc_hdr(4, 0x0408, 2),
+                0,
+                0x0002_0000, // physical VID DST
+                inc_hdr(4, 0x0418, 2),
+                0x1000,
+                1,
+                inc_hdr(4, 0x0300, 1),
+                (1 << 13) | (1 << 8) | 2, // DST_PHYS, SRC_VIRT
+            ];
+            let res_src = ce_scan_pb_v1(&mut st_src_err, &mut WalkErrOps, &mut pb_src_err);
+            assert!(!res_src.ok, "virtual-source walk error must fail-closed");
+            assert_eq!(st_src_err.fail_reason, CeFailReason::WalkFailed);
+        }
+    }
+}

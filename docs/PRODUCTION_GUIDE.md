@@ -95,7 +95,7 @@ All **26 High-severity findings** from the **GPT-6.2-Astra** audit plus all **16
 
 ### 5.1 Host Preparation
 
-1. Enable IOMMU in BIOS/UEFI and kernel cmdline (`intel_iommu=on iommu=pt` or `amd_iommu=on iommu=pt`).
+1. Enable IOMMU translation in BIOS/UEFI and kernel cmdline (`intel_iommu=on` or `amd_iommu=on` with DMA translation enabled — do **not** use `iommu=pt` for multi-tenant isolation).
 2. Blacklist host `nvidia` and `nouveau` drivers on the target RTX 3090 and bind the GPU (`0000:81:00.0` in examples below) to `vfio-pci` at boot.
 3. Install the four `570.144` GA102 GSP firmware binaries under `/lib/firmware/nvidia/ga102/gsp/`.
 4. Install kernel headers (`pve-headers-$(uname -r)` on Proxmox or `linux-headers-$(uname -r)` on Ubuntu) and `uuid-runtime` (`uuidgen`).

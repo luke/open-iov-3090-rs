@@ -778,14 +778,20 @@ void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val)
 	kmod_mmio_write32(d, off, val);
 }
 
-void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
-			  void *buf, size_t len, bool write)
+int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
+			 void *buf, size_t len, bool write)
 {
 	u8 *p = buf;
 	size_t done = 0;
 
-	if (!d || !d->bar0_lo || !d->pramin_wc || !buf || len == 0)
-		return;
+	if (!d || !d->bar0_lo || !d->pramin_wc || !buf)
+		return -EINVAL;
+	if (len == 0)
+		return 0;
+	if (phys_fb_off + len < phys_fb_off)
+		return -EINVAL;
+	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
+		return -ERANGE;
 
 	/* Bound pramin_lock hold to at most 4 KiB per acquire so large copies
 	 * never disable host IRQs for extended durations (Astra #25).
@@ -805,10 +811,16 @@ void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
+			u32 rd_win;
 			mb();
 			writel(reg_val, d->bar0_lo + REG_PBUS_BAR0_WINDOW);
-			(void)readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
+			rd_win = readl(d->bar0_lo + REG_PBUS_BAR0_WINDOW);
 			rmb();
+			if (rd_win != reg_val) {
+				d->pramin_win_valid = false;
+				spin_unlock_irqrestore(&d->pramin_lock, flags);
+				return -EIO;
+			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
 		}
@@ -864,6 +876,7 @@ void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		}
 		spin_unlock_irqrestore(&d->pramin_lock, flags);
 	}
+	return 0;
 }
 
 /* Real physical VRAM zero-fill over PRAMIN WC window + hardware readback verification.
@@ -960,10 +973,15 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	size_t rlen = 0;
 	int32_t rc;
 
-	if (!d || !d->gsp_booted || !d->rpc_tx_buf || !d->rpc_rx_buf)
+	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
+	    !d->rpc_tx_buf || !d->rpc_rx_buf)
 		return -ENODEV;
 
 	mutex_lock(&d->rpc_lock);
+	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
+		mutex_unlock(&d->rpc_lock);
+		return -ENODEV;
+	}
 	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
 			     function, req, req_len,
 			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -1009,13 +1027,56 @@ int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 	struct vgpu_queue_ops qops = { .ctx = d, .submit = kmod_queue_submit, .poll_status = kmod_queue_poll_status };
 	int rc;
 
+	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset))
+		return -ENODEV;
 	mutex_lock(&d->rpc_lock);
+	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
+		mutex_unlock(&d->rpc_lock);
+		return -ENODEV;
+	}
 	rc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
 				 d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 				 d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 				 h_root, h_parent, h_object);
 	mutex_unlock(&d->rpc_lock);
 	return rc;
+}
+
+/* Catastrophic hardware-backed DMA-stop escalation (Astra R9/R10 #10 & #11):
+ * Called by the single PF stop leader after all siblings are quarantined & drained.
+ * Disables PCIe Bus Master Enable, waits for PCI_EXP_DEVSTA_TRPND, executes PCIe
+ * function reset, and records confirmed vs failed stop in d->pf_stop_state BEFORE
+ * waking waiting siblings via d->pf_stop_done. On failure, sets d->boot_leaked=true
+ * and leaves golden/boot staging protected (never authorizes forced #11 release). */
+bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained)
+{
+	int trpnd_ok, rst_rc;
+	bool confirmed;
+	unsigned long flags;
+
+	if (!d || !d->pdev)
+		return false;
+	WRITE_ONCE(d->pf_fatal_reset, true);
+	mutex_lock(&d->rpc_lock);
+	pci_clear_master(d->pdev);
+	trpnd_ok = pci_wait_for_pending_transaction(d->pdev);
+	rst_rc = pci_reset_function(d->pdev);
+	pci_clear_master(d->pdev);
+	confirmed = (all_siblings_drained && trpnd_ok != 0 && rst_rc == 0);
+	spin_lock_irqsave(&d->pf_stop_lock, flags);
+	if (confirmed) {
+		d->gsp_booted = false;
+		d->pf_stop_state = VGPU_PF_STOP_CONFIRMED;
+	} else {
+		d->boot_leaked = true;
+		d->pf_stop_state = VGPU_PF_STOP_FAILED;
+	}
+	complete_all(&d->pf_stop_done);
+	spin_unlock_irqrestore(&d->pf_stop_lock, flags);
+	mutex_unlock(&d->rpc_lock);
+	pr_crit("vgpu_rs: EMERGENCY PF PCIe stop+reset finished (drained=%d trpnd_ok=%d rst_rc=%d confirmed=%d)\n",
+		all_siblings_drained ? 1 : 0, trpnd_ok, rst_rc, confirmed ? 1 : 0);
+	return confirmed;
 }
 
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)
@@ -1039,7 +1100,13 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	int32_t rc;
 	u32 wpr2_hi, rv;
 
-	if (!d || !d->gsp_booted)
+	if (!d)
+		return 0;
+	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_FAILED) {
+		d->boot_leaked = true;
+		return -EIO;
+	}
+	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED || !d->gsp_booted)
 		return 0;
 
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
@@ -1540,6 +1607,22 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 					goto err_hw;
 				}
 			}
+			/* Reserve 6 MiB PF-only VRAM (3 x 2 MiB) for zero-guest-provenance
+			 * golden context capture OUTSIDE FbHeap (Astra Round-2 #11). */
+			if (usable_size >= (8ULL << 20)) {
+				u64 gpool = 6ULL << 20;
+				d->golden_vram_pa = usable_base + usable_size - gpool;
+				d->golden_vram_size = gpool;
+				usable_size -= gpool;
+				rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->golden_vram_pa, gpool);
+				if (rc != VGPU_OK)
+					goto err_hw;
+				if (vgpu_rs_phys_vram_zero(d, d->golden_vram_pa, gpool) != 0) {
+					pr_err("vgpu_rs: PF golden VRAM pool scrub FAILED\n");
+					rc = -EIO;
+					goto err_hw;
+				}
+			}
 		}
 		d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096, &d->rusd_dma, GFP_KERNEL);
 		if (!d->rusd_va) {
@@ -1836,6 +1919,11 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 		return;
 	vgpu_rs_mdev_exit(d);
 	run_teardown_if_needed(d);
+	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
+	 * stop confirms hardware is halted; retain quarantined DMA if either failed
+	 * so live firmware can never DMA into freed host pages (Astra R4/R10 #11). */
+	vgpu_rs_mdev_release_golden(d, !d->boot_leaked && !d->gsp_booted &&
+				       READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_FAILED);
 	free_boot_staging(d);
 	if (d->bar0_hi)
 		iounmap(d->bar0_hi);
@@ -1879,6 +1967,10 @@ static int __init vgpu_rs_init(void)
 		return -ENOMEM;
 
 	mutex_init(&d->rpc_lock);
+	spin_lock_init(&d->pf_stop_lock);
+	init_completion(&d->pf_stop_done);
+	init_waitqueue_head(&d->drain_readers_wq);
+	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	spin_lock_init(&d->pramin_lock);

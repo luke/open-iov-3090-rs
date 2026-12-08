@@ -42,8 +42,10 @@ mod globals {
 pub mod allowlist;
 pub mod bar1_rebar;
 pub mod ce_guard;
+pub mod ce_precopy;
 pub mod fbheap;
 pub mod gmmu;
+pub mod gmmu_ga102;
 pub mod handles;
 pub mod kind;
 pub mod leaf;
@@ -51,5 +53,7 @@ pub mod mirror;
 pub mod range;
 pub mod release;
 pub mod rpc;
+pub mod rpc_med;
+pub mod submission;
 pub mod types;
 pub mod walk;

@@ -55,6 +55,13 @@ struct msgq_tx_hdr {
 	__le32 entry_off;
 };
 
+enum vgpu_pf_stop_state {
+	VGPU_PF_STOP_RUNNING = 0,
+	VGPU_PF_STOP_IN_PROGRESS = 1,
+	VGPU_PF_STOP_CONFIRMED = 2,
+	VGPU_PF_STOP_FAILED = 3,
+};
+
 struct vgpu_rs_dev {
 	struct pci_dev *pdev;
 	struct pci_dev *bridge;
@@ -156,12 +163,20 @@ struct vgpu_rs_dev {
 	u64 bar1_vram_pd0_pa;      /* Legacy: GSP-RM PD0; ReBAR: host-only VRAM PD0[0..N-1] array */
 	u64 bar1_vram_pt_pool;     /* Host-only VRAM pool for BAR1 PD0/PT_SMALL/PT_BIG (Verus RM-reserved) */
 	u64 bar1_vram_pt_pool_size;/* 16 MiB in ReBAR mode, 2 MiB in legacy fallback */
+	u64 golden_vram_pa;        /* Host-only 6 MiB VRAM pool (3 x 2 MiB) for PF-owned golden capture (Astra R2 #11) */
+	u64 golden_vram_size;
 	u64 bar1_mmap_size;        /* 256 MiB (ReBAR) or 64 MiB (legacy) */
 	u32 bar1_pd0_slots;        /* 128 (ReBAR) or 32 (legacy) 2 MiB slots per VM */
 	u32 bar1_max_slots;        /* up to 24 (8 GiB ReBAR), 14 (4 GiB ReBAR), or 3 (legacy) */
 	u32 bar1_pd1_count;        /* number of host-wired PD1 entries (1..12 in ReBAR mode, 0 legacy) */
+	struct vgpu_bar1_layout bar1_layout; /* Verus-verified single source of truth */
 	bool bar1_rebar_mode;
 	bool bar1_hw_ready;
+	bool pf_fatal_reset; /* set when PF stop begins; blocks all new host/guest HW ops (Astra R9/R10 #10) */
+	spinlock_t pf_stop_lock;
+	enum vgpu_pf_stop_state pf_stop_state;
+	struct completion pf_stop_done;
+	wait_queue_head_t drain_readers_wq; /* PF-owned wait queue for mdev drain_readers (Astra R12 #10) */
 	void *rusd_va;
 	dma_addr_t rusd_dma;
 };
@@ -169,8 +184,8 @@ struct vgpu_rs_dev {
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */
 u32 vgpu_rs_phys_read32(struct vgpu_rs_dev *d, u32 off);
 void vgpu_rs_phys_write32(struct vgpu_rs_dev *d, u32 off, u32 val);
-void vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
-			  void *buf, size_t len, bool write);
+int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
+			 void *buf, size_t len, bool write);
 int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len);
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
@@ -181,9 +196,11 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev);
 int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object);
+bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_siblings_drained);
 
 /* VFIO-mdev lifecycle implemented in vgpu_rs_mdev.c */
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
+void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
 
 #endif /* VGPU_RS_KMOD_H */

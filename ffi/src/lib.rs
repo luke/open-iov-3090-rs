@@ -30,10 +30,18 @@ use vgpu_hw::traits::{Clock, GspQueue, HwError, Mmio};
 
 mod boot_ffi;
 pub use boot_ffi::*;
+mod ce_ffi;
+pub use ce_ffi::*;
 mod heap_ffi;
 pub use heap_ffi::*;
 mod mdev_ffi;
 pub use mdev_ffi::*;
+mod mmu_ffi;
+pub use mmu_ffi::*;
+mod rpc_ffi;
+pub use rpc_ffi::*;
+mod tcb_ffi;
+pub use tcb_ffi::*;
 
 #[cfg(kani)]
 mod kani_proofs;

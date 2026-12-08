@@ -13,10 +13,37 @@
 
 use core::ptr;
 
+use super::ce_ffi::{
+    VgpuCeBatchSummaryC, VgpuCeChanRegsC, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1,
+    vgpu_ce_batch_size_v1, vgpu_ce_plan_phys_vid_v1, vgpu_ce_precopy_entries_valid_v1,
+    vgpu_ce_precopy_monotonic_valid_v1, vgpu_ce_precopy_remap_kind_v1,
+};
+use super::mmu_ffi::{
+    vgpu_ga102_va_indices_v1, vgpu_gmmu_decode_pde_v1, vgpu_translate_bar1_leaf_v1,
+    vgpu_translate_vas_leaf_v1,
+};
+use super::rpc_ffi::{
+    vgpu_rpc_patch_pci_bar1_v1, vgpu_rpc_patch_static_info_v1, vgpu_rpc_remap_chan_chid_v1,
+    vgpu_rpc_remap_chan_upg_v1, vgpu_rpc_validate_fb_buf_v1, vgpu_rpc_validate_root_handle_v1,
+};
+use super::tcb_ffi::{
+    VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_FENCE_UNKNOWN,
+    VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_PREEMPT, VgpuBar1LayoutC, VgpuBar1SlotC,
+    VgpuBar1SyncState, VgpuChanSubmitState, VgpuDoorbellTicket, VgpuFenceQueue, VgpuPendingFenceC,
+    VgpuReleaseFsm, vgpu_bar1_layout_v1, vgpu_bar1_slot_v1, vgpu_bar1_sync_begin,
+    vgpu_bar1_sync_finish, vgpu_bar1_sync_init, vgpu_bar1_sync_needs, vgpu_build_sys_leaf_v1,
+    vgpu_build_vid_leaf_v1, vgpu_chan_submit_begin_prepare, vgpu_chan_submit_commit_doorbell,
+    vgpu_chan_submit_init, vgpu_chan_submit_note_flushed, vgpu_chan_submit_publish_active,
+    vgpu_fence_eval_progress, vgpu_fence_queue_get, vgpu_fence_queue_init, vgpu_fence_queue_push,
+    vgpu_policy_deferred_icmd_v1, vgpu_policy_engine_runlist_v1, vgpu_policy_foreign_root_v1,
+    vgpu_policy_internal_ctrl_v1, vgpu_release_init, vgpu_release_is_quarantined,
+    vgpu_release_is_reusable, vgpu_release_step,
+};
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_INVALID, VGPU_CE_VERDICT_BAD_HEADER,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND, VGPU_OK,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND,
+    VGPU_ERR_QUARANTINE, VGPU_OK,
     VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
     VGPU_VOL_FORCE0, VGPU_VOL_FORCE1, VGPU_VOL_GUEST, VgpuAllowlistDecision, VgpuCeGuard,
     VgpuCeHit, VgpuHostBoot, VgpuPhysCePlan, VgpuTokenMap, VgpuWprLayout, vgpu_allowlist_decide,
@@ -839,5 +866,705 @@ fn prove_rebar_bar1_layout_and_slot_isolation() {
             assert!(pd0_a + BAR1_FULL_PD0_HALF_BYTES <= pd0_b || pd0_b + BAR1_FULL_PD0_HALF_BYTES <= pd0_a);
             assert!(pts_a + BAR1_REBAR_SLOT_PT_STRIDE <= pts_b || pts_b + BAR1_REBAR_SLOT_PT_STRIDE <= pts_a);
         }
+    }
+}
+
+#[kani::proof]
+fn prove_stale_ticket_cannot_commit() {
+    let mut st = VgpuChanSubmitState {
+        lifecycle: 0,
+        reserved: 0,
+        incarnation: 0,
+        mirror_epoch: 0,
+        last_committed_seq: 0,
+    };
+    unsafe {
+        assert_eq!(vgpu_chan_submit_init(&mut st), VGPU_OK);
+        let inc: u64 = kani::any();
+        kani::assume(inc > 0 && inc < u64::MAX - 2);
+        assert_eq!(vgpu_chan_submit_begin_prepare(&mut st, inc), VGPU_OK);
+
+        // Ticket while still Preparing must NEVER commit.
+        let t_prep = VgpuDoorbellTicket {
+            incarnation: inc,
+            seq: 1,
+            required_mirror_epoch: 0,
+            pre_sync_ok: 1,
+            vm_quarantined: 0,
+        };
+        assert_eq!(vgpu_chan_submit_commit_doorbell(&mut st, &t_prep), 0);
+
+        // Publish Active after protection + mirror + flush succeed.
+        assert_eq!(vgpu_chan_submit_publish_active(&mut st, 1, 1, 1), VGPU_OK);
+        let epoch: u64 = kani::any();
+        assert_eq!(vgpu_chan_submit_note_flushed(&mut st, epoch), VGPU_OK);
+
+        // Arbitrary ticket: commit iff all invariants hold.
+        let ticket = VgpuDoorbellTicket {
+            incarnation: kani::any(),
+            seq: kani::any(),
+            required_mirror_epoch: kani::any(),
+            pre_sync_ok: kani::any(),
+            vm_quarantined: kani::any(),
+        };
+        let committed = vgpu_chan_submit_commit_doorbell(&mut st, &ticket);
+        let expected = ticket.pre_sync_ok != 0
+            && ticket.vm_quarantined == 0
+            && ticket.incarnation == inc
+            && epoch >= ticket.required_mirror_epoch
+            && ticket.seq > 0;
+        assert_eq!(committed != 0, expected);
+        // Replay of the exact same ticket must NEVER commit a second time.
+        if committed != 0 {
+            assert_eq!(vgpu_chan_submit_commit_doorbell(&mut st, &ticket), 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_two_pending_fences_survive_and_unknown_never_completes() {
+    let mut q_storage = core::mem::MaybeUninit::<VgpuFenceQueue>::uninit();
+    unsafe {
+        let qp = q_storage.as_mut_ptr();
+        assert_eq!(vgpu_fence_queue_init(qp), VGPU_OK);
+
+        let f1 = VgpuPendingFenceC {
+            active: 1,
+            chan_idx: 1,
+            chan_incarnation: 10,
+            uaddr: 0x1000,
+            userd_is_sys: 1,
+            gp_entries: 1024,
+            put_target: 5,
+            sem_valid: 1,
+            sem_pa: 0x2000,
+            sem_is_sys: 1,
+            sem_val: 42,
+            dirty_full: 0,
+            dirty_cnt: 1,
+            dirty_pages: [0x3000, 0, 0, 0, 0, 0, 0, 0],
+            age: 0,
+            reserved: 0,
+        };
+        let mut f2 = f1;
+        f2.chan_idx = 2;
+        f2.chan_incarnation = 20;
+        f2.put_target = 9;
+        f2.sem_val = 99;
+        f2.dirty_pages[0] = 0x4000;
+
+        let mut s1 = 99u32;
+        let mut s2 = 99u32;
+        assert_eq!(vgpu_fence_queue_push(qp, &f1, &mut s1), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_push(qp, &f2, &mut s2), VGPU_OK);
+        assert_ne!(s1, s2);
+
+        let mut out1 = f1;
+        let mut out2 = f2;
+        assert_eq!(vgpu_fence_queue_get(qp, s1, &mut out1), 1);
+        assert_eq!(vgpu_fence_queue_get(qp, s2, &mut out2), 1);
+        assert_eq!(out1.chan_idx, 1);
+        assert_eq!(out1.sem_val, 42);
+        assert_eq!(out2.chan_idx, 2);
+        assert_eq!(out2.sem_val, 99);
+
+        // Failed GP read or failed semaphore read MUST return Unknown (never Completed).
+        let gp_get: u32 = kani::any();
+        let sem_cur: u32 = kani::any();
+        assert_eq!(
+            vgpu_fence_eval_progress(1, 0, gp_get, 5, 1024, 1, 1, sem_cur, 42),
+            VGPU_FENCE_UNKNOWN
+        );
+        assert_eq!(
+            vgpu_fence_eval_progress(1, 1, gp_get, 5, 1024, 1, 0, sem_cur, 42),
+            VGPU_FENCE_UNKNOWN
+        );
+        assert_eq!(
+            vgpu_fence_eval_progress(0, 0, gp_get, 5, 1024, 0, 0, sem_cur, 42),
+            VGPU_FENCE_UNKNOWN
+        );
+    }
+}
+
+#[kani::proof]
+fn prove_bar1_sync_and_release_quarantine_fail_closed() {
+    let mut b1 = VgpuBar1SyncState {
+        dirty_gen: 0,
+        synced_gen: 0,
+        synced: 0,
+        quarantined: 0,
+    };
+    unsafe {
+        assert_eq!(vgpu_bar1_sync_init(&mut b1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&b1), 1);
+        let mut g = 0u64;
+        assert_eq!(vgpu_bar1_sync_begin(&b1, &mut g), VGPU_OK);
+        // Alloc or PD0 read failure must NOT disarm pending dirty work.
+        assert_ne!(vgpu_bar1_sync_finish(&mut b1, g, 0, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&b1), 1);
+        assert_eq!(b1.synced, 0);
+        // Flush failure must permanently quarantine without marking synced.
+        assert_eq!(vgpu_bar1_sync_finish(&mut b1, g, 1, 1, 0), VGPU_ERR_QUARANTINE);
+        assert_eq!(b1.quarantined, 1);
+        assert_eq!(b1.synced, 0);
+        // Once quarantined, subsequent finish cannot recover.
+        assert_eq!(vgpu_bar1_sync_finish(&mut b1, g, 1, 1, 1), VGPU_ERR_QUARANTINE);
+        assert_eq!(b1.synced, 0);
+    }
+
+    // Release FSM: failed step transitions permanently to Quarantined, never reusable.
+    let mut rel_storage = core::mem::MaybeUninit::<VgpuReleaseFsm>::uninit();
+    unsafe {
+        let rp = rel_storage.as_mut_ptr();
+        assert_eq!(vgpu_release_init(rp, 1, 1, 0x2000_0000, 0x8000_0000), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CLOSE_ADMISSION, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_PREEMPT, 0), VGPU_ERR_QUARANTINE);
+        assert_eq!(vgpu_release_is_quarantined(rp), 1);
+        assert_eq!(vgpu_release_is_reusable(rp), 0);
+    }
+}
+
+#[kani::proof]
+fn prove_bar1_layout_v1_forced_fallback_and_slot_overflow() {
+    let mut l = VgpuBar1LayoutC {
+        bar1_phys_len: 0,
+        pool_bytes: 0,
+        rebar_mode: 0,
+        pd1_count: 0,
+        max_slots: 0,
+        pd0_slots_per_vm: 0,
+        mmap_size_per_vm: 0,
+        gsp_reserved_bytes: 0,
+        pd0_pool_off: 0,
+        scratch_off: 0,
+    };
+    let mut slot = VgpuBar1SlotC {
+        hw_bar1_off: 0,
+        mmap_size: 0,
+        pd0_pa: 0,
+        pd0_bytes: 0,
+        pt_small_pa: 0,
+        pt_big_pa: 0,
+        pt_big_stride: 0,
+        pd1_index: 0,
+        pd0_slots: 0,
+    };
+    unsafe {
+        // Forced legacy fallback on an 8 GiB BAR1 produces 3 x 64 MiB.
+        assert_eq!(
+            vgpu_bar1_layout_v1(8u64 << 30, 16u64 << 20, VGPU_BAR1_MODE_CAP_LEGACY, &mut l),
+            VGPU_OK
+        );
+        assert_eq!(l.rebar_mode, 0);
+        assert_eq!(l.max_slots, 3);
+        assert_eq!(l.mmap_size_per_vm, 64u64 << 20);
+
+        // Full 8 GiB layout + overflow base address must be rejected cleanly.
+        assert_eq!(
+            vgpu_bar1_layout_v1(8u64 << 30, 16u64 << 20, VGPU_BAR1_MODE_CAP_FULL, &mut l),
+            VGPU_OK
+        );
+        assert_eq!(l.rebar_mode, 1);
+        assert_eq!(l.max_slots, 24);
+        let bad_base: u64 = u64::MAX - 0x100;
+        let s: u32 = kani::any();
+        kani::assume(s < 24);
+        assert_eq!(vgpu_bar1_slot_v1(&l, s, bad_base, 0x5_ef40_0000, &mut slot), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_bar1_slot_v1(&l, s, 0x5_f010_0000, bad_base, &mut slot), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_bar1_slot_v1(&l, s, 0x5_f010_0000, 0x5_ef40_0000, &mut slot), VGPU_OK);
+        assert!(slot.hw_bar1_off >= 512u64 << 20);
+        assert_eq!(slot.mmap_size, 256u64 << 20);
+    }
+}
+
+#[kani::proof]
+fn prove_policy_roles_and_unknowns() {
+    let cmd: u32 = kani::any();
+    let cls = cmd & 0xffff_0000;
+    let internal_ok = vgpu_policy_internal_ctrl_v1(cmd);
+    if cls != 0x2080_0000 && cls != 0x0080_0000 && cls != 0x0000_0000 {
+        assert_eq!(internal_ok, 0);
+    } else {
+        assert_eq!(internal_ok, 1);
+    }
+
+    let icmd: u32 = kani::any();
+    let def_ok = vgpu_policy_deferred_icmd_v1(icmd);
+    if icmd == 0x2080_012b {
+        assert_eq!(def_ok, 1);
+    } else if icmd == 0x2080_0a6c || icmd == 0 {
+        assert_eq!(def_ok, 0);
+    }
+
+    let gh: u32 = kani::any();
+    let pfx = gh & 0xffff_0000;
+    if (pfx >= 0xc1a1_0000 && pfx <= 0xc1b8_0000) || (pfx >= 0xc1d1_0000 && pfx <= 0xc1df_0000) {
+        assert_eq!(vgpu_policy_foreign_root_v1(gh, 0, 0xc1d0_0001, 1), 1);
+    }
+    assert_eq!(vgpu_policy_foreign_root_v1(0xc1d0_0001, 0, 0xc1d0_0001, 0), 1);
+    assert_eq!(vgpu_policy_foreign_root_v1(0xc1d0_0001, 0, 0xc1d0_0001, 1), 0);
+
+    let rl: u32 = kani::any();
+    if rl > 6 || rl == 5 {
+        assert_eq!(vgpu_policy_engine_runlist_v1(rl, 0, 1, 0, 1, 1), 0);
+    }
+}
+
+#[kani::proof]
+fn prove_build_vid_leaf_v1_alignment_slice_and_ro() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let gpte: u64 = kani::any();
+    let force_ro: u32 = kani::any();
+    let mut hpte: u64 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_build_vid_leaf_v1(sl_base, sl_size, gpte, 0x1000, 0, 0, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_build_vid_leaf_v1(sl_base, sl_size, gpte, 0x2000, 0, 0, &mut hpte),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_build_vid_leaf_v1(sl_base, sl_size, gpte, 0x1_0000, force_ro, 0, &mut hpte);
+        if rc == VGPU_OK {
+            let h_pa = ((hpte >> 8) & 0x01ff_ffff) << 12;
+            assert!(h_pa >= sl_base);
+            assert!(h_pa - sl_base <= sl_size - 0x1_0000);
+            assert_eq!(h_pa & 0xffff, 0);
+            assert!((hpte >> 56) <= 0x06);
+            if force_ro != 0 {
+                assert_ne!(hpte & (1u64 << 6), 0);
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_build_sys_leaf_v1_clears_priv_and_sanitizes_kind() {
+    let gpte: u64 = kani::any();
+    let hdma: u64 = kani::any();
+    let mut hpte: u64 = 0;
+
+    unsafe {
+        assert_eq!(vgpu_build_sys_leaf_v1(gpte, hdma, 0x1000, ptr::null_mut()), VGPU_ERR_INVAL);
+        let rc = vgpu_build_sys_leaf_v1(gpte, hdma, 0x1000, &mut hpte);
+        if rc == VGPU_OK {
+            assert_ne!(hpte & 1, 0);
+            let ap = (hpte >> 1) & 3;
+            assert!(ap == 2 || ap == 3);
+            assert_eq!(hpte & (1u64 << 5), 0);
+            assert!((hpte >> 56) <= 0x06);
+            assert_eq!(((hpte >> 8) & 0x0fff_ffff_ffff) << 12, hdma);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_ga102_va_indices_8bit_pd0_and_pde_decode() {
+    let va: u64 = kani::any();
+    let mut idx = [0u16; 7];
+    unsafe {
+        assert_eq!(vgpu_ga102_va_indices_v1(va, ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_ga102_va_indices_v1(va, idx.as_mut_ptr()), VGPU_OK);
+        assert!(idx[0] < 4); // 2-bit PD3
+        assert!(idx[1] < 512); // 9-bit PD2
+        assert!(idx[2] < 512); // 9-bit PD1
+        assert!(idx[3] < 256); // 8-bit PD0 (never 9-bit!)
+        assert!(idx[4] < 32); // 5-bit PT_BIG
+        assert!(idx[5] < 512); // 9-bit PT_SMALL
+        assert!(idx[6] < 4096); // 12-bit off4k
+
+        let entry: u64 = kani::any();
+        let mut pa: u64 = 0;
+        let tag = vgpu_gmmu_decode_pde_v1(entry, 0, &mut pa);
+        if tag == 2 || tag == 3 {
+            assert_eq!(entry & 1, 0);
+            assert_eq!(pa & 0xfff, 0);
+        }
+        let big_tag = vgpu_gmmu_decode_pde_v1(entry, 1, &mut pa);
+        if big_tag == 2 || big_tag == 3 {
+            assert_eq!(entry & 1, 0);
+            assert_eq!(pa & 0xff, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_astra_c1_bar1_exclusion_and_vas_ro() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let inst: u64 = 0x0010_6000;
+    let insts = [inst];
+    let gpte: u64 = kani::any();
+    unsafe {
+        // BAR1: any leaf overlapping inst_base MUST be zero (INVALID).
+        let bar1_h = vgpu_translate_bar1_leaf_v1(sl_base, sl_size, gpte, 0x1000, insts.as_ptr(), 1);
+        if bar1_h != 0 {
+            let gpa = ((gpte >> 8) & 0x01ff_ffff) << 12;
+            assert!(gpa != inst);
+        }
+        // VAS: any valid leaf overlapping inst_base MUST have READ_ONLY (bit 6) set.
+        let vas_h = vgpu_translate_vas_leaf_v1(sl_base, sl_size, gpte, 0x1_0000, insts.as_ptr(), 1);
+        if vas_h != 0 {
+            let gpa = ((gpte >> 8) & 0x01ff_ffff) << 12;
+            if gpa <= inst && gpa + 0x1_0000 > inst {
+                assert_ne!(vas_h & (1u64 << 6), 0);
+            }
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_precopy_rejects_mixed_unmap_sparse() {
+    let w0: u64 = kani::any();
+    let w1: u64 = kani::any();
+    let mut buf = [0u8; 16];
+    let b0 = w0.to_le_bytes();
+    let b1 = w1.to_le_bytes();
+    buf[0..8].copy_from_slice(&b0);
+    buf[8..16].copy_from_slice(&b1);
+
+    unsafe {
+        assert_eq!(vgpu_ce_precopy_entries_valid_v1(ptr::null(), 16), 0);
+        let ok = vgpu_ce_precopy_entries_valid_v1(buf.as_ptr(), 16);
+        let both_valid = (w0 & 7) != 0 && (w1 & 7) != 0;
+        assert_eq!(ok != 0, both_valid);
+        // Specifically: valid word0 + invalid(0x0) or sparse(0x8) word1 MUST be rejected!
+        if (w0 & 7) != 0 && (w1 == 0 || w1 == 8) {
+            assert_eq!(ok, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_precopy_log_blocks_mixed_copy_fill_overlap() {
+    use vgpu_core::ce_precopy::PreCopyRangeLog;
+
+    let mut log = PreCopyRangeLog::new();
+    let a: u64 = kani::any();
+    let alen: u64 = kani::any();
+    let b: u64 = kani::any();
+    let blen: u64 = kani::any();
+    kani::assume(alen >= 8 && alen <= 0x4_0000 && (alen & 7) == 0);
+    kani::assume(blen >= 8 && blen <= 0x4_0000 && (blen & 7) == 0);
+    kani::assume((a & 7) == 0 && a <= u64::MAX - alen);
+    kani::assume((b & 7) == 0 && b <= u64::MAX - blen);
+
+    assert!(log.check_and_record(a, alen));
+    let second_ok = log.check_and_record(b, blen);
+    let overlaps = a < b + blen && b < a + alen;
+    assert_eq!(second_ok, !overlaps);
+
+    // REMAP fill kind MUST reject remap_ca with low 3 bits == 0 (0x0 invalid or 0x8 sparse).
+    let rc_comp: u32 = kani::any();
+    let rc_ca: u32 = kani::any();
+    let dspan: u64 = kani::any();
+    let kind = vgpu_ce_precopy_remap_kind_v1(rc_comp, rc_ca, dspan);
+    if (rc_ca & 7) == 0 {
+        assert_eq!(kind, 0);
+    }
+    if kind != 0 {
+        assert!(kind == 1 || kind == 2);
+        assert!(dspan >= 8 && (dspan & 7) == 0);
+    }
+}
+
+#[kani::proof]
+fn prove_ce_phys_vid_dst_blocks_inst_base_and_oob() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let inst: u64 = 0x0010_0000;
+    let insts = [inst];
+    let g_pa: u64 = kani::any();
+    let span: u64 = kani::any();
+    let is_dst: u32 = kani::any();
+    let mut h_pa: u64 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_ce_plan_phys_vid_v1(sl_base, sl_size, g_pa, span, 1, insts.as_ptr(), 1, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_ce_plan_phys_vid_v1(sl_base, sl_size, g_pa, span, is_dst, insts.as_ptr(), 1, &mut h_pa);
+        if rc == VGPU_OK {
+            assert!(span > 0);
+            assert!(g_pa <= sl_size && span <= sl_size - g_pa);
+            assert_eq!(h_pa, sl_base + g_pa);
+            if is_dst != 0 {
+                // Astra C1: destination write cannot touch [inst, inst + 0x1000).
+                assert!(g_pa + span <= inst || g_pa >= inst + 0x1000);
+            }
+        } else {
+            assert_eq!(h_pa, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_root_handle_and_bank_isolation() {
+    let hc: u32 = kani::any();
+    let is_internal: u32 = kani::any();
+    let mut host_hc: u32 = 0;
+    let pfx: u32 = 0xc1a2_0000;
+
+    unsafe {
+        assert_eq!(
+            vgpu_rpc_validate_root_handle_v1(hc, pfx, is_internal, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_rpc_validate_root_handle_v1(hc, pfx, is_internal, &mut host_hc);
+        if rc == VGPU_OK {
+            assert_eq!(is_internal, 0);
+            if hc != 0 {
+                let g_pfx = hc & 0xffff_0000;
+                assert!(!(g_pfx >= 0xc1a1_0000 && g_pfx <= 0xc1b8_0000));
+                assert!(!(g_pfx >= 0xc1d1_0000 && g_pfx <= 0xc1df_0000));
+                assert_eq!(host_hc, (hc & 0xffff) | pfx);
+            }
+        }
+    }
+
+    // Disjoint per-VM ChID and UPG banks across VM 1 vs VM 2.
+    let c1: u32 = kani::any();
+    let c2: u32 = kani::any();
+    let mut hc1: u32 = 0;
+    let mut hc2: u32 = 0;
+    unsafe {
+        if c1 != 0xffff_ffff
+            && c2 != 0xffff_ffff
+            && vgpu_rpc_remap_chan_chid_v1(c1, 1, &mut hc1) == VGPU_OK
+            && vgpu_rpc_remap_chan_chid_v1(c2, 2, &mut hc2) == VGPU_OK
+        {
+            assert_ne!(hc1, hc2);
+        }
+    }
+
+    let f1: u32 = kani::any();
+    let f2: u32 = kani::any();
+    let mut hf1: u32 = 0;
+    let mut hf2: u32 = 0;
+    unsafe {
+        if (f1 & 0x0020_0000) != 0
+            && (f2 & 0x0020_0000) != 0
+            && vgpu_rpc_remap_chan_upg_v1(f1, 1, &mut hf1) == VGPU_OK
+            && vgpu_rpc_remap_chan_upg_v1(f2, 2, &mut hf2) == VGPU_OK
+        {
+            assert_ne!((hf1 >> 12) & 0x1ff, (hf2 >> 12) & 0x1ff);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_fb_buf_blocks_inst_base_and_oob() {
+    let sl_base: u64 = 0x2000_0000;
+    let sl_size: u64 = 0x4000_0000;
+    let inst: u64 = 0x0010_0000;
+    let insts = [inst];
+    let gpa: u64 = kani::any();
+    let esz: u64 = kani::any();
+    let mut hfb: u64 = 0;
+
+    unsafe {
+        assert_eq!(
+            vgpu_rpc_validate_fb_buf_v1(sl_base, sl_size, gpa, esz, 1, insts.as_ptr(), 1, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let rc = vgpu_rpc_validate_fb_buf_v1(sl_base, sl_size, gpa, esz, 1, insts.as_ptr(), 1, &mut hfb);
+        if rc == VGPU_OK {
+            assert!(esz > 0);
+            assert!(gpa <= sl_size && esz <= sl_size - gpa);
+            assert_eq!(hfb, sl_base + gpa);
+            assert!(gpa + esz <= inst || gpa >= inst + 0x1000);
+        } else {
+            assert_eq!(hfb, 0);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_pci_bar1_clamp_and_static_info_bounds() {
+    let mut bar_buf = [0u8; 80];
+    let bar_cnt: u32 = kani::any();
+    bar_buf[24..28].copy_from_slice(&bar_cnt.to_le_bytes());
+
+    unsafe {
+        assert_eq!(vgpu_rpc_patch_pci_bar1_v1(ptr::null_mut(), 80, 0x1000_0000), 0);
+        assert_eq!(vgpu_rpc_patch_pci_bar1_v1(bar_buf.as_mut_ptr(), 79, 0x1000_0000), 0);
+        let patched = vgpu_rpc_patch_pci_bar1_v1(bar_buf.as_mut_ptr(), 80, 0x1000_0000);
+        if bar_cnt >= 2 {
+            assert_eq!(patched, 1);
+            assert_eq!(u32::from_le_bytes([bar_buf[60], bar_buf[61], bar_buf[62], bar_buf[63]]), 256);
+            assert_eq!(
+                u64::from_le_bytes([
+                    bar_buf[64], bar_buf[65], bar_buf[66], bar_buf[67],
+                    bar_buf[68], bar_buf[69], bar_buf[70], bar_buf[71],
+                ]),
+                0x1000_0000
+            );
+        } else {
+            assert_eq!(patched, 0);
+        }
+
+        // Short static_info buffer or too-small slice MUST return VGPU_ERR_INVAL.
+        let mut short_buf = [0u8; 32];
+        assert_eq!(
+            vgpu_rpc_patch_static_info_v1(short_buf.as_mut_ptr(), 32, 0x8000_0000),
+            VGPU_ERR_INVAL
+        );
+    }
+}
+
+/// Kani harness #32 (Astra Review Critical #1): symbolic `PD0.big` discrimination
+/// proves a non-leaf with valid PDE aperture and `VOL=1` NEVER decodes as `Sparse`.
+#[kani::proof]
+fn prove_pd0_big_vol_dir_never_sparse() {
+    use vgpu_core::gmmu_ga102::{CANONICAL_SPARSE, Pd0BigEntry, decode_ga102_pd0_big};
+
+    let raw: u64 = kani::any();
+    let d = decode_ga102_pd0_big(raw);
+    let is_leaf = (raw & 1) != 0;
+    let ap = (raw >> 1) & 3;
+    if !is_leaf && ap != 0 {
+        assert!(!matches!(d, Pd0BigEntry::Sparse));
+        if ap == 1 {
+            assert!(matches!(d, Pd0BigEntry::DirVid(_)));
+        } else {
+            assert!(matches!(d, Pd0BigEntry::DirSys(_)));
+        }
+    }
+    if matches!(d, Pd0BigEntry::Sparse) {
+        assert!(!is_leaf && ap == 0 && (raw & 8) != 0);
+        assert_eq!(CANONICAL_SPARSE, 0x8);
+    }
+}
+
+/// Kani harness #33 (Astra Review High #8 + monotonic PD0): proves
+/// `vgpu_ce_precopy_monotonic_valid_v1` rejects any `0x8` sparse entry or
+/// clearing of a non-zero slot, and `PreCopyRangeLog` rejects unaligned
+/// destinations and overlaps with earlier deferred writes.
+#[kani::proof]
+fn prove_ce_monotonic_precopy_and_deferred_log() {
+    use vgpu_core::ce_precopy::PreCopyRangeLog;
+
+    let old_b: [u8; 16] = kani::any();
+    let new_b: [u8; 16] = kani::any();
+    let ok = unsafe { vgpu_ce_precopy_monotonic_valid_v1(old_b.as_ptr(), new_b.as_ptr(), 16) };
+    if ok == 1 {
+        assert!((new_b[0] & 7) != 0 || (new_b[8] & 7) != 0);
+        if (new_b[0] & 7) == 0 {
+            assert_eq!(new_b[0..8], [0u8; 8]);
+            assert_eq!(old_b[0..8], [0u8; 8]);
+        }
+        if (new_b[8] & 7) == 0 {
+            assert_eq!(new_b[8..16], [0u8; 8]);
+            assert_eq!(old_b[8..16], [0u8; 8]);
+        }
+    }
+
+    let mut log = PreCopyRangeLog::new();
+    let h_pa: u64 = kani::any();
+    kani::assume(h_pa < (1u64 << 40));
+    if (h_pa & 7) != 0 {
+        assert!(!log.can_record(h_pa, 16));
+    } else {
+        log.record_deferred(h_pa, 16);
+        assert!(!log.can_record(h_pa, 16));
+        assert!(!log.check_and_record(h_pa, 16));
+    }
+}
+
+/// Kani harness #34 (Astra Review Medium #14): proves `vgpu_ce_batch_finish_v1`
+/// rejects null output arrays when capacity > 0 and never reports more copied
+/// entries than capacity.
+#[kani::proof]
+#[kani::unwind(5)]
+fn prove_ce_batch_finish_ffi_contract() {
+    let mut storage = [0u64; 1024];
+    let regs = VgpuCeChanRegsC {
+        carry_non_ce_skip: 0,
+        subch_mask: 0x10,
+        pad: [0; 3],
+        src_pm: 1,
+        dst_pm: 0,
+        in_hi: 0,
+        in_lo: 0,
+        out_hi: 0,
+        out_lo: 0,
+        pitch_in: 0,
+        pitch_out: 0,
+        line_len: 16,
+        line_cnt: 1,
+        remap_ca: 0,
+        remap_cb: 0,
+        remap_comp: 0,
+        ce_sem_hi: 0,
+        ce_sem_lo: 0,
+        ce_sem_pay: 0,
+        host_sem_hi: 0,
+        host_sem_lo: 0,
+        host_sem_pay: 0,
+        host_sem_hi2: 0,
+        host_sem_lo2: 0,
+        host_sem_pay2: 0,
+    };
+    let mut sum = core::mem::MaybeUninit::<VgpuCeBatchSummaryC>::uninit();
+    let mut dirty_out = [0u64; 2];
+    let mut miss_out = [0u64; 2];
+
+    unsafe {
+        assert!(vgpu_ce_batch_size_v1() <= core::mem::size_of_val(&storage));
+        let st_ptr = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+        assert_eq!(
+            vgpu_ce_batch_init_v1(st_ptr, &regs, 1, 0, 0x1_0000_0000, 0x1000_0000, ptr::null(), 0),
+            VGPU_OK
+        );
+        // Seed nonempty dirty_pages and miss_vas lists so truncation at zero, short,
+        // and exact capacities is actually exercised (Astra Round-2 #14).
+        let st_mut = &mut *st_ptr.cast::<vgpu_hw::mdev_ce::CeBatchState>();
+        st_mut.dirty_pages[0] = 0x1000;
+        st_mut.dirty_pages[1] = 0x2000;
+        st_mut.dirty_cnt = 2;
+        st_mut.miss_vas[0] = 0x0020_0000;
+        st_mut.miss_vas[1] = 0x0040_0000;
+        st_mut.miss_va_cnt = 2;
+
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(st_ptr, sum.as_mut_ptr(), ptr::null_mut(), 2, miss_out.as_mut_ptr(), 2),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_ce_batch_finish_v1(st_ptr, sum.as_mut_ptr(), dirty_out.as_mut_ptr(), 2, ptr::null_mut(), 2),
+            VGPU_ERR_INVAL
+        );
+        let dcap: u32 = kani::any();
+        let mcap: u32 = kani::any();
+        kani::assume(dcap <= 2 && mcap <= 2);
+        let rc = vgpu_ce_batch_finish_v1(
+            st_ptr,
+            sum.as_mut_ptr(),
+            dirty_out.as_mut_ptr(),
+            dcap,
+            miss_out.as_mut_ptr(),
+            mcap,
+        );
+        assert_eq!(rc, VGPU_OK);
+        let s = sum.assume_init();
+        assert_eq!(s.dirty_cnt, dcap.min(2));
+        assert_eq!(s.miss_va_cnt, mcap.min(2));
+        if dcap >= 1 {
+            assert_eq!(dirty_out[0], 0x1000);
+        }
+        if dcap >= 2 {
+            assert_eq!(dirty_out[1], 0x2000);
+        }
+        if mcap >= 1 {
+            assert_eq!(miss_out[0], 0x0020_0000);
+        }
+        if mcap >= 2 {
+            assert_eq!(miss_out[1], 0x0040_0000);
+        }
+        assert_eq!(s.batch_dirty_full, u32::from(dcap < 2 || mcap < 2));
     }
 }

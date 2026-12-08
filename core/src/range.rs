@@ -168,11 +168,27 @@ pub fn page_span_count(gpa: u64, size: u64) -> (r: Option<(u64, u64)>)
         Some(e) => e,
         None => return None,
     };
-    let last_byte = end - 1;
-    let first_pfn = gpa / PAGE_SIZE_4K;
-    let last_pfn = last_byte / PAGE_SIZE_4K;
-    let first_page = first_pfn * PAGE_SIZE_4K;
-    let page_count = (last_pfn - first_pfn) + 1;
+    let last_byte = match end.checked_sub(1) {
+        Some(b) => b,
+        None => return None,
+    };
+    let first_pfn = gpa >> 12;
+    let last_pfn = last_byte >> 12;
+    let first_page = gpa & !0xfffu64;
+    proof {
+        assert((gpa >> 12u64) == gpa / 0x1000u64) by (bit_vector);
+        assert((last_byte >> 12u64) == last_byte / 0x1000u64) by (bit_vector);
+        assert((gpa & !0xfffu64) == (gpa / 0x1000u64) * 0x1000u64) by (bit_vector);
+        assert((last_byte >> 12u64) <= 0x000f_ffff_ffff_ffffu64) by (bit_vector);
+    }
+    let diff = match last_pfn.checked_sub(first_pfn) {
+        Some(d) => d,
+        None => return None,
+    };
+    let page_count = match diff.checked_add(1) {
+        Some(c) => c,
+        None => return None,
+    };
     Some((first_page, page_count))
 }
 

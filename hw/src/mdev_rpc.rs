@@ -1,0 +1,2751 @@
+//! Safe, `#![no_std]`, `#![forbid(unsafe_code)]` GSP-RM RPC mediator replacing
+//! C `guest_handle_one_rpc` and `mdev_translate_mem_desc` (Phase 5).
+//!
+//! Architecture:
+//! - Every payload byte read/write is bounds-checked via `.get()` / `.get_mut()`
+//!   (panic-never; zero raw pointer arithmetic on untrusted guest buffers).
+//! - Every security/isolation decision delegates directly to Verus-verified
+//!   functions in `vgpu_core` (`rpc_med`, `allowlist`, `ce_precopy`).
+//! - Kernel locking and hardware I/O stay strictly inside atomic `RpcMedOps`
+//!   callbacks implemented by `vgpu_rs_mdev.c` (`prepare -> effect -> finish`
+//!   with zero lock nesting across FFI and zero re-entrant mutable borrows).
+
+#![allow(
+    missing_docs,
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::struct_excessive_bools,
+    clippy::verbose_bit_mask,
+    clippy::similar_names
+)]
+
+use vgpu_core::allowlist::{
+    Action, PolicyMode, classify_deferred_icmd, classify_internal_ctrl, decide_rpc_fn,
+};
+use vgpu_core::rpc_med::{
+    AllocClassKind, CtrlLocalAction, STATIC_INFO_MIN_LEN, classify_alloc_class,
+    classify_ctrl_local, compute_guest_work_token, patch_gsp_static_info, patch_pci_bar1_info,
+    remap_chan_chid, remap_chan_upg, validate_alloc_mem_bounds, validate_guest_root_alloc_handle,
+    validate_promote_bounds, validate_rpc_fb_buf,
+};
+use vgpu_core::types::VramSlice;
+
+pub const RPC_FN_SET_GUEST_SYS_INFO: u32 = 1;
+pub const RPC_FN_ALLOC_MEMORY: u32 = 4;
+pub const RPC_FN_FREE: u32 = 10;
+pub const RPC_FN_DUP_OBJECT: u32 = 21;
+pub const RPC_FN_UNLOAD_GUEST: u32 = 47;
+pub const RPC_FN_SET_PAGE_DIR: u32 = 54;
+pub const RPC_FN_GET_GSP_STATIC_INFO: u32 = 65;
+pub const RPC_FN_UPDATE_BAR_PDE: u32 = 70;
+pub const RPC_FN_GSP_SET_SYS_INFO: u32 = 72;
+pub const RPC_FN_SET_REGISTRY: u32 = 73;
+pub const RPC_FN_GSP_RM_CONTROL: u32 = 76;
+pub const RPC_FN_UNSET_PAGE_DIR: u32 = 79;
+pub const RPC_FN_GSP_RM_ALLOC: u32 = 103;
+
+/// NV_ERR_GENERIC (`0x1f`) and NV_ERR_NOT_SUPPORTED (`0x56`).
+pub const NV_ERR_GENERIC: u32 = 0x1f;
+pub const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
+
+/// Maximum channel `inst_base` snapshot entries checked for Astra C1 exclusion.
+pub const RPC_MAX_CHAN_INSTS: usize = 128;
+
+/// Static per-mdev immutable context passed to [`mdev_handle_rpc_v1`].
+#[derive(Debug, Clone, Copy)]
+pub struct RpcVmCfg {
+    pub vm_id: u32,
+    pub handle_prefix: u32,
+    pub slice: VramSlice,
+    pub guest_bar1_bytes: u64,
+    pub has_rusd: bool,
+    pub rusd_dma: u64,
+}
+
+/// Pre-alloc action returned by [`RpcMedOps::alloc_engine_pre`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnginePreAction {
+    Forward,
+    EmulatedGoldenOk,
+}
+
+/// Global singleton acquisition state (`0x20800afe` / `0x20800a9f`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingletonClaim {
+    EmulateOk,
+    Claimed,
+    FailBusy,
+}
+
+/// Golden `PROMOTE_CTX` (`0x2080012b` on `0xbaba0045`) coordination result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoldenPromoteAction {
+    ProceedForward,
+    EmulatedOk,
+    TimeoutFail,
+}
+
+/// Decoded channel allocation metadata passed to [`RpcMedOps::alloc_chan_commit`].
+#[derive(Debug, Clone, Copy)]
+pub struct ChanAllocCommit {
+    pub hc: u32,
+    pub hp: u32,
+    pub ho: u32,
+    pub host_hc: u32,
+    pub flags: u32,
+    pub h_vaspace: u32,
+    pub cid: u32,
+    pub gp_offset: u64,
+    pub gp_entries: u32,
+    pub eng_type: u32,
+    pub inst_base: u64,
+    pub inst_is_sys: bool,
+    pub errn_base: u64,
+    pub errn_is_sys: bool,
+    pub userd_base: u64,
+    pub userd_is_sys: bool,
+}
+
+/// VAS reserved PDE level descriptor (`0x90f10106`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VasReserveLevel {
+    pub pa: u64,
+    pub ap: u32,
+    pub page_shift: u8,
+}
+
+/// Decoded `PROMOTE_CTX` entry passed for golden replay inspection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PromoteEntryMeta {
+    pub gpa: u64,
+    pub esz: u64,
+    pub pattr: u32,
+    pub bid: u16,
+}
+
+/// Atomic kernel-effect callbacks provided by `vgpu_rs_mdev.c`.
+pub trait RpcMedOps {
+    /// Post a status reply record back into the guest status queue.
+    fn post_reply(&mut self, fn_num: u32, rpc_res: u32, rpc_seq: u32, payload: &[u8]);
+
+    /// Forward an encoded host request `tx` to real GSP-RM, writing reply bytes
+    /// into `rsp` and returning `Some((rpc_res, rsp_len))` on transport success.
+    fn host_raw_rpc(&mut self, fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)>;
+
+    /// Copy the host's boot-time `GET_GSP_STATIC_INFO` snapshot into `rsp`,
+    /// returning `Some(len)` if present and valid.
+    fn copy_static_info_snapshot(&mut self, rsp: &mut [u8]) -> Option<usize>;
+
+    /// Remap a guest handle into host namespace (`None` if foreign/unmapped).
+    fn remap_handle_in(&mut self, guest_h: u32) -> Option<u32>;
+
+    /// Return `true` iff `h` is a host-internal GSP handle (`hInternalClient/Device/Subdevice`).
+    fn is_internal_handle(&mut self, h: u32) -> bool;
+
+    /// Pin a single 4 KiB guest sysmem GPA and return its host DMA address.
+    fn pin_gpa(&mut self, gpa: u64) -> Option<u64>;
+
+    /// Pin a contiguous (or bounce-allocated) guest sysmem buffer `[gpa, gpa + sz)`.
+    fn pin_contig_or_dma(&mut self, gpa: u64, sz: u64) -> Option<u64>;
+
+    /// Snapshot active channel `inst_base` GPAs into `out`, returning count.
+    fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize;
+
+    /// Apply `UPDATE_BAR_PDE` (`fn = 70`) host state & hardware BAR1 sync/revoke.
+    fn on_update_bar_pde(&mut self, bar_type: u32, entry: u64, shift: u64);
+
+    /// Apply `UNLOADING_GUEST_DRIVER` (`fn = 47`) checked teardown; returns `true` on clean completion.
+    fn on_unload_guest(&mut self) -> bool;
+
+    /// Check whether per-VM root client table has a free slot.
+    fn alloc_root_has_slot(&mut self) -> bool;
+
+    /// Commit `ALLOC_ROOT` into HandleMap + root client table (freeing `host_hc`
+    /// on host if insertion fails). Returns `true` on success.
+    fn alloc_root_commit(&mut self, guest_hc: u32, host_hc: u32, hcls: u32) -> bool;
+
+    /// Check whether per-VM channel table has a free slot.
+    fn alloc_chan_has_slot(&mut self) -> bool;
+
+    /// Commit newly allocated channel, enforce Astra C1 `inst_base` protection,
+    /// and bind initial work submit token.
+    fn alloc_chan_commit(&mut self, info: &ChanAllocCommit);
+
+    /// Commit newly allocated TSG (`0xa06c`).
+    fn alloc_tsg_commit(&mut self, hc: u32, hp: u32, ho: u32);
+
+    /// Pre-forward hook for engine object allocation (`GR`/`CE`/`NVDEC`/`NVENC`).
+    fn alloc_engine_pre(&mut self, hc: u32, hp: u32, ho: u32, hcls: u32) -> EnginePreAction;
+
+    /// Post-forward hook for engine object allocation (re-query token + golden snap).
+    fn alloc_engine_post(&mut self, hc: u32, hp: u32, host_hc: u32, hcls: u32);
+
+    /// Acquire transactional global singleton (`0x20800afe` / `0x20800a9f`).
+    fn ctrl_singleton_acquire(&mut self, cmd: u32) -> SingletonClaim;
+
+    /// Complete or quarantine a claimed global singleton after host RPC returns.
+    fn ctrl_singleton_finish(&mut self, cmd: u32, transport_ok: bool, ctrl_status: u32);
+
+    /// Execute `0x90f10106` (`COPY_SERVER_RESERVED_PDES`) under `pt_lock`,
+    /// mutating each `levels[k].pa` to `nd->dma` and `levels[k].ap` to `4`.
+    fn ctrl_vas_copy_reserved_pdes(&mut self, va_lo: u64, levels: &mut [VasReserveLevel]) -> bool;
+
+    /// Coordinate golden `PROMOTE_CTX` (`ch_ho == 0xbaba0045` with `bid 10|11`).
+    fn ctrl_golden_promote_try(
+        &mut self,
+        ch_ho: u32,
+        entries: &[PromoteEntryMeta],
+    ) -> GoldenPromoteAction;
+
+    /// Record golden buffer descriptor (`bid 9..=11`) while owning golden capture.
+    /// Returns `Some(0)` to keep the normal translated PA, `Some(pf_pa)` to redirect
+    /// firmware capture into a PF-owned buffer unmapped from the guest (Astra R2 #11),
+    /// or `None` if PF-owned capture allocation failed (caller aborts `PROMOTE_CTX`).
+    fn ctrl_golden_promote_record(
+        &mut self,
+        bid: u16,
+        is_sys: bool,
+        gpa: u64,
+        hdma: u64,
+        sz: u64,
+    ) -> Option<u64>;
+
+    /// Release or quarantine golden capture ownership if `PROMOTE_CTX` failed.
+    /// When `firmware_visible` is `true` (request already submitted to GSP-RM,
+    /// e.g. ambiguous transport failure or firmware rejection), firmware-visible
+    /// PF capture buffers MUST be quarantined and kept allocated until confirmed
+    /// GSP teardown rather than freed immediately (Astra Round-3 #11).
+    fn ctrl_golden_promote_abort(&mut self, firmware_visible: bool);
+
+    /// Synchronize guest VAS (and optionally mark BAR1-mapped PTs dirty).
+    fn ctrl_sync_vas(&mut self, mark_bar1_pts_dirty: bool);
+
+    /// Query all unbound channel work tokens after `GPFIFO_SCHEDULE`/`TSG` bind.
+    fn ctrl_query_unbound_tokens(&mut self);
+
+    /// Bind `host_tok` on channel `(hc, ho)` with derived `guest_tok`.
+    /// Returns `Some(final_guest_tok)` if the channel was found and bound.
+    fn ctrl_bind_work_token(&mut self, hc: u32, ho: u32, host_tok: u32) -> Option<u32>;
+
+    /// Check if `FREE(hr, ho)` targets an emulated golden engine object and clear it.
+    fn free_check_emul_golden(&mut self, hr: u32, ho: u32) -> bool;
+
+    /// Commit `FREE(hr, hp, ho)` cascade (root client / TSG / channels / tokens / set_pd3).
+    fn free_commit(&mut self, hr: u32, hp: u32, ho: u32, host_hr: u32);
+
+    /// Reserve `set_pd3` slot and mirror guest PD3 root for `SET_PAGE_DIR` (`fn = 54`).
+    fn set_pd_prepare_and_mirror(
+        &mut self,
+        hc: u32,
+        hvas: u32,
+        gpa: u64,
+        pdb_sys: bool,
+    ) -> Option<(i32, u64)>;
+
+    /// Commit `set_pd3` slot after GSP accepts `SET_PAGE_DIR`.
+    fn set_pd_commit(
+        &mut self,
+        slot_idx: i32,
+        hc: u32,
+        hd: u32,
+        hvas: u32,
+        gpa: u64,
+        pdb_sys: bool,
+        mirror_dma: u64,
+    );
+
+    /// Retire matching `set_pd3` entries after GSP accepts `UNSET_PAGE_DIR` (`fn = 79`).
+    fn unset_pd_commit(&mut self, hc: u32, hvas: u32);
+}
+
+// ---------------------------------------------------------------------------
+// Panic-free little-endian slice helpers
+// ---------------------------------------------------------------------------
+
+fn rd_u16(b: &[u8], off: usize) -> Option<u16> {
+    let s = b.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([*s.first()?, *s.get(1)?]))
+}
+
+fn rd_u32(b: &[u8], off: usize) -> Option<u32> {
+    let s = b.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([
+        *s.first()?,
+        *s.get(1)?,
+        *s.get(2)?,
+        *s.get(3)?,
+    ]))
+}
+
+fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
+    let lo = rd_u32(b, off)?;
+    let hi = rd_u32(b, off.checked_add(4)?)?;
+    Some((u64::from(hi) << 32) | u64::from(lo))
+}
+
+fn copy_bytes(dst: &mut [u8], src: &[u8]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = s;
+    }
+}
+
+fn wr_u32(b: &mut [u8], off: usize, v: u32) -> bool {
+    let Some(end) = off.checked_add(4) else {
+        return false;
+    };
+    let Some(dst) = b.get_mut(off..end) else {
+        return false;
+    };
+    copy_bytes(dst, &v.to_le_bytes());
+    true
+}
+
+fn wr_u64(b: &mut [u8], off: usize, v: u64) -> bool {
+    let Some(end) = off.checked_add(8) else {
+        return false;
+    };
+    let Some(dst) = b.get_mut(off..end) else {
+        return false;
+    };
+    copy_bytes(dst, &v.to_le_bytes());
+    true
+}
+
+fn copy_slice(dst: &mut [u8], src: &[u8]) -> bool {
+    let Some(d) = dst.get_mut(..src.len()) else {
+        return false;
+    };
+    copy_bytes(d, src);
+    true
+}
+
+/// Confirmed firmware RPC success requires transport success (caller checked
+/// `Some((rpc_res, rsp_len))`), outer GSP-RM result `rpc_res == 0`, reply
+/// payload containing the inner status word at `st_off`, AND inner status `== 0`
+/// (Astra Review Finding #5).
+fn rpc_confirmed_ok(rpc_res: u32, rsp_slice: &[u8], st_off: usize) -> bool {
+    rpc_res == 0 && rd_u32(rsp_slice, st_off) == Some(0)
+}
+
+/// Remap a non-internal guest handle:
+/// - `0` passes through as `0`.
+/// - Internal host handles (`0xc1d0_0001` etc.) are ALWAYS rejected (`None`).
+/// - Root/client handles are remapped through the per-VM `HandleMap` to their
+///   host-allocated `0xc1a1..` client handle (foreign VM root prefixes are
+///   rejected by `validate_guest_root_alloc_handle` and `is_foreign_root_handle`).
+/// - Client-scoped child handles (whose namespace is already isolated by the
+///   remapped host root client handle) pass through unchanged on a `HandleMap`
+///   miss, while still being rejected if they collide with internal host handles.
+fn remap_guest_non_internal<O: RpcMedOps>(ops: &mut O, h: u32) -> Option<u32> {
+    if h == 0 {
+        return Some(0);
+    }
+    if ops.is_internal_handle(h) {
+        return None;
+    }
+    let rh = ops.remap_handle_in(h)?;
+    if rh == 0 { None } else { Some(rh) }
+}
+
+/// Translate one 24-byte `NV_MEMORY_DESC_PARAMS` in place (`replaces mdev_translate_mem_desc`).
+fn translate_mem_desc<O: RpcMedOps>(cfg: &RpcVmCfg, ops: &mut O, desc: &mut [u8]) -> bool {
+    let (Some(base), Some(size), Some(aspace)) = (rd_u64(desc, 0), rd_u64(desc, 8), rd_u32(desc, 16))
+    else {
+        return false;
+    };
+    if size == 0 {
+        return true;
+    }
+    if base.checked_add(size).is_none() {
+        return false;
+    }
+    match aspace {
+        2 => {
+            // ADDR_FBMEM
+            let Some(host_fb) = validate_rpc_fb_buf(cfg.slice, base, size, false, &[], 0) else {
+                return false;
+            };
+            wr_u64(desc, 0, host_fb)
+        }
+        1 => {
+            // ADDR_SYSMEM
+            let Some(hpa) = ops.pin_contig_or_dma(base, size) else {
+                return false;
+            };
+            wr_u64(desc, 0, hpa)
+        }
+        _ => false,
+    }
+}
+
+/// Translate a single FBMEM/SYSMEM context buffer entry (`PROMOTE_CTX` / `INITIALIZE_CTX`),
+/// enforcing Astra C1 (`inst_base` exclusion) on FBMEM.
+fn translate_ctx_buf<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    insts: &[u64; RPC_MAX_CHAN_INSTS],
+    inst_cnt: usize,
+    gpa: u64,
+    esz: u64,
+    pattr: u32,
+) -> Option<(u64, u64)> {
+    if (pattr & 0x3u32) == 0 {
+        let hfb = validate_rpc_fb_buf(cfg.slice, gpa, esz, true, insts, inst_cnt)?;
+        Some((hfb, 0))
+    } else {
+        let hdma = ops.pin_contig_or_dma(gpa, esz)?;
+        Some((hdma, hdma))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-RPC handlers
+// ---------------------------------------------------------------------------
+
+fn handle_static_info<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    rsp: &mut [u8],
+) {
+    let rsp_len = if let Some(len) = ops.copy_static_info_snapshot(rsp) {
+        if len >= STATIC_INFO_MIN_LEN && len <= rsp.len() {
+            len
+        } else {
+            let Some((res, len2)) = ops.host_raw_rpc(RPC_FN_GET_GSP_STATIC_INFO, req, rsp) else {
+                ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
+                return;
+            };
+            if res != 0 || len2 < STATIC_INFO_MIN_LEN || len2 > rsp.len() {
+                let err = if res != 0 { res } else { NV_ERR_GENERIC };
+                let slice = rsp.get(..len2.min(rsp.len())).unwrap_or(&[]);
+                ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, slice);
+                return;
+            }
+            len2
+        }
+    } else {
+        let Some((res, len2)) = ops.host_raw_rpc(RPC_FN_GET_GSP_STATIC_INFO, req, rsp) else {
+            ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
+            return;
+        };
+        if res != 0 || len2 < STATIC_INFO_MIN_LEN || len2 > rsp.len() {
+            let err = if res != 0 { res } else { NV_ERR_GENERIC };
+            let slice = rsp.get(..len2.min(rsp.len())).unwrap_or(&[]);
+            ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, slice);
+            return;
+        }
+        len2
+    };
+
+    let Some(rsp_slice) = rsp.get_mut(..rsp_len) else {
+        ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
+        return;
+    };
+    if !patch_gsp_static_info(rsp_slice, cfg.slice.size) {
+        ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
+        return;
+    }
+    ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, 0, rpc_seq, rsp_slice);
+}
+
+fn handle_alloc_memory<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    let (Some(hc), Some(hcls), Some(pg_cnt)) = (rd_u32(req, 0), rd_u32(req, 12), rd_u32(req, 40))
+    else {
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let Some(host_hc) = remap_guest_non_internal(ops, hc) else {
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if !validate_alloc_mem_bounds(req.len(), pg_cnt) || !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let _ = wr_u32(tx_slice, 0, host_hc);
+
+    let mut i: u32 = 0;
+    while i < pg_cnt {
+        let Some(off) = usize::try_from(i)
+            .ok()
+            .and_then(|v| v.checked_mul(8))
+            .and_then(|v| v.checked_add(56))
+        else {
+            ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        let Some(p) = rd_u64(tx_slice, off) else {
+            ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if hcls == 0x82 {
+            // NV01_MEMORY_LIST_FBMEM
+            let Some(host_fb) = validate_rpc_fb_buf(cfg.slice, p, 0x1000, false, &[], 0) else {
+                ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            let _ = wr_u64(tx_slice, off, host_fb);
+        } else if hcls == 0x81 {
+            // NV01_MEMORY_LIST_SYSTEM
+            let Some(hpa) = ops.pin_gpa(p) else {
+                ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            let _ = wr_u64(tx_slice, off, hpa);
+        } else {
+            ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        i = i.saturating_add(1);
+    }
+
+    let Some((rpc_res, rsp_len)) = ops.host_raw_rpc(RPC_FN_ALLOC_MEMORY, tx_slice, rsp) else {
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let out_len = rsp_len.min(rsp.len());
+    if let Some(rsp_slice) = rsp.get_mut(..out_len) {
+        if rsp_slice.len() >= 4 {
+            let _ = wr_u32(rsp_slice, 0, hc);
+        }
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, rpc_res, rpc_seq, rsp_slice);
+    } else {
+        ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+    }
+}
+
+fn handle_rm_alloc<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    const CHAN_DESC_OFFS: [usize; 6] = [144, 168, 192, 216, 248, 272];
+
+    let (Some(hc), Some(hp), Some(ho), Some(hcls)) = (
+        rd_u32(req, 0),
+        rd_u32(req, 4),
+        rd_u32(req, 8),
+        rd_u32(req, 12),
+    ) else {
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+
+    let kind = classify_alloc_class(hcls);
+    if kind == AllocClassKind::DisplaylessReject {
+        if tx_slice.len() >= 20 {
+            let _ = wr_u32(tx_slice, 16, NV_ERR_NOT_SUPPORTED);
+        }
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_NOT_SUPPORTED, rpc_seq, tx_slice);
+        return;
+    }
+
+    let mut host_hc = hc;
+    let mut saved_dev_share: u32 = 0;
+    let mut saved_ret_hc: u32 = 0;
+    let mut saved_ev_hc: u32 = 0;
+    let mut saved_ev_src: u32 = 0;
+    let mut saved_cflags: u32 = 0;
+    let mut saved_eng_type: u32 = 0;
+    let mut patched_cflags = false;
+    let mut saved_descs = [[0u8; 24]; 6];
+
+    if kind == AllocClassKind::Root && tx_slice.len() >= 32 {
+        if !ops.alloc_root_has_slot() {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let is_int = ops.is_internal_handle(hc);
+        let Some(mapped_root) = validate_guest_root_alloc_handle(hc, cfg.handle_prefix, is_int)
+        else {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if hc != 0 {
+            host_hc = mapped_root;
+            let _ = wr_u32(tx_slice, 0, host_hc);
+            let _ = wr_u32(tx_slice, 4, host_hc);
+            let _ = wr_u32(tx_slice, 8, host_hc);
+            if tx_slice.len() >= 36 {
+                let _ = wr_u32(tx_slice, 32, host_hc);
+            }
+        }
+    } else {
+        let (Some(rhc), Some(rhp)) = (
+            remap_guest_non_internal(ops, hc),
+            remap_guest_non_internal(ops, hp),
+        ) else {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        host_hc = rhc;
+        let _ = wr_u32(tx_slice, 0, rhc);
+        let _ = wr_u32(tx_slice, 4, rhp);
+
+        match kind {
+            AllocClassKind::Device if tx_slice.len() >= 40 => {
+                saved_dev_share = rd_u32(tx_slice, 36).unwrap_or(0);
+                if saved_dev_share != 0 {
+                    let Some(rh) = ops.remap_handle_in(saved_dev_share) else {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    };
+                    if rh == 0 {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    }
+                    let _ = wr_u32(tx_slice, 36, rh);
+                }
+            }
+            AllocClassKind::ReturnClient if tx_slice.len() >= 36 => {
+                saved_ret_hc = rd_u32(tx_slice, 32).unwrap_or(0);
+                if saved_ret_hc != 0 {
+                    let Some(rh) = ops.remap_handle_in(saved_ret_hc) else {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    };
+                    if rh == 0 {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    }
+                    let _ = wr_u32(tx_slice, 32, rh);
+                }
+            }
+            AllocClassKind::Event if tx_slice.len() >= 40 => {
+                saved_ev_hc = rd_u32(tx_slice, 32).unwrap_or(0);
+                saved_ev_src = rd_u32(tx_slice, 36).unwrap_or(0);
+                if saved_ev_hc != 0 {
+                    let Some(rh) = ops.remap_handle_in(saved_ev_hc) else {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    };
+                    if rh == 0 {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    }
+                    let _ = wr_u32(tx_slice, 32, rh);
+                }
+                if saved_ev_src != 0 {
+                    let Some(rh) = ops.remap_handle_in(saved_ev_src) else {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    };
+                    if rh == 0 {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    }
+                    let _ = wr_u32(tx_slice, 36, rh);
+                }
+            }
+            AllocClassKind::Channel => {
+                if tx_slice.len() < 32 + 296 || !ops.alloc_chan_has_slot() {
+                    ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                }
+                saved_cflags = rd_u32(tx_slice, 32 + 20).unwrap_or(0);
+                saved_eng_type = rd_u32(tx_slice, 32 + 128).unwrap_or(0);
+                let Some((host_cflags, did_patch)) = remap_chan_upg(saved_cflags, cfg.vm_id) else {
+                    ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                };
+                if did_patch {
+                    let _ = wr_u32(tx_slice, 32 + 20, host_cflags);
+                    patched_cflags = true;
+                }
+                let mut k = 0usize;
+                while k < 6 {
+                    let Some(&rel) = CHAN_DESC_OFFS.get(k) else {
+                        break;
+                    };
+                    let off = 32usize.saturating_add(rel);
+                    let Some(dp) = tx_slice.get_mut(off..off.saturating_add(24)) else {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    };
+                    if let Some(save) = saved_descs.get_mut(k) {
+                        copy_bytes(save, dp);
+                    }
+                    if !translate_mem_desc(cfg, ops, dp) {
+                        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    }
+                    k = k.saturating_add(1);
+                }
+            }
+            AllocClassKind::EngineGr
+            | AllocClassKind::EngineCe
+            | AllocClassKind::EngineNvdec
+            | AllocClassKind::EngineNvenc
+                if ops.alloc_engine_pre(hc, hp, ho, hcls) == EnginePreAction::EmulatedGoldenOk =>
+            {
+                let mut emul_len = req.len();
+                if emul_len > rsp.len() {
+                    emul_len = rsp.len();
+                }
+                if let (Some(src), Some(dst)) = (req.get(..emul_len), rsp.get_mut(..emul_len)) {
+                    copy_bytes(dst, src);
+                    if dst.len() >= 20 {
+                        let _ = wr_u32(dst, 16, 0);
+                    }
+                    ops.post_reply(RPC_FN_GSP_RM_ALLOC, 0, rpc_seq, dst);
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_ALLOC, tx_slice, rsp) else {
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let rsp_len = rsp_len_raw.min(rsp.len());
+    let Some(rsp_slice) = rsp.get_mut(..rsp_len) else {
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let alloc_ok = rpc_confirmed_ok(rpc_res, rsp_slice, 16);
+
+    /* Validate channel ALLOC reply envelope BEFORE the generic `len >= 20` branch so
+     * 0..19-byte outer-success replies (missing inner status) and 20..327-byte success
+     * replies NEVER forward outer status 0 without committing channel ownership
+     * (Astra R9 #10). On explicit firmware rejections (rpc_res != 0 or inner != 0),
+     * build the reply from the saved guest `req` (never echoing host-translated handles
+     * or descriptor addresses back to the guest, Astra R10). */
+    if kind == AllocClassKind::Channel {
+        if rpc_res != 0 {
+            let inner = rd_u32(rsp_slice, 16).unwrap_or(rpc_res);
+            let rej_len = req.len().min(rsp.len());
+            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+                copy_bytes(dst, src);
+                if dst.len() >= 20 {
+                    let _ = wr_u32(dst, 16, inner);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, dst);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, req);
+            }
+            return;
+        }
+        let Some(inner_status) = rd_u32(rsp_slice, 16) else {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if inner_status != 0 {
+            let rej_len = req.len().min(rsp.len());
+            if let (Some(dst), Some(src)) = (rsp.get_mut(..rej_len), req.get(..rej_len)) {
+                copy_bytes(dst, src);
+                if dst.len() >= 20 {
+                    let _ = wr_u32(dst, 16, inner_status);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, dst);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, req);
+            }
+            return;
+        }
+        if rsp_slice.len() < 32 + 296 {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+    }
+
+    if kind == AllocClassKind::Root && alloc_ok {
+        let mut chosen = rd_u32(rsp_slice, 32).unwrap_or(host_hc);
+        if chosen == 0 {
+            chosen = host_hc;
+        }
+        if !ops.alloc_root_commit(hc, chosen, hcls) {
+            ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let _ = wr_u32(rsp_slice, 0, hc);
+        let _ = wr_u32(rsp_slice, 4, hc);
+        let _ = wr_u32(rsp_slice, 8, hc);
+        if rsp_slice.len() >= 36 {
+            let _ = wr_u32(rsp_slice, 32, hc);
+        }
+    } else if rsp_slice.len() >= 20 {
+        let _ = wr_u32(rsp_slice, 0, hc);
+        let _ = wr_u32(rsp_slice, 4, hp);
+        if kind == AllocClassKind::Device && saved_dev_share != 0 && rsp_slice.len() >= 40 {
+            let _ = wr_u32(rsp_slice, 36, saved_dev_share);
+        }
+        if kind == AllocClassKind::ReturnClient && saved_ret_hc != 0 && rsp_slice.len() >= 36 {
+            let _ = wr_u32(rsp_slice, 32, saved_ret_hc);
+        }
+        if kind == AllocClassKind::Event && rsp_slice.len() >= 40 {
+            if saved_ev_hc != 0 {
+                let _ = wr_u32(rsp_slice, 32, saved_ev_hc);
+            }
+            if saved_ev_src != 0 {
+                let _ = wr_u32(rsp_slice, 36, saved_ev_src);
+            }
+        }
+        if kind == AllocClassKind::Tsg && alloc_ok {
+            ops.alloc_tsg_commit(hc, hp, ho);
+        }
+        if kind == AllocClassKind::Channel {
+            if alloc_ok && rsp_slice.len() < 32 + 296 {
+                // Reject malformed short success reply rather than forwarding success
+                // without committing channel ownership (Astra R8 #10).
+                ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            if rsp_slice.len() >= 32 + 296 {
+                if patched_cflags {
+                    let _ = wr_u32(rsp_slice, 32 + 20, saved_cflags);
+                }
+                let mut k = 0usize;
+                while k < 6 {
+                    if let (Some(&rel), Some(save)) = (CHAN_DESC_OFFS.get(k), saved_descs.get(k)) {
+                        let off = 32usize.saturating_add(rel);
+                        if let Some(dp) = rsp_slice.get_mut(off..off.saturating_add(24)) {
+                            copy_bytes(dp, save);
+                        }
+                    }
+                    k = k.saturating_add(1);
+                }
+                if alloc_ok {
+                    let rsp_eng = rd_u32(rsp_slice, 32 + 128).unwrap_or(0);
+                    let info = ChanAllocCommit {
+                        hc,
+                        hp,
+                        ho,
+                        host_hc,
+                        flags: rd_u32(rsp_slice, 32 + 20).unwrap_or(0),
+                        h_vaspace: rd_u32(rsp_slice, 32 + 28).unwrap_or(0),
+                        cid: rd_u32(rsp_slice, 32 + 132).unwrap_or(0),
+                        gp_offset: rd_u64(rsp_slice, 32 + 8).unwrap_or(0),
+                        gp_entries: rd_u32(rsp_slice, 32 + 16).unwrap_or(0),
+                        eng_type: if rsp_eng != 0 { rsp_eng } else { saved_eng_type },
+                        inst_base: saved_descs.first().and_then(|d| rd_u64(d, 0)).unwrap_or(0),
+                        inst_is_sys: saved_descs.first().and_then(|d| rd_u32(d, 16)) == Some(1),
+                        errn_base: saved_descs.get(4).and_then(|d| rd_u64(d, 0)).unwrap_or(0),
+                        errn_is_sys: saved_descs.get(4).and_then(|d| rd_u32(d, 16)) == Some(1),
+                        userd_base: saved_descs.get(1).and_then(|d| rd_u64(d, 0)).unwrap_or(0),
+                        userd_is_sys: saved_descs.get(1).and_then(|d| rd_u32(d, 16)) == Some(1),
+                    };
+                    ops.alloc_chan_commit(&info);
+                }
+            }
+        }
+    }
+
+    if alloc_ok
+        && matches!(
+            kind,
+            AllocClassKind::EngineGr
+                | AllocClassKind::EngineCe
+                | AllocClassKind::EngineNvdec
+                | AllocClassKind::EngineNvenc
+        )
+    {
+        ops.alloc_engine_post(hc, hp, host_hc, hcls);
+    }
+
+    ops.post_reply(RPC_FN_GSP_RM_ALLOC, rpc_res, rpc_seq, rsp_slice);
+}
+
+fn handle_rm_control<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    inst_snap: &mut [u64; RPC_MAX_CHAN_INSTS],
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    let (Some(hc), Some(ho), Some(cmd)) = (rd_u32(req, 0), rd_u32(req, 4), rd_u32(req, 8)) else {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+
+    // Local displayless / UVM global buffer / NVLink short-circuits.
+    match classify_ctrl_local(cmd) {
+        CtrlLocalAction::DisplaylessNotSupported | CtrlLocalAction::EmulateNvlinkNotSupported => {
+            if tx_slice.len() >= 16 {
+                let _ = wr_u32(tx_slice, 12, NV_ERR_NOT_SUPPORTED);
+            }
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
+            return;
+        }
+        CtrlLocalAction::EmulateUvmOk => {
+            if tx_slice.len() >= 16 {
+                let _ = wr_u32(tx_slice, 12, 0);
+            }
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
+            return;
+        }
+        CtrlLocalAction::Forward => {}
+    }
+
+    if ops.is_internal_handle(hc) && classify_internal_ctrl(cmd) != Action::Forward {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_NOT_SUPPORTED, rpc_seq, req);
+        return;
+    }
+    let host_hc = if hc == 0 {
+        0
+    } else {
+        match ops.remap_handle_in(hc) {
+            Some(v) if v != 0 => v,
+            _ => {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+        }
+    };
+    let host_ho = if ho == 0 {
+        0
+    } else {
+        match ops.remap_handle_in(ho) {
+            Some(v) if v != 0 => v,
+            _ => {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+        }
+    };
+
+    // Transactional global singletons (0x20800afe / 0x20800a9f).
+    let mut sgl_claimed = false;
+    if cmd == 0x2080_0afe || cmd == 0x2080_0a9f {
+        match ops.ctrl_singleton_acquire(cmd) {
+            SingletonClaim::EmulateOk => {
+                if tx_slice.len() >= 16 {
+                    let _ = wr_u32(tx_slice, 12, 0);
+                }
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
+                return;
+            }
+            SingletonClaim::Claimed => sgl_claimed = true,
+            SingletonClaim::FailBusy => {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+        }
+    }
+
+    let _ = wr_u32(tx_slice, 0, host_hc);
+    let _ = wr_u32(tx_slice, 4, host_ho);
+
+    let mut saved_vas = [VasReserveLevel::default(); 6];
+    let mut saved_vas_cnt: usize = 0;
+
+    let mut saved_p_hc: u32 = 0;
+    let mut saved_p_chc: u32 = 0;
+    let mut saved_p_chid: u32 = 0;
+    let mut saved_p_chid_off = false;
+    let mut saved_promote_pa = [0u64; 16];
+    let mut saved_promote_cnt: usize = 0;
+    let mut saved_init_pa: u64 = 0;
+    let mut saved_gr_hc: u32 = 0;
+    let mut saved_gr_hc_off: usize = 0;
+    let mut saved_rusd_pa: u64 = 0;
+    let mut saved_fault_pa = [0u64; 2];
+    let mut saved_fault_set = false;
+    let mut saved_def_icmd: u32 = 0;
+    let mut saved_def_hc_va: u32 = 0;
+    let mut saved_def_hd_va: u32 = 0;
+    let mut saved_def_bhc: u32 = 0;
+    let mut saved_def_bchc: u32 = 0;
+    let mut saved_def_chid: u32 = 0;
+    let mut saved_def_chid_off = false;
+
+    // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
+    if cmd == 0x90f1_0106 {
+        let (Some(va_lo), Some(num)) = (rd_u64(tx_slice, 24 + 16), rd_u32(tx_slice, 24 + 32))
+        else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        let num_u = usize::try_from(num).unwrap_or(usize::MAX);
+        let need = num_u.saturating_mul(24).saturating_add(64);
+        if num_u > 6 || need > tx_slice.len() {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let mut lvls = [VasReserveLevel::default(); 6];
+        let mut k = 0usize;
+        while k < num_u {
+            let off = 64usize.saturating_add(k.saturating_mul(24));
+            let (Some(gpa), Some(ap), Some(&ps)) = (
+                rd_u64(tx_slice, off),
+                rd_u32(tx_slice, off.saturating_add(16)),
+                tx_slice.get(off.saturating_add(20)),
+            ) else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            if let Some(s) = saved_vas.get_mut(k) {
+                *s = VasReserveLevel {
+                    pa: gpa,
+                    ap,
+                    page_shift: ps,
+                };
+            }
+            if let Some(l) = lvls.get_mut(k) {
+                *l = VasReserveLevel {
+                    pa: gpa,
+                    ap,
+                    page_shift: ps,
+                };
+            }
+            k = k.saturating_add(1);
+        }
+        saved_vas_cnt = num_u;
+        let Some(lvl_slice) = lvls.get_mut(..num_u) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if !ops.ctrl_vas_copy_reserved_pdes(va_lo, lvl_slice) {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        k = 0;
+        while k < num_u {
+            let off = 64usize.saturating_add(k.saturating_mul(24));
+            if let Some(l) = lvl_slice.get(k) {
+                let _ = wr_u64(tx_slice, off, l.pa);
+                let _ = wr_u32(tx_slice, off.saturating_add(16), l.ap);
+            }
+            k = k.saturating_add(1);
+        }
+    }
+
+    // 2. Direct PROMOTE_CTX (0x2080012b) / EVICT_CTX (0x2080012c) / INITIALIZE_CTX (0x2080012d)
+    if cmd == 0x2080_012b || cmd == 0x2080_012c || cmd == 0x2080_012d {
+        let min_len = if cmd == 0x2080_012b {
+            24 + 48
+        } else if cmd == 0x2080_012d {
+            24 + 56
+        } else {
+            24 + 16
+        };
+        if tx_slice.len() < min_len {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        saved_p_hc = rd_u32(tx_slice, 24 + 4).unwrap_or(0);
+        saved_p_chid = rd_u32(tx_slice, 24 + 8).unwrap_or(0);
+        saved_p_chc = rd_u32(tx_slice, 24 + 12).unwrap_or(0);
+        let (Some(rh1), Some(rh2)) = (
+            remap_guest_non_internal(ops, saved_p_hc),
+            remap_guest_non_internal(ops, saved_p_chc),
+        ) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if saved_p_hc != 0 {
+            let _ = wr_u32(tx_slice, 24 + 4, rh1);
+        }
+        if saved_p_chc != 0 {
+            let _ = wr_u32(tx_slice, 24 + 12, rh2);
+        }
+        let Some((host_chid, chid_patched)) = remap_chan_chid(saved_p_chid, cfg.vm_id) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if chid_patched {
+            let _ = wr_u32(tx_slice, 24 + 8, host_chid);
+            saved_p_chid_off = true;
+        }
+
+        if cmd == 0x2080_012b {
+            let cnt = rd_u32(tx_slice, 24 + 40).unwrap_or(u32::MAX);
+            let ch_ho = rd_u32(tx_slice, 24 + 16).unwrap_or(0);
+            if !validate_promote_bounds(tx_slice.len(), 24 + 48, cnt) {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            let cnt_u = usize::try_from(cnt).unwrap_or(0);
+            saved_promote_cnt = cnt_u;
+
+            let mut metas = [PromoteEntryMeta::default(); 16];
+            let mut is_golden = false;
+            let mut k = 0usize;
+            while k < cnt_u {
+                let off = 72usize.saturating_add(k.saturating_mul(32));
+                let meta = PromoteEntryMeta {
+                    gpa: rd_u64(tx_slice, off).unwrap_or(0),
+                    esz: rd_u64(tx_slice, off.saturating_add(16)).unwrap_or(0),
+                    pattr: rd_u32(tx_slice, off.saturating_add(24)).unwrap_or(0),
+                    bid: rd_u16(tx_slice, off.saturating_add(28)).unwrap_or(0),
+                };
+                if meta.bid == 10 || meta.bid == 11 {
+                    is_golden = true;
+                }
+                if let Some(m) = metas.get_mut(k) {
+                    *m = meta;
+                }
+                if let Some(s) = saved_promote_pa.get_mut(k) {
+                    *s = meta.gpa;
+                }
+                k = k.saturating_add(1);
+            }
+            // Validate ALL PROMOTE_CTX destinations (slice bounds + inst_base exclusion
+            // + non-overflow + distinct golden bid 10/11 IDs) BEFORE golden replay or
+            // first-capture allocation (Astra Round-2 #11 & Round-3 #11).
+            let inst_cnt = ops.snapshot_insts(inst_snap);
+            let mut seen_b10 = false;
+            let mut seen_b11 = false;
+            k = 0;
+            while k < cnt_u {
+                if let Some(meta) = metas.get(k) {
+                    if ch_ho == 0xbaba_0045 {
+                        if meta.bid == 10 {
+                            if seen_b10 {
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            }
+                            seen_b10 = true;
+                        } else if meta.bid == 11 {
+                            if seen_b11 {
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            }
+                            seen_b11 = true;
+                        }
+                    }
+                    if meta.gpa != 0 && meta.esz != 0 {
+                        if (meta.pattr & 0x3u32) == 0 {
+                            if validate_rpc_fb_buf(
+                                cfg.slice, meta.gpa, meta.esz, true, inst_snap, inst_cnt,
+                            )
+                            .is_none()
+                            {
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            }
+                        } else if meta.esz > 0x0100_0000u64
+                            || meta.gpa.checked_add(meta.esz).is_none()
+                        {
+                            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                            return;
+                        }
+                    }
+                }
+                k = k.saturating_add(1);
+            }
+            if ch_ho == 0xbaba_0045 && is_golden {
+                if !seen_b10 || !seen_b11 {
+                    ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                }
+                let mslice = metas.get(..cnt_u).unwrap_or(&[]);
+                match ops.ctrl_golden_promote_try(ch_ho, mslice) {
+                    GoldenPromoteAction::TimeoutFail => {
+                        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    }
+                    GoldenPromoteAction::EmulatedOk => {
+                        if let Some(dst) = rsp.get_mut(..req.len()) {
+                            copy_bytes(dst, req);
+                            if dst.len() >= 16 {
+                                let _ = wr_u32(dst, 12, 0);
+                            }
+                            ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, dst);
+                        }
+                        return;
+                    }
+                    GoldenPromoteAction::ProceedForward => {}
+                }
+            }
+            k = 0;
+            while k < cnt_u {
+                let off = 72usize.saturating_add(k.saturating_mul(32));
+                if let Some(meta) = metas.get(k) {
+                    if meta.gpa != 0 && meta.esz != 0 {
+                        let Some((mut host_pa, hdma_out)) = translate_ctx_buf(
+                            cfg,
+                            ops,
+                            inst_snap,
+                            inst_cnt,
+                            meta.gpa,
+                            meta.esz,
+                            meta.pattr,
+                        ) else {
+                            ops.ctrl_golden_promote_abort(false);
+                            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                            return;
+                        };
+                        if ch_ho == 0xbaba_0045 && (meta.bid == 10 || meta.bid == 11) {
+                            let Some(pf_override) = ops.ctrl_golden_promote_record(
+                                meta.bid,
+                                (meta.pattr & 3) != 0,
+                                meta.gpa,
+                                hdma_out,
+                                meta.esz,
+                            ) else {
+                                ops.ctrl_golden_promote_abort(false);
+                                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                                return;
+                            };
+                            if pf_override != 0 {
+                                host_pa = pf_override;
+                            }
+                        }
+                        let _ = wr_u64(tx_slice, off, host_pa);
+                    }
+                }
+                k = k.saturating_add(1);
+            }
+        } else if cmd == 0x2080_012d {
+            let gpa = rd_u64(tx_slice, 24 + 24).unwrap_or(0);
+            let pattr = rd_u32(tx_slice, 24 + 32).unwrap_or(0);
+            let esz = rd_u64(tx_slice, 24 + 48).unwrap_or(0);
+            saved_init_pa = gpa;
+            if gpa != 0 && esz != 0 {
+                let inst_cnt = ops.snapshot_insts(inst_snap);
+                let Some((host_pa, _)) =
+                    translate_ctx_buf(cfg, ops, inst_snap, inst_cnt, gpa, esz, pattr)
+                else {
+                    ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                };
+                let _ = wr_u64(tx_slice, 24 + 24, host_pa);
+            }
+        }
+        ops.ctrl_sync_vas(false);
+    }
+
+    // 3. GR CTRL inner client handles (0x20801208 / 1209 / 123a / 1211)
+    if cmd == 0x2080_1208 || cmd == 0x2080_1209 || cmd == 0x2080_123a {
+        if tx_slice.len() < 24 + 8 {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        saved_gr_hc_off = 0;
+        saved_gr_hc = rd_u32(tx_slice, 24).unwrap_or(0);
+        let Some(rh) = remap_guest_non_internal(ops, saved_gr_hc) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if saved_gr_hc != 0 {
+            let _ = wr_u32(tx_slice, 24, rh);
+        }
+    } else if cmd == 0x2080_1211 {
+        if tx_slice.len() < 24 + 12 {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        saved_gr_hc_off = 4;
+        saved_gr_hc = rd_u32(tx_slice, 28).unwrap_or(0);
+        let Some(rh) = remap_guest_non_internal(ops, saved_gr_hc) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if saved_gr_hc != 0 {
+            let _ = wr_u32(tx_slice, 28, rh);
+        }
+    }
+
+    // 4. DEFERRED_API (0x50800101 / 0x50800102)
+    if cmd == 0x5080_0101 || cmd == 0x5080_0102 {
+        if tx_slice.len() < 72 {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let icmd = rd_u32(tx_slice, 24 + 4).unwrap_or(0);
+        let hc_va = rd_u32(tx_slice, 24 + 12).unwrap_or(0);
+        let hd_va = rd_u32(tx_slice, 24 + 16).unwrap_or(0);
+        let blen = tx_slice.len().saturating_sub(48);
+
+        if classify_deferred_icmd(icmd) != Action::Forward {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        saved_def_icmd = icmd;
+        saved_def_hc_va = hc_va;
+        saved_def_hd_va = hd_va;
+
+        let (Some(rh_c), Some(rh_d)) = (
+            remap_guest_non_internal(ops, hc_va),
+            remap_guest_non_internal(ops, hd_va),
+        ) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        if hc_va != 0 {
+            let _ = wr_u32(tx_slice, 24 + 12, rh_c);
+        }
+        if hd_va != 0 {
+            let _ = wr_u32(tx_slice, 24 + 16, rh_d);
+        }
+
+        if icmd == 0x2080_1207
+            || icmd == 0x2080_1208
+            || icmd == 0x2080_1209
+            || icmd == 0x2080_120a
+            || icmd == 0x2080_123a
+        {
+            if blen < 4 {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            let bhc = rd_u32(tx_slice, 48).unwrap_or(0);
+            saved_def_bhc = bhc;
+            let Some(rh) = remap_guest_non_internal(ops, bhc) else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            if bhc != 0 {
+                let _ = wr_u32(tx_slice, 48, rh);
+            }
+        } else if icmd == 0x2080_1211 {
+            if blen < 8 {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            let bhc = rd_u32(tx_slice, 52).unwrap_or(0);
+            saved_def_bhc = bhc;
+            let Some(rh) = remap_guest_non_internal(ops, bhc) else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            if bhc != 0 {
+                let _ = wr_u32(tx_slice, 52, rh);
+            }
+        } else if icmd == 0x2080_012b || icmd == 0x2080_012c || icmd == 0x2080_012d {
+            let req_blen = if icmd == 0x2080_012b {
+                48
+            } else if icmd == 0x2080_012d {
+                56
+            } else {
+                16
+            };
+            if blen < req_blen {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            let bhc = rd_u32(tx_slice, 48 + 4).unwrap_or(0);
+            let bchid = rd_u32(tx_slice, 48 + 8).unwrap_or(0);
+            let bchc = rd_u32(tx_slice, 48 + 12).unwrap_or(0);
+            saved_def_bhc = bhc;
+            saved_def_chid = bchid;
+            saved_def_bchc = bchc;
+            let (Some(r1), Some(r2)) = (
+                remap_guest_non_internal(ops, bhc),
+                remap_guest_non_internal(ops, bchc),
+            ) else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            if bhc != 0 {
+                let _ = wr_u32(tx_slice, 48 + 4, r1);
+            }
+            if bchc != 0 {
+                let _ = wr_u32(tx_slice, 48 + 12, r2);
+            }
+            let Some((h_chid, patched)) = remap_chan_chid(bchid, cfg.vm_id) else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            if patched {
+                let _ = wr_u32(tx_slice, 48 + 8, h_chid);
+                saved_def_chid_off = true;
+            }
+
+            if icmd == 0x2080_012b {
+                let cnt = rd_u32(tx_slice, 48 + 40).unwrap_or(u32::MAX);
+                if !validate_promote_bounds(tx_slice.len(), 48 + 48, cnt) {
+                    ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                }
+                let cnt_u = usize::try_from(cnt).unwrap_or(0);
+                saved_promote_cnt = cnt_u;
+                let inst_cnt = ops.snapshot_insts(inst_snap);
+                let mut k = 0usize;
+                while k < cnt_u {
+                    let off = 96usize.saturating_add(k.saturating_mul(32));
+                    let gpa = rd_u64(tx_slice, off).unwrap_or(0);
+                    let esz = rd_u64(tx_slice, off.saturating_add(16)).unwrap_or(0);
+                    let pattr = rd_u32(tx_slice, off.saturating_add(24)).unwrap_or(0);
+                    if let Some(s) = saved_promote_pa.get_mut(k) {
+                        *s = gpa;
+                    }
+                    if gpa != 0 && esz != 0 {
+                        let Some((host_pa, _)) =
+                            translate_ctx_buf(cfg, ops, inst_snap, inst_cnt, gpa, esz, pattr)
+                        else {
+                            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                            return;
+                        };
+                        let _ = wr_u64(tx_slice, off, host_pa);
+                    }
+                    k = k.saturating_add(1);
+                }
+                ops.ctrl_sync_vas(false);
+            } else if icmd == 0x2080_012d {
+                let gpa = rd_u64(tx_slice, 48 + 24).unwrap_or(0);
+                let pattr = rd_u32(tx_slice, 48 + 32).unwrap_or(0);
+                let esz = rd_u64(tx_slice, 48 + 48).unwrap_or(0);
+                saved_init_pa = gpa;
+                if gpa != 0 && esz != 0 {
+                    let inst_cnt = ops.snapshot_insts(inst_snap);
+                    let Some((host_pa, _)) =
+                        translate_ctx_buf(cfg, ops, inst_snap, inst_cnt, gpa, esz, pattr)
+                    else {
+                        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                        return;
+                    };
+                    let _ = wr_u64(tx_slice, 48 + 24, host_pa);
+                }
+                ops.ctrl_sync_vas(false);
+            }
+        }
+    }
+
+    // 5. INIT_USER_SHARED_DATA (0x20800afe) -> host-owned DMA page (Astra M1)
+    if cmd == 0x2080_0afe {
+        if !cfg.has_rusd || tx_slice.len() < 32 {
+            if sgl_claimed {
+                ops.ctrl_singleton_finish(cmd, true, NV_ERR_GENERIC);
+            }
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let g_pa = rd_u64(tx_slice, 24).unwrap_or(0);
+        saved_rusd_pa = g_pa;
+        if g_pa != 0 {
+            let _ = wr_u64(tx_slice, 24, cfg.rusd_dma);
+        }
+    }
+
+    // 6. PROMOTE_FAULT_METHOD_BUFFERS (0xa06c010a, Astra C2)
+    if cmd == 0xa06c_010a {
+        if tx_slice.len() < 24 + 64 {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+        let inst_cnt = ops.snapshot_insts(inst_snap);
+        let mut k = 0usize;
+        while k < 2 {
+            let off = 24usize.saturating_add(k.saturating_mul(32));
+            let gpa = rd_u64(tx_slice, off).unwrap_or(0);
+            let esz = rd_u64(tx_slice, off.saturating_add(8)).unwrap_or(0);
+            let asp = rd_u32(tx_slice, off.saturating_add(24)).unwrap_or(0);
+            if let Some(s) = saved_fault_pa.get_mut(k) {
+                *s = gpa;
+            }
+            if gpa == 0 && esz == 0 {
+                k = k.saturating_add(1);
+                continue;
+            }
+            if gpa == 0 || esz == 0 || gpa.checked_add(esz).is_none() {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            if asp == 2 {
+                let Some(hfb) = validate_rpc_fb_buf(cfg.slice, gpa, esz, true, inst_snap, inst_cnt)
+                else {
+                    ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                };
+                let _ = wr_u64(tx_slice, off, hfb);
+            } else if asp == 1 {
+                let Some(hdma) = ops.pin_contig_or_dma(gpa, esz) else {
+                    ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                };
+                let _ = wr_u64(tx_slice, off, hdma);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            }
+            k = k.saturating_add(1);
+        }
+        saved_fault_set = true;
+    }
+
+    if matches!(
+        cmd,
+        0xa06f_0104
+            | 0xa06f_0103
+            | 0xa06c_0107
+            | 0x2080_1207
+            | 0x2080_1208
+            | 0x2080_1209
+            | 0x2080_120a
+            | 0x2080_1211
+            | 0x2080_123a
+            | 0x5080_0101
+            | 0x5080_0102
+    ) {
+        ops.ctrl_sync_vas(true);
+    }
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, tx_slice, rsp)
+    else {
+        if cmd == 0x2080_012b {
+            ops.ctrl_golden_promote_abort(true);
+        }
+        if sgl_claimed {
+            ops.ctrl_singleton_finish(cmd, false, 0xdead);
+        }
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let rsp_len = rsp_len_raw.min(rsp.len());
+    let Some(rsp_slice) = rsp.get_mut(..rsp_len) else {
+        ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let ctrl_st = rd_u32(rsp_slice, 12).unwrap_or(0xdead);
+    let ctrl_ok = rpc_confirmed_ok(rpc_res, rsp_slice, 12);
+
+    if cmd == 0x2080_012b && !ctrl_ok {
+        ops.ctrl_golden_promote_abort(true);
+    }
+    if sgl_claimed {
+        let sgl_st = if ctrl_ok {
+            0
+        } else if ctrl_st != 0 {
+            ctrl_st
+        } else {
+            rpc_res.max(1)
+        };
+        ops.ctrl_singleton_finish(cmd, rpc_res == 0 && rsp_slice.len() >= 16, sgl_st);
+    }
+
+    // Restore guest-visible handles and addresses in response.
+    if rsp_slice.len() >= 12 {
+        let _ = wr_u32(rsp_slice, 0, hc);
+        let _ = wr_u32(rsp_slice, 4, ho);
+    }
+    if saved_gr_hc != 0 {
+        let _ = wr_u32(rsp_slice, 24usize.saturating_add(saved_gr_hc_off), saved_gr_hc);
+    }
+    if cmd == 0x90f1_0106 && saved_vas_cnt > 0 {
+        let mut k = 0usize;
+        while k < saved_vas_cnt {
+            let off = 64usize.saturating_add(k.saturating_mul(24));
+            if let Some(sv) = saved_vas.get(k) {
+                let _ = wr_u64(rsp_slice, off, sv.pa);
+                let _ = wr_u32(rsp_slice, off.saturating_add(16), sv.ap);
+            }
+            k = k.saturating_add(1);
+        }
+    }
+    if (cmd == 0x2080_012b || cmd == 0x2080_012c || cmd == 0x2080_012d) && rsp_slice.len() >= 40 {
+        if saved_p_hc != 0 {
+            let _ = wr_u32(rsp_slice, 24 + 4, saved_p_hc);
+        }
+        if saved_p_chid_off {
+            let _ = wr_u32(rsp_slice, 24 + 8, saved_p_chid);
+        }
+        if saved_p_chc != 0 {
+            let _ = wr_u32(rsp_slice, 24 + 12, saved_p_chc);
+        }
+        let mut k = 0usize;
+        while k < saved_promote_cnt {
+            if let Some(&gpa) = saved_promote_pa.get(k) {
+                let _ = wr_u64(rsp_slice, 72usize.saturating_add(k.saturating_mul(32)), gpa);
+            }
+            k = k.saturating_add(1);
+        }
+        if cmd == 0x2080_012d && saved_init_pa != 0 {
+            let _ = wr_u64(rsp_slice, 24 + 24, saved_init_pa);
+        }
+    }
+    if cmd == 0x2080_1803 {
+        let _ = patch_pci_bar1_info(rsp_slice, cfg.guest_bar1_bytes);
+    }
+    if cmd == 0x2080_0afe && saved_rusd_pa != 0 {
+        let _ = wr_u64(rsp_slice, 24, saved_rusd_pa);
+    }
+    if cmd == 0xa06c_010a && saved_fault_set {
+        if let Some(&p0) = saved_fault_pa.first() {
+            let _ = wr_u64(rsp_slice, 24, p0);
+        }
+        if let Some(&p1) = saved_fault_pa.get(1) {
+            let _ = wr_u64(rsp_slice, 56, p1);
+        }
+    }
+    if (cmd == 0x5080_0101 || cmd == 0x5080_0102) && rsp_slice.len() >= 72 {
+        if saved_def_hc_va != 0 {
+            let _ = wr_u32(rsp_slice, 24 + 12, saved_def_hc_va);
+        }
+        if saved_def_hd_va != 0 {
+            let _ = wr_u32(rsp_slice, 24 + 16, saved_def_hd_va);
+        }
+        if matches!(
+            saved_def_icmd,
+            0x2080_1207 | 0x2080_1208 | 0x2080_1209 | 0x2080_120a | 0x2080_123a
+        ) && saved_def_bhc != 0
+        {
+            let _ = wr_u32(rsp_slice, 48, saved_def_bhc);
+        } else if saved_def_icmd == 0x2080_1211 && saved_def_bhc != 0 {
+            let _ = wr_u32(rsp_slice, 52, saved_def_bhc);
+        } else if matches!(saved_def_icmd, 0x2080_012b..=0x2080_012d) {
+            if saved_def_bhc != 0 {
+                let _ = wr_u32(rsp_slice, 48 + 4, saved_def_bhc);
+            }
+            if saved_def_chid_off {
+                let _ = wr_u32(rsp_slice, 48 + 8, saved_def_chid);
+            }
+            if saved_def_bchc != 0 {
+                let _ = wr_u32(rsp_slice, 48 + 12, saved_def_bchc);
+            }
+            if saved_def_icmd == 0x2080_012b {
+                let mut k = 0usize;
+                while k < saved_promote_cnt {
+                    if let Some(&gpa) = saved_promote_pa.get(k) {
+                        let _ =
+                            wr_u64(rsp_slice, 96usize.saturating_add(k.saturating_mul(32)), gpa);
+                    }
+                    k = k.saturating_add(1);
+                }
+            } else if saved_def_icmd == 0x2080_012d && saved_init_pa != 0 {
+                let _ = wr_u64(rsp_slice, 48 + 24, saved_init_pa);
+            }
+        }
+    }
+
+    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0107) && ctrl_st == 0 {
+        ops.ctrl_query_unbound_tokens();
+    }
+    if (cmd == 0xc36f_0108 || cmd == 0xc36f_0301) && rsp_slice.len() >= 28 && ctrl_st == 0 {
+        let host_tok = rd_u32(rsp_slice, 24).unwrap_or(0);
+        if let Some(guest_tok) = ops.ctrl_bind_work_token(hc, ho, host_tok) {
+            if guest_tok != host_tok {
+                let _ = wr_u32(rsp_slice, 24, guest_tok);
+            }
+        }
+    }
+
+    ops.post_reply(RPC_FN_GSP_RM_CONTROL, rpc_res, rpc_seq, rsp_slice);
+}
+
+fn handle_dup_object<O: RpcMedOps>(
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    if req.len() < 20 {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let (Some(hc), Some(hp), Some(hcs)) = (rd_u32(req, 0), rd_u32(req, 4), rd_u32(req, 12)) else {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let (Some(r_hc), Some(r_hp), Some(r_hcs)) = (
+        remap_guest_non_internal(ops, hc),
+        remap_guest_non_internal(ops, hp),
+        remap_guest_non_internal(ops, hcs),
+    ) else {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let _ = wr_u32(tx_slice, 0, r_hc);
+    let _ = wr_u32(tx_slice, 4, r_hp);
+    let _ = wr_u32(tx_slice, 12, r_hcs);
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_DUP_OBJECT, tx_slice, rsp) else {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let rsp_len = rsp_len_raw.min(rsp.len());
+    if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
+        if rsp_slice.len() >= 20 {
+            let _ = wr_u32(rsp_slice, 0, hc);
+            let _ = wr_u32(rsp_slice, 4, hp);
+            let _ = wr_u32(rsp_slice, 12, hcs);
+        }
+        ops.post_reply(RPC_FN_DUP_OBJECT, rpc_res, rpc_seq, rsp_slice);
+    }
+}
+
+fn handle_free<O: RpcMedOps>(
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    let (Some(hr), Some(hp), Some(ho)) = (rd_u32(req, 0), rd_u32(req, 4), rd_u32(req, 8)) else {
+        ops.post_reply(RPC_FN_FREE, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let (Some(host_hr), Some(host_hp), Some(host_ho)) = (
+        remap_guest_non_internal(ops, hr),
+        remap_guest_non_internal(ops, hp),
+        remap_guest_non_internal(ops, ho),
+    ) else {
+        ops.post_reply(RPC_FN_FREE, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+
+    if ops.free_check_emul_golden(hr, ho) {
+        if let Some(dst) = rsp.get_mut(..req.len().min(rsp.len())) {
+            if let Some(src) = req.get(..dst.len()) {
+                copy_bytes(dst, src);
+                if dst.len() >= 16 {
+                    let _ = wr_u32(dst, 12, 0);
+                }
+                ops.post_reply(RPC_FN_FREE, 0, rpc_seq, dst);
+            }
+        }
+        return;
+    }
+
+    if !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_FREE, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_FREE, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let _ = wr_u32(tx_slice, 0, host_hr);
+    let _ = wr_u32(tx_slice, 4, host_hp);
+    let _ = wr_u32(tx_slice, 8, host_ho);
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_FREE, tx_slice, rsp) else {
+        ops.post_reply(RPC_FN_FREE, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let rsp_len = rsp_len_raw.min(rsp.len());
+    if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
+        // Only commit ownership teardown when firmware confirms FREE succeeded
+        // across transport, outer RPC status, reply length, and inner status
+        // (Astra Review Finding #5).
+        if rpc_confirmed_ok(rpc_res, rsp_slice, 12) {
+            ops.free_commit(hr, hp, ho, host_hr);
+        }
+        if rsp_slice.len() >= 12 {
+            let _ = wr_u32(rsp_slice, 0, hr);
+            let _ = wr_u32(rsp_slice, 4, hp);
+            let _ = wr_u32(rsp_slice, 8, ho);
+        }
+        ops.post_reply(RPC_FN_FREE, rpc_res, rpc_seq, rsp_slice);
+    }
+}
+
+fn handle_set_page_dir<O: RpcMedOps>(
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    if req.len() < 40 {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let (Some(hc), Some(hd), Some(gpa), Some(pflags), Some(hvas)) = (
+        rd_u32(req, 0),
+        rd_u32(req, 4),
+        rd_u64(req, 16),
+        rd_u32(req, 28),
+        rd_u32(req, 32),
+    ) else {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let ap = pflags & 3u32;
+    let pdb_sys = ap == 1 || ap == 2;
+    let (Some(r_hc), Some(r_hd)) = (
+        remap_guest_non_internal(ops, hc),
+        remap_guest_non_internal(ops, hd),
+    ) else {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if gpa == 0 {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some((slot_idx, mirror_dma)) = ops.set_pd_prepare_and_mirror(hc, hvas, gpa, pdb_sys) else {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let _ = wr_u32(tx_slice, 0, r_hc);
+    let _ = wr_u32(tx_slice, 4, r_hd);
+    let _ = wr_u64(tx_slice, 16, mirror_dma);
+    let _ = wr_u32(tx_slice, 28, (pflags & !3u32) | 1u32); // SYS_COH
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_SET_PAGE_DIR, tx_slice, rsp) else {
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if rpc_res == 0 {
+        ops.set_pd_commit(slot_idx, hc, hd, hvas, gpa, pdb_sys, mirror_dma);
+    }
+    let rsp_len = rsp_len_raw.min(rsp.len());
+    if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
+        if rsp_slice.len() >= 40 {
+            let _ = wr_u32(rsp_slice, 0, hc);
+            let _ = wr_u32(rsp_slice, 4, hd);
+            let _ = wr_u64(rsp_slice, 16, gpa);
+            let _ = wr_u32(rsp_slice, 28, pflags);
+        }
+        ops.post_reply(RPC_FN_SET_PAGE_DIR, rpc_res, rpc_seq, rsp_slice);
+    }
+}
+
+fn handle_unset_page_dir<O: RpcMedOps>(
+    ops: &mut O,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    let (Some(hc), Some(hd)) = (rd_u32(req, 0), rd_u32(req, 4)) else {
+        ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let hvas = rd_u32(req, 12).unwrap_or(0);
+    let (Some(r_hc), Some(r_hd)) = (
+        remap_guest_non_internal(ops, hc),
+        remap_guest_non_internal(ops, hd),
+    ) else {
+        ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if !copy_slice(tx, req) {
+        ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
+    let Some(tx_slice) = tx.get_mut(..req.len()) else {
+        ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    let _ = wr_u32(tx_slice, 0, r_hc);
+    let _ = wr_u32(tx_slice, 4, r_hd);
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_UNSET_PAGE_DIR, tx_slice, rsp)
+    else {
+        ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    };
+    if rpc_res == 0 {
+        ops.unset_pd_commit(hc, hvas);
+    }
+    let rsp_len = rsp_len_raw.min(rsp.len());
+    if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
+        if rsp_slice.len() >= 8 {
+            let _ = wr_u32(rsp_slice, 0, hc);
+            let _ = wr_u32(rsp_slice, 4, hd);
+        }
+        ops.post_reply(RPC_FN_UNSET_PAGE_DIR, rpc_res, rpc_seq, rsp_slice);
+    }
+}
+
+/// Top-level GSP-RM guest RPC mediator (`replaces guest_handle_one_rpc`).
+pub fn mdev_handle_rpc_v1<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    inst_snap: &mut [u64; RPC_MAX_CHAN_INSTS],
+    fn_num: u32,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    match fn_num {
+        RPC_FN_GSP_SET_SYS_INFO | RPC_FN_SET_REGISTRY => {
+            // Preboot fire-and-forget: consumed silently with no reply.
+        }
+        RPC_FN_SET_GUEST_SYS_INFO => {
+            ops.post_reply(fn_num, 0, rpc_seq, req);
+        }
+        RPC_FN_UPDATE_BAR_PDE => {
+            if let (Some(bt), Some(entry), Some(shift)) =
+                (rd_u32(req, 0), rd_u64(req, 8), rd_u64(req, 16))
+            {
+                ops.on_update_bar_pde(bt, entry, shift);
+            }
+            ops.post_reply(fn_num, 0, rpc_seq, req);
+        }
+        RPC_FN_UNLOAD_GUEST => {
+            // Propagate checked teardown/drain status to the guest (Astra R8 #4).
+            let res = if ops.on_unload_guest() { 0 } else { NV_ERR_GENERIC };
+            ops.post_reply(fn_num, res, rpc_seq, req);
+        }
+        RPC_FN_GET_GSP_STATIC_INFO => {
+            handle_static_info(cfg, ops, rpc_seq, req, rsp);
+        }
+        RPC_FN_ALLOC_MEMORY => {
+            handle_alloc_memory(cfg, ops, rpc_seq, req, tx, rsp);
+        }
+        RPC_FN_GSP_RM_ALLOC => {
+            handle_rm_alloc(cfg, ops, rpc_seq, req, tx, rsp);
+        }
+        RPC_FN_GSP_RM_CONTROL => {
+            handle_rm_control(cfg, ops, inst_snap, rpc_seq, req, tx, rsp);
+        }
+        RPC_FN_DUP_OBJECT => {
+            handle_dup_object(ops, rpc_seq, req, tx, rsp);
+        }
+        RPC_FN_FREE => {
+            handle_free(ops, rpc_seq, req, tx, rsp);
+        }
+        RPC_FN_SET_PAGE_DIR => {
+            handle_set_page_dir(ops, rpc_seq, req, tx, rsp);
+        }
+        RPC_FN_UNSET_PAGE_DIR => {
+            handle_unset_page_dir(ops, rpc_seq, req, tx, rsp);
+        }
+        _ => {
+            let dec = decide_rpc_fn(PolicyMode::Enforced, fn_num);
+            if dec.action != Action::Forward {
+                ops.post_reply(fn_num, NV_ERR_NOT_SUPPORTED, rpc_seq, req);
+                return;
+            }
+            let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(fn_num, req, rsp) else {
+                ops.post_reply(fn_num, NV_ERR_GENERIC, rpc_seq, req);
+                return;
+            };
+            let rsp_len = rsp_len_raw.min(rsp.len());
+            if let Some(rsp_slice) = rsp.get(..rsp_len) {
+                ops.post_reply(fn_num, rpc_res, rpc_seq, rsp_slice);
+            }
+        }
+    }
+}
+
+/// Re-export Verus guest work token helper for C callbacks.
+#[must_use]
+pub fn derive_guest_work_token(flags: u32, host_tok: u32) -> u32 {
+    compute_guest_work_token(flags, host_tok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockRpcOps {
+        last_fn: u32,
+        last_res: u32,
+        last_rsp: [u8; 2048],
+        last_len: usize,
+        host_calls: usize,
+        inst_base: u64,
+    }
+
+    impl Default for MockRpcOps {
+        fn default() -> Self {
+            Self {
+                last_fn: 0,
+                last_res: 0,
+                last_rsp: [0; 2048],
+                last_len: 0,
+                host_calls: 0,
+                inst_base: 0,
+            }
+        }
+    }
+
+    impl RpcMedOps for MockRpcOps {
+        fn post_reply(&mut self, fn_num: u32, rpc_res: u32, _rpc_seq: u32, payload: &[u8]) {
+            self.last_fn = fn_num;
+            self.last_res = rpc_res;
+            self.last_len = payload.len().min(self.last_rsp.len());
+            if let (Some(d), Some(s)) = (
+                self.last_rsp.get_mut(..self.last_len),
+                payload.get(..self.last_len),
+            ) {
+                d.copy_from_slice(s);
+            }
+        }
+        fn host_raw_rpc(&mut self, _fn_num: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+            self.host_calls = self.host_calls.saturating_add(1);
+            let n = tx.len().min(rsp.len());
+            if let (Some(d), Some(s)) = (rsp.get_mut(..n), tx.get(..n)) {
+                d.copy_from_slice(s);
+            }
+            Some((0, n))
+        }
+        fn copy_static_info_snapshot(&mut self, rsp: &mut [u8]) -> Option<usize> {
+            if rsp.len() < 1656 {
+                return None;
+            }
+            Some(1656)
+        }
+        fn remap_handle_in(&mut self, guest_h: u32) -> Option<u32> {
+            if guest_h == 0xc1d0_0001 {
+                Some(0xc1a2_0001)
+            } else {
+                Some(guest_h)
+            }
+        }
+        fn is_internal_handle(&mut self, h: u32) -> bool {
+            h == 0xc1d0_dead
+        }
+        fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+            0x2_0000_0000u64.checked_add(gpa)
+        }
+        fn pin_contig_or_dma(&mut self, gpa: u64, _sz: u64) -> Option<u64> {
+            0x2_0000_0000u64.checked_add(gpa)
+        }
+        fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+            if self.inst_base != 0 {
+                if let Some(s) = out.first_mut() {
+                    *s = self.inst_base;
+                }
+                1
+            } else {
+                0
+            }
+        }
+        fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
+        fn on_unload_guest(&mut self) -> bool { true }
+        fn alloc_root_has_slot(&mut self) -> bool {
+            true
+        }
+        fn alloc_root_commit(&mut self, _guest_hc: u32, _host_hc: u32, _hcls: u32) -> bool {
+            true
+        }
+        fn alloc_chan_has_slot(&mut self) -> bool {
+            true
+        }
+        fn alloc_chan_commit(&mut self, _info: &ChanAllocCommit) {}
+        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+        fn alloc_engine_pre(&mut self, _hc: u32, _hp: u32, _ho: u32, _hcls: u32) -> EnginePreAction {
+            EnginePreAction::Forward
+        }
+        fn alloc_engine_post(&mut self, _hc: u32, _hp: u32, _host_hc: u32, _hcls: u32) {}
+        fn ctrl_singleton_acquire(&mut self, _cmd: u32) -> SingletonClaim {
+            SingletonClaim::Claimed
+        }
+        fn ctrl_singleton_finish(&mut self, _cmd: u32, _transport_ok: bool, _ctrl_status: u32) {}
+        fn ctrl_vas_copy_reserved_pdes(&mut self, _va_lo: u64, _levels: &mut [VasReserveLevel]) -> bool {
+            true
+        }
+        fn ctrl_golden_promote_try(
+            &mut self,
+            _ch_ho: u32,
+            _entries: &[PromoteEntryMeta],
+        ) -> GoldenPromoteAction {
+            GoldenPromoteAction::ProceedForward
+        }
+        fn ctrl_golden_promote_record(
+            &mut self,
+            _bid: u16,
+            _is_sys: bool,
+            _gpa: u64,
+            _hdma: u64,
+            _sz: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
+        fn ctrl_golden_promote_abort(&mut self, _fw_vis: bool) {}
+        fn ctrl_sync_vas(&mut self, _mark_bar1_pts_dirty: bool) {}
+        fn ctrl_query_unbound_tokens(&mut self) {}
+        fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, host_tok: u32) -> Option<u32> {
+            Some(host_tok)
+        }
+        fn free_check_emul_golden(&mut self, _hr: u32, _ho: u32) -> bool {
+            false
+        }
+        fn free_commit(&mut self, _hr: u32, _hp: u32, _ho: u32, _host_hr: u32) {}
+        fn set_pd_prepare_and_mirror(
+            &mut self,
+            _hc: u32,
+            _hvas: u32,
+            _gpa: u64,
+            _pdb_sys: bool,
+        ) -> Option<(i32, u64)> {
+            Some((0, 0x3_0000_0000))
+        }
+        fn set_pd_commit(
+            &mut self,
+            _slot_idx: i32,
+            _hc: u32,
+            _hd: u32,
+            _hvas: u32,
+            _gpa: u64,
+            _pdb_sys: bool,
+            _mirror_dma: u64,
+        ) {
+        }
+        fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
+    }
+
+    fn test_cfg() -> RpcVmCfg {
+        RpcVmCfg {
+            vm_id: 2,
+            handle_prefix: 0xc1a2_0000,
+            slice: VramSlice {
+                base: 0x1_0000_0000,
+                size: 0x8000_0000, // 2 GiB
+            },
+            guest_bar1_bytes: 0x1000_0000, // 256 MiB
+            has_rusd: true,
+            rusd_dma: 0x4_0000_0000,
+        }
+    }
+
+    #[test]
+    fn static_info_and_rebar_pci_bar_clamp() {
+        let cfg = test_cfg();
+        let mut ops = MockRpcOps::default();
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 2048];
+        let mut rsp = [0u8; 2048];
+
+        // 1. GET_GSP_STATIC_INFO patches slice fb_length & carveouts.
+        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GET_GSP_STATIC_INFO, 1, &[], &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, 0);
+        assert_eq!(ops.last_len, 1656);
+        assert_eq!(rd_u64(&ops.last_rsp, 1224), Some(0x8000_0000));
+        assert_eq!(rd_u64(&ops.last_rsp, 1536), Some(0x8000_0000 - 0x20_0000));
+
+        // 2. BUS_GET_PCI_BAR_INFO (0x20801803) clamps ReBAR 8 GiB -> guest 256 MiB.
+        let mut req = [0u8; 80];
+        let _ = wr_u32(&mut req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut req, 4, 0x1111);
+        let _ = wr_u32(&mut req, 8, 0x2080_1803);
+        let _ = wr_u32(&mut req, 12, 0);
+        let _ = wr_u32(&mut req, 24, 3); // bar_cnt = 3
+        let _ = wr_u32(&mut req, 60, 8192); // host 8 GiB MiB
+        let _ = wr_u64(&mut req, 64, 8192u64 << 20);
+        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 2, &req, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, 0);
+        assert_eq!(rd_u32(&ops.last_rsp, 60), Some(256));
+        assert_eq!(rd_u64(&ops.last_rsp, 64), Some(0x1000_0000));
+    }
+
+    #[test]
+    fn blocks_forged_root_prefix_and_promote_inst_overlap() {
+        let cfg = test_cfg();
+        let mut ops = MockRpcOps {
+            inst_base: 0x0010_0000,
+            ..Default::default()
+        };
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 256];
+        let mut rsp = [0u8; 256];
+
+        // Forged cross-VM root handle 0xc1a1_0001 MUST be rejected before host_raw_rpc.
+        let mut req = [0u8; 36];
+        let _ = wr_u32(&mut req, 0, 0xc1a1_0001);
+        let _ = wr_u32(&mut req, 12, 0x0000);
+        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &req, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+        assert_eq!(ops.host_calls, 0);
+
+        // PROMOTE_CTX FBMEM buffer overlapping channel inst_base MUST be rejected (Astra C1/C3).
+        let mut preq = [0u8; 24 + 48 + 32];
+        let _ = wr_u32(&mut preq, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut preq, 4, 0x2222);
+        let _ = wr_u32(&mut preq, 8, 0x2080_012b);
+        let _ = wr_u32(&mut preq, 24 + 8, 1); // chid = 1
+        let _ = wr_u32(&mut preq, 24 + 40, 1); // cnt = 1
+        let _ = wr_u64(&mut preq, 72, 0x0010_0000); // overlaps inst_base!
+        let _ = wr_u64(&mut preq, 72 + 16, 0x1000);
+        let _ = wr_u32(&mut preq, 72 + 24, 0); // FBMEM
+        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 4, &preq, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+        assert_eq!(ops.host_calls, 0);
+    }
+
+    struct StatusRpcOps {
+        outer_res: u32,
+        inner_st: u32,
+        reply_len: usize,
+        free_commits: usize,
+        engine_posts: usize,
+        sgl_finishes: usize,
+        last_sgl_ok: bool,
+        last_sgl_st: u32,
+    }
+
+    impl RpcMedOps for StatusRpcOps {
+        fn post_reply(&mut self, _fn_id: u32, _res: u32, _seq: u32, _payload: &[u8]) {}
+        fn host_raw_rpc(&mut self, fn_id: u32, req: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+            let n = self.reply_len.min(rsp.len());
+            let copy_n = n.min(req.len());
+            if let (Some(d), Some(s)) = (rsp.get_mut(..copy_n), req.get(..copy_n)) {
+                copy_bytes(d, s);
+            }
+            let st_off: usize = match fn_id {
+                RPC_FN_GSP_RM_ALLOC => 16,
+                _ => 12,
+            };
+            if n >= st_off.saturating_add(4) {
+                let _ = wr_u32(rsp, st_off, self.inner_st);
+            }
+            Some((self.outer_res, n))
+        }
+        fn copy_static_info_snapshot(&mut self, _rsp: &mut [u8]) -> Option<usize> {
+            None
+        }
+        fn is_internal_handle(&mut self, _h: u32) -> bool {
+            false
+        }
+        fn remap_handle_in(&mut self, h: u32) -> Option<u32> {
+            Some(h)
+        }
+        fn pin_gpa(&mut self, gpa: u64) -> Option<u64> {
+            Some(gpa)
+        }
+        fn pin_contig_or_dma(&mut self, gpa: u64, _size: u64) -> Option<u64> {
+            Some(gpa)
+        }
+        fn snapshot_insts(&mut self, _out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+            0
+        }
+        fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
+        fn on_unload_guest(&mut self) -> bool { true }
+        fn alloc_root_has_slot(&mut self) -> bool {
+            true
+        }
+        fn alloc_root_commit(&mut self, _g: u32, _h: u32, _cls: u32) -> bool {
+            true
+        }
+        fn alloc_chan_has_slot(&mut self) -> bool {
+            true
+        }
+        fn alloc_chan_commit(&mut self, _info: &ChanAllocCommit) {}
+        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+        fn alloc_engine_pre(&mut self, _hc: u32, _hp: u32, _ho: u32, _hcls: u32) -> EnginePreAction {
+            EnginePreAction::Forward
+        }
+        fn alloc_engine_post(&mut self, _hc: u32, _hp: u32, _host_hc: u32, _hcls: u32) {
+            self.engine_posts = self.engine_posts.saturating_add(1);
+        }
+        fn ctrl_singleton_acquire(&mut self, _cmd: u32) -> SingletonClaim {
+            SingletonClaim::Claimed
+        }
+        fn ctrl_singleton_finish(&mut self, _cmd: u32, ok: bool, ctrl_st: u32) {
+            self.sgl_finishes = self.sgl_finishes.saturating_add(1);
+            self.last_sgl_ok = ok;
+            self.last_sgl_st = ctrl_st;
+        }
+        fn ctrl_vas_copy_reserved_pdes(&mut self, _va_lo: u64, _levels: &mut [VasReserveLevel]) -> bool {
+            true
+        }
+        fn ctrl_golden_promote_try(
+            &mut self,
+            _ch_ho: u32,
+            _entries: &[PromoteEntryMeta],
+        ) -> GoldenPromoteAction {
+            GoldenPromoteAction::ProceedForward
+        }
+        fn ctrl_golden_promote_record(
+            &mut self,
+            _b: u16,
+            _s: bool,
+            _g: u64,
+            _d: u64,
+            _z: u64,
+        ) -> Option<u64> {
+            Some(0)
+        }
+        fn ctrl_golden_promote_abort(&mut self, _fw_vis: bool) {}
+        fn ctrl_sync_vas(&mut self, _force_dirty: bool) {}
+        fn ctrl_query_unbound_tokens(&mut self) {}
+        fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, _tok: u32) -> Option<u32> {
+            None
+        }
+        fn free_check_emul_golden(&mut self, _hr: u32, _ho: u32) -> bool {
+            false
+        }
+        fn free_commit(&mut self, _hr: u32, _hp: u32, _ho: u32, _host_hr: u32) {
+            self.free_commits = self.free_commits.saturating_add(1);
+        }
+        fn set_pd_prepare_and_mirror(
+            &mut self,
+            _hc: u32,
+            _hvas: u32,
+            _gpa: u64,
+            _pdb_sys: bool,
+        ) -> Option<(i32, u64)> {
+            None
+        }
+        fn set_pd_commit(
+            &mut self,
+            _slot_idx: i32,
+            _hc: u32,
+            _hd: u32,
+            _hvas: u32,
+            _gpa: u64,
+            _pdb_sys: bool,
+            _mirror_dma: u64,
+        ) {
+        }
+        fn unset_pd_commit(&mut self, _hc: u32, _hvas: u32) {}
+    }
+
+    #[test]
+    fn free_singleton_and_engine_alloc_require_confirmed_firmware_success() {
+        let cfg = test_cfg();
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 256];
+        let mut rsp = [0u8; 256];
+
+        // 1. FREE: outer failure, inner failure, and short reply MUST NOT call free_commit (Astra #5).
+        let mut free_req = [0u8; 16];
+        let _ = wr_u32(&mut free_req, 0, 0x0001_0001);
+        let _ = wr_u32(&mut free_req, 4, 0x0001_0001);
+        let _ = wr_u32(&mut free_req, 8, 0x0001_0001);
+        for &(outer, inner, rlen, expect_commit) in &[
+            (0x1fu32, 0u32, 16usize, 0usize), // outer fail
+            (0u32, 0x1fu32, 16usize, 0usize), // inner fail
+            (0u32, 0u32, 12usize, 0usize),    // short reply (< 16)
+            (0u32, 0u32, 16usize, 1usize),    // confirmed success
+        ] {
+            let mut ops = StatusRpcOps {
+                outer_res: outer,
+                inner_st: inner,
+                reply_len: rlen,
+                free_commits: 0,
+                engine_posts: 0,
+                sgl_finishes: 0,
+                last_sgl_ok: false,
+                last_sgl_st: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_FREE, 10, &free_req, &mut tx, &mut rsp);
+            assert_eq!(ops.free_commits, expect_commit);
+        }
+
+        // 2. Engine ALLOC (0xc7b5 CE): outer or inner failure MUST NOT invoke alloc_engine_post (Astra #12).
+        let mut eng_req = [0u8; 36];
+        let _ = wr_u32(&mut eng_req, 0, 0x0001_0001);
+        let _ = wr_u32(&mut eng_req, 4, 0x0002_0001);
+        let _ = wr_u32(&mut eng_req, 8, 0x0003_0001);
+        let _ = wr_u32(&mut eng_req, 12, 0xc7b5);
+        for &(outer, inner, expect_post) in &[
+            (0x1fu32, 0u32, 0usize),
+            (0u32, 0x1fu32, 0usize),
+            (0u32, 0u32, 1usize),
+        ] {
+            let mut ops = StatusRpcOps {
+                outer_res: outer,
+                inner_st: inner,
+                reply_len: 36,
+                free_commits: 0,
+                engine_posts: 0,
+                sgl_finishes: 0,
+                last_sgl_ok: false,
+                last_sgl_st: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &eng_req, &mut tx, &mut rsp);
+            assert_eq!(ops.engine_posts, expect_post);
+        }
+
+        // 3. Singleton CTRL (0x20800afe): outer failure MUST NOT report ok/0 to singleton_finish (Astra #5).
+        let mut sgl_req = [0u8; 32];
+        let _ = wr_u32(&mut sgl_req, 0, 0x0001_0001);
+        let _ = wr_u32(&mut sgl_req, 4, 0x0002_0001);
+        let _ = wr_u32(&mut sgl_req, 8, 0x2080_0afe);
+        let mut ops = StatusRpcOps {
+            outer_res: 0x1f,
+            inner_st: 0,
+            reply_len: 32,
+            free_commits: 0,
+            engine_posts: 0,
+            sgl_finishes: 0,
+            last_sgl_ok: true,
+            last_sgl_st: 0,
+        };
+        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 12, &sgl_req, &mut tx, &mut rsp);
+        assert_eq!(ops.sgl_finishes, 1);
+        assert!(!ops.last_sgl_ok);
+        assert_ne!(ops.last_sgl_st, 0);
+
+        // 4. Astra R2 #11: PROMOTE_CTX with an invalid VID buffer overlapping a channel's
+        //    inst_base MUST be rejected BEFORE ctrl_golden_promote_try is ever called!
+        {
+            struct GoldenOrderOps {
+                golden_tries: usize,
+                golden_recs: usize,
+                golden_aborts: usize,
+                last_abort_fw_vis: bool,
+                try_action: GoldenPromoteAction,
+                inst_base: u64,
+                replied_res: u32,
+            }
+            impl RpcMedOps for GoldenOrderOps {
+                fn post_reply(&mut self, _f: u32, r: u32, _s: u32, _p: &[u8]) {
+                    self.replied_res = r;
+                }
+                fn host_raw_rpc(
+                    &mut self,
+                    _f: u32,
+                    _tx: &[u8],
+                    _rsp: &mut [u8],
+                ) -> Option<(u32, usize)> {
+                    None
+                }
+                fn copy_static_info_snapshot(&mut self, _r: &mut [u8]) -> Option<usize> {
+                    None
+                }
+                fn remap_handle_in(&mut self, g: u32) -> Option<u32> {
+                    Some(g)
+                }
+                fn is_internal_handle(&mut self, _h: u32) -> bool {
+                    false
+                }
+                fn pin_gpa(&mut self, g: u64) -> Option<u64> {
+                    Some(g)
+                }
+                fn pin_contig_or_dma(&mut self, g: u64, _s: u64) -> Option<u64> {
+                    Some(g)
+                }
+                fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+                    out[0] = self.inst_base;
+                    1
+                }
+                fn on_update_bar_pde(&mut self, _t: u32, _e: u64, _s: u64) {}
+                fn on_unload_guest(&mut self) -> bool { true }
+                fn alloc_root_has_slot(&mut self) -> bool {
+                    false
+                }
+                fn alloc_root_commit(&mut self, _g: u32, _h: u32, _c: u32) -> bool {
+                    false
+                }
+                fn alloc_chan_has_slot(&mut self) -> bool {
+                    false
+                }
+                fn alloc_chan_commit(&mut self, _i: &ChanAllocCommit) {}
+                fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+                fn alloc_engine_pre(
+                    &mut self,
+                    _hc: u32,
+                    _hp: u32,
+                    _ho: u32,
+                    _c: u32,
+                ) -> EnginePreAction {
+                    EnginePreAction::Forward
+                }
+                fn alloc_engine_post(&mut self, _hc: u32, _hp: u32, _hhc: u32, _c: u32) {}
+                fn ctrl_singleton_acquire(&mut self, _c: u32) -> SingletonClaim {
+                    SingletonClaim::FailBusy
+                }
+                fn ctrl_singleton_finish(&mut self, _c: u32, _ok: bool, _st: u32) {}
+                fn ctrl_vas_copy_reserved_pdes(
+                    &mut self,
+                    _v: u64,
+                    _l: &mut [VasReserveLevel],
+                ) -> bool {
+                    false
+                }
+                fn ctrl_golden_promote_try(
+                    &mut self,
+                    _h: u32,
+                    _e: &[PromoteEntryMeta],
+                ) -> GoldenPromoteAction {
+                    self.golden_tries += 1;
+                    self.try_action
+                }
+                fn ctrl_golden_promote_record(
+                    &mut self,
+                    _b: u16,
+                    _s: bool,
+                    _g: u64,
+                    _d: u64,
+                    _z: u64,
+                ) -> Option<u64> {
+                    self.golden_recs += 1;
+                    Some(0xfeed_0000)
+                }
+                fn ctrl_golden_promote_abort(&mut self, fw_vis: bool) {
+                    self.golden_aborts += 1;
+                    self.last_abort_fw_vis = fw_vis;
+                }
+                fn ctrl_sync_vas(&mut self, _m: bool) {}
+                fn ctrl_query_unbound_tokens(&mut self) {}
+                fn ctrl_bind_work_token(&mut self, _hc: u32, _ho: u32, _ht: u32) -> Option<u32> {
+                    None
+                }
+                fn free_check_emul_golden(&mut self, _hr: u32, _ho: u32) -> bool {
+                    false
+                }
+                fn free_commit(&mut self, _hr: u32, _hp: u32, _ho: u32, _hhr: u32) {}
+                fn set_pd_prepare_and_mirror(
+                    &mut self,
+                    _hc: u32,
+                    _hv: u32,
+                    _g: u64,
+                    _s: bool,
+                ) -> Option<(i32, u64)> {
+                    None
+                }
+                fn set_pd_commit(
+                    &mut self,
+                    _idx: i32,
+                    _hc: u32,
+                    _hd: u32,
+                    _hv: u32,
+                    _g: u64,
+                    _s: bool,
+                    _d: u64,
+                ) {
+                }
+                fn unset_pd_commit(&mut self, _hc: u32, _hv: u32) {}
+            }
+            let mut prom_req = [0u8; 72 + 64];
+            let _ = wr_u32(&mut prom_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut prom_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut prom_req, 8, 0x2080_012b);
+            let _ = wr_u32(&mut prom_req, 24 + 16, 0xbaba_0045); // ch_ho = golden GR channel
+            let _ = wr_u32(&mut prom_req, 24 + 40, 2); // entry_count = 2
+            // Entry 0: bid=10, VID overlapping inst_base = 0x0005_0000!
+            let _ = wr_u64(&mut prom_req, 72, 0x0005_0000);
+            let _ = wr_u64(&mut prom_req, 72 + 16, 0x1000);
+            let _ = wr_u32(&mut prom_req, 72 + 24, 0); // VID
+            let _ = wr_u32(&mut prom_req, 72 + 28, 10);
+            // Entry 1: bid=11, valid VID
+            let _ = wr_u64(&mut prom_req, 104, 0x0006_0000);
+            let _ = wr_u64(&mut prom_req, 104 + 16, 0x1000);
+            let _ = wr_u32(&mut prom_req, 104 + 24, 0);
+            let _ = wr_u32(&mut prom_req, 104 + 28, 11);
+            let mut gops = GoldenOrderOps {
+                golden_tries: 0,
+                golden_recs: 0,
+                golden_aborts: 0,
+                last_abort_fw_vis: false,
+                try_action: GoldenPromoteAction::EmulatedOk,
+                inst_base: 0x0005_0000,
+                replied_res: 0,
+            };
+            mdev_handle_rpc_v1(
+                &cfg,
+                &mut gops,
+                &mut insts,
+                RPC_FN_GSP_RM_CONTROL,
+                13,
+                &prom_req,
+                &mut tx,
+                &mut rsp,
+            );
+            assert_eq!(
+                gops.golden_tries, 0,
+                "golden replay MUST NOT run before destination validation"
+            );
+            assert_ne!(gops.replied_res, 0);
+
+            // 5. Astra R3 #11: duplicate bid=10 in first-capture PROMOTE_CTX MUST be rejected
+            //    BEFORE allocating or recording any PF capture buffer (preventing DMA UAF)!
+            let mut dup_req = [0u8; 72 + 96];
+            let _ = wr_u32(&mut dup_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut dup_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut dup_req, 8, 0x2080_012b);
+            let _ = wr_u32(&mut dup_req, 24 + 16, 0xbaba_0045);
+            let _ = wr_u32(&mut dup_req, 24 + 40, 3);
+            for (idx, &(gpa, bid)) in [(0x10000u64, 10u32), (0x20000u64, 10u32), (0x30000u64, 11u32)].iter().enumerate() {
+                let o = 72 + idx * 32;
+                let _ = wr_u64(&mut dup_req, o, gpa);
+                let _ = wr_u64(&mut dup_req, o + 16, 0x1000);
+                let _ = wr_u32(&mut dup_req, o + 24, 1); // SYS
+                let _ = wr_u32(&mut dup_req, o + 28, bid);
+            }
+            let mut dops = GoldenOrderOps {
+                golden_tries: 0,
+                golden_recs: 0,
+                golden_aborts: 0,
+                last_abort_fw_vis: false,
+                try_action: GoldenPromoteAction::ProceedForward,
+                inst_base: 0x0009_0000,
+                replied_res: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut dops, &mut insts, RPC_FN_GSP_RM_CONTROL, 14, &dup_req, &mut tx, &mut rsp);
+            assert_eq!(dops.golden_tries, 0);
+            assert_eq!(dops.golden_recs, 0);
+            assert_ne!(dops.replied_res, 0);
+
+            // 6. Astra R3 #11: valid first-capture PROMOTE_CTX whose host_raw_rpc returns None
+            //    (ambiguous transport failure) MUST invoke ctrl_golden_promote_abort(true) so
+            //    firmware-visible buffers are quarantined rather than freed!
+            let mut cap_req = [0u8; 72 + 64];
+            let _ = wr_u32(&mut cap_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut cap_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut cap_req, 8, 0x2080_012b);
+            let _ = wr_u32(&mut cap_req, 24 + 16, 0xbaba_0045);
+            let _ = wr_u32(&mut cap_req, 24 + 40, 2);
+            let _ = wr_u64(&mut cap_req, 72, 0x10000);
+            let _ = wr_u64(&mut cap_req, 72 + 16, 0x1000);
+            let _ = wr_u32(&mut cap_req, 72 + 24, 1);
+            let _ = wr_u32(&mut cap_req, 72 + 28, 10);
+            let _ = wr_u64(&mut cap_req, 104, 0x20000);
+            let _ = wr_u64(&mut cap_req, 104 + 16, 0x1000);
+            let _ = wr_u32(&mut cap_req, 104 + 24, 1);
+            let _ = wr_u32(&mut cap_req, 104 + 28, 11);
+            let mut cops = GoldenOrderOps {
+                golden_tries: 0,
+                golden_recs: 0,
+                golden_aborts: 0,
+                last_abort_fw_vis: false,
+                try_action: GoldenPromoteAction::ProceedForward,
+                inst_base: 0x0009_0000,
+                replied_res: 0,
+            };
+            mdev_handle_rpc_v1(&cfg, &mut cops, &mut insts, RPC_FN_GSP_RM_CONTROL, 15, &cap_req, &mut tx, &mut rsp);
+            assert_eq!(cops.golden_recs, 2);
+            assert_eq!(cops.golden_aborts, 1);
+            assert!(cops.last_abort_fw_vis, "ambiguous transport failure must mark golden buffers firmware-visible/quarantined");
+        }
+
+        // 7. Astra R8 #4 & #10: failed RPC 47 unload must post NV_ERR_GENERIC, and
+        //    malformed short success channel ALLOC (< 328B) must post NV_ERR_GENERIC
+        //    instead of forwarding success without committing channel ownership!
+        {
+            struct R8Ops {
+                unload_ok: bool,
+                replied_res: u32,
+                replied_inner: u32,
+                replied_desc0_addr: u64,
+                chan_commits: u32,
+                host_rpc_calls: u32,
+                rsp_len: usize,
+                outer_res: u32,
+                inner_status: u32,
+            }
+            impl RpcMedOps for R8Ops {
+                fn post_reply(&mut self, _: u32, res: u32, _: u32, payload: &[u8]) {
+                    self.replied_res = res;
+                    self.replied_inner = rd_u32(payload, 16).unwrap_or(0);
+                    self.replied_desc0_addr = rd_u64(payload, 32 + 40).unwrap_or(0);
+                }
+                fn host_raw_rpc(&mut self, _: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                    self.host_rpc_calls += 1;
+                    let n = self.rsp_len.min(rsp.len());
+                    if let Some(s) = rsp.get_mut(..n) {
+                        s.fill(0);
+                        // Simulate firmware echoing translated tx bytes (including host-translated desc0!)
+                        let cp = n.min(tx.len());
+                        if let (Some(dst), Some(src)) = (s.get_mut(..cp), tx.get(..cp)) {
+                            copy_bytes(dst, src);
+                        }
+                    }
+                    if n >= 20 {
+                        let _ = wr_u32(rsp, 16, self.inner_status);
+                    }
+                    Some((self.outer_res, n))
+                }
+                fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
+                fn remap_handle_in(&mut self, g: u32) -> Option<u32> { Some(g) }
+                fn is_internal_handle(&mut self, _: u32) -> bool { false }
+                fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(0x8000_0000 + g) }
+                fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(0x8000_0000 + g) }
+                fn snapshot_insts(&mut self, _: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize { 0 }
+                fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
+                fn on_unload_guest(&mut self) -> bool { self.unload_ok }
+                fn alloc_root_has_slot(&mut self) -> bool { true }
+                fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
+                fn alloc_chan_has_slot(&mut self) -> bool { true }
+                fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) { self.chan_commits += 1; }
+                fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32) {}
+                fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
+                fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::FailBusy }
+                fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
+                fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+                fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
+                fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
+                fn ctrl_golden_promote_abort(&mut self, _: bool) {}
+                fn ctrl_sync_vas(&mut self, _: bool) {}
+                fn ctrl_query_unbound_tokens(&mut self) {}
+                fn ctrl_bind_work_token(&mut self, _: u32, _: u32, t: u32) -> Option<u32> { Some(t) }
+                fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
+                fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn unset_pd_commit(&mut self, _: u32, _: u32) {}
+            }
+            let mut ch_tx = [0u8; 512];
+            let mut ch_rsp = [0u8; 512];
+            let mut uops = R8Ops { unload_ok: false, replied_res: 0, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 0, outer_res: 0, inner_status: 0 };
+            let req47 = [0u8; 32];
+            mdev_handle_rpc_v1(&cfg, &mut uops, &mut insts, RPC_FN_UNLOAD_GUEST, 20, &req47, &mut ch_tx, &mut ch_rsp);
+            assert_eq!(uops.replied_res, NV_ERR_GENERIC, "failed RPC 47 unload must return NV_ERR_GENERIC");
+
+            let mut ch_req = [0u8; 32 + 296];
+            let _ = wr_u32(&mut ch_req, 0, 0x0001_0001);
+            let _ = wr_u32(&mut ch_req, 4, 0x0002_0001);
+            let _ = wr_u32(&mut ch_req, 8, 0x0003_0001);
+            let _ = wr_u32(&mut ch_req, 12, 0xc56f);
+            let _ = wr_u32(&mut ch_req, 20, 296);
+            // Populate desc0 (inst_base) as SYSMEM gpa=0x4000, size=0x1000 so host translates to 0x8000_4000!
+            let _ = wr_u64(&mut ch_req, 32 + 40, 0x4000);
+            let _ = wr_u64(&mut ch_req, 32 + 48, 0x1000);
+            let _ = wr_u32(&mut ch_req, 32 + 56, 1);
+
+            // Cover lengths 0, 19, 20 (ok), 64, 327 -> all MUST reach host_raw_rpc and reject with NV_ERR_GENERIC + 0 commits (Astra R9 #10).
+            for &bad_len in &[0usize, 19, 20, 64, 327] {
+                let mut chops = R8Ops { unload_ok: true, replied_res: 0, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: bad_len, outer_res: 0, inner_status: 0 };
+                mdev_handle_rpc_v1(&cfg, &mut chops, &mut insts, RPC_FN_GSP_RM_ALLOC, 21, &ch_req, &mut ch_tx, &mut ch_rsp);
+                assert_eq!(chops.host_rpc_calls, 1, "short channel ALLOC len={bad_len} must reach host_raw_rpc");
+                assert_eq!(chops.chan_commits, 0);
+                assert_eq!(chops.replied_res, NV_ERR_GENERIC, "short channel ALLOC len={bad_len} must reject");
+                assert_eq!(chops.replied_desc0_addr, 0x4000, "must never leak host-translated desc0 on short rejection");
+            }
+            // Inner error (0x1f): preserves outer=0 / inner=0x1f with 0 commits AND original guest desc0=0x4000 (no host DMA leak!).
+            let mut rej_ops = R8Ops { unload_ok: true, replied_res: 99, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, outer_res: 0, inner_status: 0x1f };
+            mdev_handle_rpc_v1(&cfg, &mut rej_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 22, &ch_req, &mut ch_tx, &mut ch_rsp);
+            assert_eq!(rej_ops.host_rpc_calls, 1);
+            assert_eq!(rej_ops.chan_commits, 0);
+            assert_eq!(rej_ops.replied_res, 0);
+            assert_eq!(rej_ops.replied_inner, 0x1f);
+            assert_eq!(rej_ops.replied_desc0_addr, 0x4000, "inner error must not leak host-translated desc0");
+            // Outer error (0x1f): preserves outer=0x1f with 0 commits AND original guest desc0=0x4000 (no host DMA leak!).
+            let mut outer_ops = R8Ops { unload_ok: true, replied_res: 99, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, outer_res: 0x1f, inner_status: 0x1f };
+            mdev_handle_rpc_v1(&cfg, &mut outer_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 23, &ch_req, &mut ch_tx, &mut ch_rsp);
+            assert_eq!(outer_ops.host_rpc_calls, 1);
+            assert_eq!(outer_ops.chan_commits, 0);
+            assert_eq!(outer_ops.replied_res, 0x1f);
+            assert_eq!(outer_ops.replied_desc0_addr, 0x4000, "outer error must not leak host-translated desc0");
+            // Length 328 with inner=0: commits cleanly and forwards success with restored guest desc0=0x4000!
+            let mut ok_ops = R8Ops { unload_ok: true, replied_res: 99, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, outer_res: 0, inner_status: 0 };
+            mdev_handle_rpc_v1(&cfg, &mut ok_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 24, &ch_req, &mut ch_tx, &mut ch_rsp);
+            assert_eq!(ok_ops.host_rpc_calls, 1);
+            assert_eq!(ok_ops.chan_commits, 1);
+            assert_eq!(ok_ops.replied_res, 0);
+            assert_eq!(ok_ops.replied_desc0_addr, 0x4000);
+        }
+    }
+}

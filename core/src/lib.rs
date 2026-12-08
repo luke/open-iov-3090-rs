@@ -47,6 +47,7 @@ pub mod ce_precopy;
 pub mod ce_shadow;
 pub mod fbheap;
 pub mod gmmu;
+pub mod gmmu_v3;
 pub mod gmmu_ga102;
 pub mod handles;
 pub mod kind;

@@ -53,6 +53,11 @@ use crate::ga102::{
     gsp_ucode_fuse_reg, is_ga102_boot0, is_pri_error, sec2_ucode_fuse_reg, select_fuse_sig_idx,
 };
 use crate::fw::HSFW_FLCN_DMEM_VA_INVALID;
+use crate::gb202::{
+    GB202_ARCH_IMPL, GB202_FSP_BOOT_COMPLETE_OK, PRIV_ERR_TARGET_LOCKED,
+    PRIV_ERR_TARGET_LOCKED_MASK, REG_GB202_THERM_I2CS_SCRATCH, fsp_boot_gsp_fmc,
+    fsp_clear_frts_sysmem, gb202_wait_gsp_halt, seed_gb202_sys_timer,
+};
 use crate::gtrace::{GtraceRing, ReplyHow, TraceDir};
 use crate::rpc_codec::{
     EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY,
@@ -307,34 +312,76 @@ impl HostBootFsm {
         self.tx_seq
     }
 
-    /// **Stage 1a:** Verifies that the GPU is a clean GA102 (`0x172`) board
-    /// before PCI bus-master is enabled.
+    /// **Stage 1a:** Verifies that the GPU is a clean board for the bound
+    /// [`SupportedProfile`] before PCI bus-master is enabled.
     ///
-    /// Refuses:
-    /// - PRI error sentinels (`0xbadf_xxxx`) -> [`HwError::PriError`]
-    /// - Non-GA102 silicon (`PMC_BOOT_0[28:20] != 0x172`) -> [`HwError::UnsupportedHardware`]
-    /// - Dirty board (`WPR2_ADDR_HI != 0` or `RISCV_CPUCTL` bit 7 set) -> [`HwError::DirtyBoard`]
+    /// - `Ga102Rtx3090`: verifies `PMC_BOOT_0[28:20] == 0x172`, `WPR2_HI == 0`,
+    ///   and GSP `RISCV_CPUCTL` bit 7 (`ACTIVE_STAT`) clear.
+    /// - `Gb202Rtx5090`: verifies `PMC_BOOT_0[28:20] == 0x1b2`, `WPR2_HI == 0`,
+    ///   `NV_THERM_I2CS_SCRATCH == 0xff` (FSP secure boot complete), and GSP
+    ///   `RISCV_CPUCTL` either target-mask-locked to FSP (`0xbadf41xx`) or
+    ///   inactive (`ACTIVE_STAT == 0`).
     pub fn check_clean_board<M: Mmio>(&mut self, mmio: &M) -> Result<u32, HwError> {
         if self.state != HostBootState::Unchecked {
             return Err(HwError::InvalidParam);
         }
 
         let boot0 = read_mmio_checked(mmio, REG_PMC_BOOT_0)?;
-        if !is_ga102_boot0(boot0) {
-            self.state = HostBootState::Faulted;
-            return Err(HwError::UnsupportedHardware);
-        }
+        match self.profile {
+            SupportedProfile::Ga102Rtx3090 => {
+                if !is_ga102_boot0(boot0) {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::UnsupportedHardware);
+                }
 
-        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
-        if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
-            self.state = HostBootState::Faulted;
-            return Err(HwError::DirtyBoard);
-        }
+                let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+                if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
 
-        let riscv_ctl = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
-        if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
-            self.state = HostBootState::Faulted;
-            return Err(HwError::DirtyBoard);
+                let riscv_ctl = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
+                if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+            }
+            SupportedProfile::Gb202Rtx5090 => {
+                let arch_impl = (boot0.wrapping_shr(20) & 0x1ff)
+                    | ((boot0.wrapping_shr(8) & 1).wrapping_shl(9));
+                if arch_impl != GB202_ARCH_IMPL {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::UnsupportedHardware);
+                }
+
+                let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+                if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+
+                let fsp_scratch = read_mmio_checked(mmio, REG_GB202_THERM_I2CS_SCRATCH)?;
+                if fsp_scratch != GB202_FSP_BOOT_COMPLETE_OK {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+
+                // On GB202 out of reset, GSP PRIV target mask is locked to FSP (`0xbadf41xx`).
+                // If unlocked already, ensure RISC-V is NOT active.
+                let riscv_ctl = mmio.read32(REG_GSP_RISCV_CPUCTL);
+                let target_locked =
+                    (riscv_ctl & PRIV_ERR_TARGET_LOCKED_MASK) == PRIV_ERR_TARGET_LOCKED;
+                if !target_locked {
+                    if is_pri_error(riscv_ctl) {
+                        self.state = HostBootState::Faulted;
+                        return Err(HwError::PriError);
+                    }
+                    if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+                        self.state = HostBootState::Faulted;
+                        return Err(HwError::DirtyBoard);
+                    }
+                }
+            }
         }
 
         self.boot_0 = boot0;
@@ -621,16 +668,28 @@ impl HostBootFsm {
         registry_payload: &[u8],
         mut trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
-        if self.state != HostBootState::FwsecFrtsDone {
+        let valid_state = match self.profile {
+            SupportedProfile::Ga102Rtx3090 => self.state == HostBootState::FwsecFrtsDone,
+            SupportedProfile::Gb202Rtx5090 => self.state == HostBootState::BoardClean,
+        };
+        if !valid_state {
             return Err(HwError::InvalidParam);
         }
 
-        // Seed PTIMER hi (`0x9410`) then lo (`0x9400`) when `0x9430` bit 4 is set.
-        let ptimer_plm = read_mmio_checked(mmio, REG_PTIMER_PLM)?;
-        if (ptimer_plm & PTIMER_PLM_WRITE_BIT) != 0 {
-            let (lo, hi) = split_u64_le(clock.wall_time_ns());
-            mmio.write32(REG_PTIMER_TIME_1, hi);
-            mmio.write32(REG_PTIMER_TIME_0, lo);
+        // Seed timer: GA102 writes PTIMER (0x9410/0x9400) if PLM bit 4 set;
+        // GB202 programs SCI_SYS_TIMER_OFFSET (0x118df8/0x118df4).
+        match self.profile {
+            SupportedProfile::Ga102Rtx3090 => {
+                let ptimer_plm = read_mmio_checked(mmio, REG_PTIMER_PLM)?;
+                if (ptimer_plm & PTIMER_PLM_WRITE_BIT) != 0 {
+                    let (lo, hi) = split_u64_le(clock.wall_time_ns());
+                    mmio.write32(REG_PTIMER_TIME_1, hi);
+                    mmio.write32(REG_PTIMER_TIME_0, lo);
+                }
+            }
+            SupportedProfile::Gb202Rtx5090 => {
+                let _ = seed_gb202_sys_timer(mmio, clock.wall_time_ns());
+            }
         }
 
         // Queue fn 72 (GSP_SET_SYSTEM_INFO) and fn 73 (SET_REGISTRY) before Booter Load.
@@ -788,6 +847,50 @@ impl HostBootFsm {
         self.sec2_sig_idx = u8::try_from(fuse_ver).ok();
         self.state = HostBootState::BooterLoaded;
         Ok(fuse_ver)
+    }
+
+    /// **Stage 3d (GB202 Blackwell FSP Chain-of-Trust -> GSP-FMC boot):**
+    ///
+    /// Sends `NVDM_PAYLOAD_COT` (ECDSA P-384, v2) over FSP EMEM channel 0,
+    /// waits for FSP OK response, waits for GSP PRIV target mask release and
+    /// `RISCV_BR_PRIV_LOCKDOWN == UNLOCK`, writes `FALCON_OS = bl_app_version`,
+    /// and confirms GSP RISC-V `ACTIVE_STAT`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_gb202_fsp_cot<M: Mmio, C: Clock>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        fmc_image_dma: u64,
+        frts_sysmem_dma: u64,
+        frts_sysmem_size: u32,
+        boot_args_dma: u64,
+        bl_app_version: u32,
+        hash: &[u8],
+        pubkey: &[u8],
+        sig: &[u8],
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Gb202Rtx5090
+            || self.state != HostBootState::PrebootRpcsQueued
+        {
+            return Err(HwError::InvalidParam);
+        }
+        if let Err(err) = fsp_boot_gsp_fmc(
+            mmio,
+            clock,
+            fmc_image_dma,
+            frts_sysmem_dma,
+            frts_sysmem_size,
+            boot_args_dma,
+            bl_app_version,
+            hash,
+            pubkey,
+            sig,
+        ) {
+            self.state = HostBootState::Faulted;
+            return Err(err);
+        }
+        self.state = HostBootState::BooterLoaded;
+        Ok(())
     }
 
     /// **Stage 3e:** Polls the GSP status queue (up to 60 s, 20 ms interval),
@@ -1118,6 +1221,90 @@ impl HostBootFsm {
 
         self.state = HostBootState::TornDown;
         Ok(())
+    }
+
+    /// **Real GB202 Silicon Clean Teardown (`kgspTeardown_GH100`):**
+    ///
+    /// 1. When GSP-RM is running (`RmInitDone`), submits `fn 47`
+    ///    (`UNLOADING_GUEST_DRIVER`), drains status-queue async events until
+    ///    the `fn 47` completion reply arrives, and waits for GSP RISC-V
+    ///    `HALTED` bit 4 + `WPR2_ADDR_HI == 0` (`kgspTeardown_GH100`).
+    /// 2. Clears `NV_PBUS_SW_FRTS_INSECURE_*` scratch registers.
+    /// 3. Transitions to [`HostBootState::TornDown`].
+    pub fn teardown_gb202<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        queue: &mut Q,
+        rx_buf: &mut [u8],
+        trace: Option<&mut GtraceRing<N>>,
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Gb202Rtx5090 {
+            return Err(HwError::InvalidParam);
+        }
+        match self.state {
+            HostBootState::TornDown => Ok(()),
+            HostBootState::Faulted => {
+                fsp_clear_frts_sysmem(mmio);
+                Err(HwError::QuarantineRequired)
+            }
+            HostBootState::Unchecked | HostBootState::BoardClean | HostBootState::PrebootRpcsQueued => {
+                fsp_clear_frts_sysmem(mmio);
+                self.state = HostBootState::TornDown;
+                Ok(())
+            }
+            HostBootState::RmInitDone => {
+                let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
+                self.submit_host_rpc(
+                    mmio,
+                    clock,
+                    queue,
+                    FN_UNLOADING_GUEST_DRIVER,
+                    &unload_payload,
+                    trace,
+                )?;
+                // Drain status-queue events (e.g. 0x101c/0x100c/0x1020) until fn 47 reply arrives
+                // so GSP-RM proceeds to suspend and GSP-FMC ACR tears down WPR2 + halts RISC-V.
+                let t0 = clock.mono_us();
+                while clock.mono_us().saturating_sub(t0) < SUSPEND_TIMEOUT_US {
+                    match queue.poll_status(rx_buf)? {
+                        Some(n) => {
+                            if let Ok((_eh, rpc, _payload)) = decode_record(
+                                rx_buf.get(..n).unwrap_or(&[]),
+                            ) {
+                                if rpc.function == FN_UNLOADING_GUEST_DRIVER {
+                                    break;
+                                }
+                            }
+                        }
+                        None => clock.delay_us(1_000),
+                    }
+                }
+                if let Err(err) = gb202_wait_gsp_halt(mmio, clock) {
+                    fsp_clear_frts_sysmem(mmio);
+                    self.state = HostBootState::Faulted;
+                    return Err(err);
+                }
+                fsp_clear_frts_sysmem(mmio);
+                self.state = HostBootState::TornDown;
+                Ok(())
+            }
+            HostBootState::BooterLoaded => {
+                if let Err(err) = gb202_wait_gsp_halt(mmio, clock) {
+                    fsp_clear_frts_sysmem(mmio);
+                    self.state = HostBootState::Faulted;
+                    return Err(err);
+                }
+                fsp_clear_frts_sysmem(mmio);
+                self.state = HostBootState::TornDown;
+                Ok(())
+            }
+            HostBootState::FwsecFrtsDone => {
+                fsp_clear_frts_sysmem(mmio);
+                self.state = HostBootState::Faulted;
+                Err(HwError::QuarantineRequired)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------

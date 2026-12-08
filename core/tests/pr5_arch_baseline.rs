@@ -14,11 +14,12 @@
 
 use vgpu_core::allowlist::{Action, classify_alloc_class, engine_runlist_allowed};
 use vgpu_core::arch::{
-    BootProtocol, GA102_VA_DOMAIN_LIMIT, GpuSeries, MmuFormat, RpcAbiVersion, SupportedProfile,
-    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_NONE, profile_allowlist_alloc_class, profile_caps,
-    profile_classify_alloc_kind, profile_engine_runlist_allowed, profile_from_id,
-    profile_is_ce_class, profile_shadow_chan_child_allowed, profile_shadow_launch_dma_valid,
-    profile_to_id, profile_va_range_in_domain,
+    BootProtocol, GA102_VA_DOMAIN_LIMIT, GB202_VA_DOMAIN_LIMIT, GpuSeries, MmuFormat,
+    RpcAbiVersion, SupportedProfile, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090,
+    VGPU_PROFILE_NONE, profile_allowlist_alloc_class, profile_caps, profile_classify_alloc_kind,
+    profile_engine_runlist_allowed, profile_from_id, profile_is_ce_class,
+    profile_shadow_chan_child_allowed, profile_shadow_launch_dma_valid, profile_to_id,
+    profile_va_range_in_domain,
 };
 use vgpu_core::ce_precopy::{is_ce_class, shadow_launch_dma_valid};
 use vgpu_core::gmmu_ga102::{SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END};
@@ -30,16 +31,36 @@ use vgpu_core::types::{HOST_VA_HOLE_END, HOST_VA_HOLE_START, VramSlice};
 
 #[test]
 fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
-    let ga102 = Some(SupportedProfile::Ga102Rtx3090);
+    let p_ampere = Some(SupportedProfile::Ga102Rtx3090);
 
-    // Wire ID roundtrip & fail-closed decoding for all non-1 IDs.
+    // Wire ID roundtrip & fail-closed decoding for all unknown IDs.
+    let p_blackwell = Some(SupportedProfile::Gb202Rtx5090);
     assert_eq!(profile_from_id(VGPU_PROFILE_NONE), None);
-    assert_eq!(profile_from_id(VGPU_PROFILE_GA102_RTX3090), ga102);
+    assert_eq!(profile_from_id(VGPU_PROFILE_GA102_RTX3090), p_ampere);
+    assert_eq!(profile_from_id(VGPU_PROFILE_GB202_RTX5090), p_blackwell);
     assert_eq!(profile_to_id(None), VGPU_PROFILE_NONE);
-    assert_eq!(profile_to_id(ga102), VGPU_PROFILE_GA102_RTX3090);
-    for id in [2u32, 3, 20, 30, 40, 50, 60, u32::MAX] {
+    assert_eq!(profile_to_id(p_ampere), VGPU_PROFILE_GA102_RTX3090);
+    assert_eq!(profile_to_id(p_blackwell), VGPU_PROFILE_GB202_RTX5090);
+    let ga102 = p_ampere;
+    for id in [3u32, 20, 30, 40, 50, 60, u32::MAX] {
         assert_eq!(profile_from_id(id), None);
     }
+
+    // Blackwell GB202 caps & 57-bit VA domain bounds.
+    let gb_caps = profile_caps(SupportedProfile::Gb202Rtx5090);
+    assert_eq!(gb_caps.series, GpuSeries::Blackwell50);
+    assert_eq!(gb_caps.mmu_format, MmuFormat::GmmuV3);
+    assert_eq!(gb_caps.boot_protocol, BootProtocol::BlackwellFmc);
+    assert_eq!(gb_caps.gpu_va_bits, 57);
+    assert_eq!(gb_caps.dma_mask_bits, 52);
+    assert_eq!(gb_caps.bar0_min_size, 0x0400_0000);
+    assert!(profile_va_range_in_domain(p_blackwell, 0, GB202_VA_DOMAIN_LIMIT - 1));
+    assert!(!profile_va_range_in_domain(p_blackwell, 0, GB202_VA_DOMAIN_LIMIT));
+    assert!(profile_is_ce_class(p_blackwell, 0xcab5));
+    assert_eq!(profile_classify_alloc_kind(p_blackwell, 0xca6f), Some(AllocClassKind::Channel));
+    assert_eq!(profile_classify_alloc_kind(p_blackwell, 0xcab5), Some(AllocClassKind::EngineCe));
+    assert_eq!(profile_classify_alloc_kind(p_blackwell, 0xcd97), Some(AllocClassKind::EngineGr));
+    assert_eq!(profile_classify_alloc_kind(p_blackwell, 0xcdc0), Some(AllocClassKind::EngineGr));
 
     // Distinct addressing & protocol capabilities for GA102.
     let caps = profile_caps(SupportedProfile::Ga102Rtx3090);
@@ -175,4 +196,78 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
     assert_eq!(HOST_VA_HOLE_END, 0x0001_2000_0000);
     assert_eq!(SHADOW_VA_HOLE_BASE, 0x00ff_e000_0000);
     assert_eq!(SHADOW_VA_HOLE_END, 0x0100_0000_0000);
+}
+
+#[test]
+fn gb202_profile_runlists_launch_dma_and_shadow_slots() {
+    use vgpu_core::arch::{
+        GB202_VA_DOMAIN_LIMIT, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090,
+        profile_chan_requests_phys_ce,
+    };
+    use vgpu_core::gmmu_ga102::{
+        SHADOW_SLOT_COUNT, SHADOW_SLOT_STRIDE, shadow_slot_vas,
+    };
+
+    let p_ampere = profile_from_id(VGPU_PROFILE_GA102_RTX3090);
+    let p_blackwell = profile_from_id(VGPU_PROFILE_GB202_RTX5090);
+    assert!(p_blackwell.is_some());
+
+    // GB202 silicon-exact runlist policy: SEC2 (4), 5, and >=17 unconditionally denied.
+    for rl in 0u32..=20u32 {
+        for mask in 0u32..32u32 {
+            let has_tok = (mask & 1) != 0;
+            let is_ce = (mask & 2) != 0;
+            let has_gr = (mask & 4) != 0;
+            let is_dec = (mask & 8) != 0;
+            let is_enc = (mask & 16) != 0;
+            let allowed = profile_engine_runlist_allowed(
+                p_blackwell, rl, has_tok, is_ce, has_gr, is_dec, is_enc,
+            );
+            if rl == 4 || rl == 5 || rl > 16 {
+                assert!(!allowed, "GB202 runlist {rl} must be unconditionally denied");
+            }
+            if matches!(rl, 1..=3 | 13..=16) {
+                assert_eq!(allowed, is_ce && !has_gr);
+            }
+            if matches!(rl, 6..=8) {
+                assert_eq!(allowed, is_enc);
+            }
+            if matches!(rl, 9..=12) {
+                assert_eq!(allowed, is_dec);
+            }
+        }
+    }
+
+    // GB202 57-bit VA domain bounds.
+    assert!(profile_va_range_in_domain(p_blackwell, 0, GB202_VA_DOMAIN_LIMIT - 1));
+    assert!(!profile_va_range_in_domain(p_blackwell, 0, GB202_VA_DOMAIN_LIMIT));
+
+    // GB202 physical-mode CE channel detection across COPY0..19, respecting DENY bit 7.
+    assert!(profile_chan_requests_phys_ce(p_blackwell, 0, 0x0d)); // COPY4
+    assert!(profile_chan_requests_phys_ce(p_blackwell, 0, 0x0e)); // COPY5
+    assert!(!profile_chan_requests_phys_ce(p_blackwell, 1 << 7, 0x0d)); // DENY bit 7
+    assert!(!profile_chan_requests_phys_ce(p_blackwell, 0, 0x01)); // GR0
+
+    // MEMORY_SCRUB_ENABLE (bit 23) allowed ONLY on GB202, denied on GA102 & None.
+    let scrub_word = (1u32 << 23) | (1u32 << 13) | (1u32 << 12) | (1u32 << 8) | (1u32 << 7) | 2u32;
+    assert!(profile_shadow_launch_dma_valid(p_blackwell, scrub_word));
+    assert!(!profile_shadow_launch_dma_valid(p_ampere, scrub_word));
+    assert!(!profile_shadow_launch_dma_valid(None, scrub_word));
+
+    // Verus-verified 256-slot shadow VA layout stays strictly inside SHADOW_VA_HOLE.
+    let mut prev_end = SHADOW_VA_HOLE_BASE;
+    for slot in 0..SHADOW_SLOT_COUNT {
+        let vas = shadow_slot_vas(slot);
+        assert!(vas.is_some());
+        if let Some((gp, pb, comp)) = vas {
+            assert_eq!(gp, prev_end);
+            assert!(gp < pb && pb < comp);
+            assert!(comp + 0x1000 <= gp + SHADOW_SLOT_STRIDE);
+            assert!(gp >= SHADOW_VA_HOLE_BASE && comp + 0x1000 <= SHADOW_VA_HOLE_END);
+            prev_end = gp + SHADOW_SLOT_STRIDE;
+        }
+    }
+    assert_eq!(prev_end, SHADOW_VA_HOLE_END);
+    assert!(shadow_slot_vas(SHADOW_SLOT_COUNT).is_none());
+    assert!(shadow_slot_vas(u32::MAX).is_none());
 }

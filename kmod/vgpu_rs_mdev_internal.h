@@ -41,7 +41,12 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 #include <linux/version.h>
 #include <linux/vfio.h>
 #include <linux/vmalloc.h>
@@ -74,6 +79,7 @@
 #define VGPU_MDEV_MSIX_PBA_OFF     0x003000u
 #define VGPU_MDEV_MSIX_PBA_SIZE    8u
 #define VGPU_MDEV_PCFG_OFF         0x088000u
+#define VGPU_MDEV_PCFG_OFF_GB202   0x092000u
 #define VGPU_MDEV_PCFG_SIZE        0x001000u
 #define VGPU_MDEV_PROM_OFF         0x300000u
 #define VGPU_MDEV_PROM_SIZE        0x100000u
@@ -178,8 +184,13 @@ struct vgpu_rs_mdev {
 	struct task_struct *gsp_thread;
 	wait_queue_head_t gsp_wq;
 	atomic_t gsp_kick;
-	atomic_t reset_pending;
+	u64 reset_req_gen;
+	u64 reset_done_gen;
+	u64 reset_ok_gen;
+	bool reset_quarantined;
+	wait_queue_head_t reset_wq;
 	u64 pending_rmargs_gpa;
+	bool pending_gb202_cot;
 	bool queue_linked;
 	u64 *q_ptes;
 	u32 q_pte_count;
@@ -281,7 +292,6 @@ struct vgpu_rs_mdev {
 	bool in_mdev_list;
 	u32 *ce_orig_scratch; /* reusable under chan_lock; avoids alloc on clean PBs (Astra R4) */
 	size_t ce_orig_scratch_dw;
-	struct completion reset_done;
 	u64 rpc_count;
 	u8 *rpc_req_buf;
 	u8 *rpc_tx_host_buf;
@@ -308,9 +318,11 @@ struct vgpu_rs_mdev {
 		u32 flags;
 		u32 h_vaspace;
 		u32 cid;
+		u32 eng_type;
 		u32 guest_token;
 		u32 work_token;
 		u64 gp_offset;
+		u64 gp_pb_ext_base; /* Hopper/Blackwell 57-bit PB upper VA bits [56:40] */
 		u32 gp_entries;
 		u64 inst_base;
 		bool inst_is_sys;
@@ -412,6 +424,7 @@ struct vgpu_rs_mdev {
 		u32 hc;
 		u32 hp;
 		u32 ho;
+		u32 eng_type;
 	} tsgs[128];
 	u32 emul_golden_hc;
 	u32 emul_golden_ho;
@@ -440,6 +453,10 @@ struct vgpu_rs_mdev {
 	bool pt_any_changed;
 	u64 pt_mirror_gen;
 	DECLARE_BITMAP(pt_page_bloom, 65536);
+	u64 *shadow_pd0_cpu;                      /* pt_lock: shared 256-slot PD0 for all VM shadow channels */
+	dma_addr_t shadow_pd0_dma;
+	struct vgpu_contig_entry *shadow_pd0_qnode; /* pre-allocated quarantine wrapper for shadow_pd0_cpu */
+	DECLARE_BITMAP(shadow_slot_bm, VGPU_CE_SHADOW_SLOT_COUNT);
 
 	/* Per-page dirty tracker for VRAM page tables (avoids re-reading clean PTs over PRAMIN) */
 	spinlock_t dirty_pt_lock;
@@ -461,6 +478,7 @@ struct vgpu_rs_mdev {
 		u64 pa_pg;
 		u32 gen;
 		bool is_sys;
+		bool is_msg_kind;
 		bool is_bar;
 	} va_tlb[256];
 
@@ -553,6 +571,22 @@ struct vgpu_pt_node {
 	s32 reserved_slot; /* >= 0: slot index owned by GSP-RM via 0x90f10106 */
 	bool hash_valid;
 	u64 last_hash;
+	/* Shared per-VAS shadow overlay (root PD4/PD3 nodes only) so sibling
+	 * shadowed channels in the same TSG share one identical hardware PDB. */
+	bool priv_vas_installed;
+	bool priv_is_v3;
+	u64 *priv_pd4_cpu;
+	dma_addr_t priv_pd4_dma;
+	u64 *priv_pd3_cpu;
+	dma_addr_t priv_pd3_dma;
+	u64 *priv_pd2_cpu;
+	dma_addr_t priv_pd2_dma;
+	u64 *priv_pd1_cpu;
+	dma_addr_t priv_pd1_dma;
+	u64 priv_last_pd3_e;
+	u64 priv_last_pd2_e;
+	u64 priv_last_pd1_e;
+	u64 priv_last_gen;
 };
 
 struct vgpu_ce_staged_pre {
@@ -605,6 +639,12 @@ void mdev_mark_pt_page_dirty(struct vgpu_rs_mdev *m, u64 pg);
 void mdev_mark_pt_full_resync(struct vgpu_rs_mdev *m);
 bool mdev_propagate_child_dirty(struct vgpu_pt_node *node);
 const u64 *mdev_pt_find_cpu_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);
+struct vgpu_pt_node *mdev_pt_find_node_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level);
+int mdev_pt_sync_shared_shadow_root_locked(struct vgpu_rs_mdev *m,
+					   struct vgpu_pt_node *root,
+					   bool is_v3,
+					   bool force_refresh);
+void mdev_pt_free_shadow_root(struct vgpu_rs_dev *d, struct vgpu_pt_node *pt);
 int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
 u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap);
 u64 mdev_encode_sys_pde4k(u64 guest_pde, dma_addr_t child_dma);
@@ -620,6 +660,9 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 int mdev_gmmu_v2_walk_once(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
 				  bool is_bar, u32 gen, u64 *out_pa, bool *out_sys,
 				  bool *out_gen_changed);
+int mdev_gmmu_v2_walk_once_ex(struct vgpu_rs_mdev *m, u64 pd3e, u64 va,
+			      bool is_bar, u32 gen, u64 *out_pa, bool *out_sys,
+			      bool *out_gen_changed, bool *out_msg_kind);
 int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
 			      u64 *out_pa, bool *out_sys);
 u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m);
@@ -789,6 +832,28 @@ static inline bool mdev_slice_lease_valid(struct vgpu_rs_mdev *m)
 	if (!m || !m->parent || !m->slice.size)
 		return false;
 	return mdev_fbheap_in_slice(m->parent, &m->slice, m->slice.base, m->slice.size);
+}
+
+static inline bool dev_is_v3(const struct vgpu_rs_dev *d)
+{
+	return d && d->chip_detected && d->chip.mmu_format == VGPU_MMU_FORMAT_GMMU_V3;
+}
+
+static inline bool mdev_is_v3(const struct vgpu_rs_mdev *m)
+{
+	return m && dev_is_v3(m->parent);
+}
+
+static inline u64 mdev_bar0_size(const struct vgpu_rs_mdev *m)
+{
+	if (m && m->parent && m->parent->chip_detected && m->parent->chip.bar0_min_size)
+		return (u64)m->parent->chip.bar0_min_size;
+	return VGPU_MDEV_BAR0_SIZE;
+}
+
+static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
+{
+	return mdev_is_v3(m) ? VGPU_MDEV_PCFG_OFF_GB202 : VGPU_MDEV_PCFG_OFF;
 }
 
 

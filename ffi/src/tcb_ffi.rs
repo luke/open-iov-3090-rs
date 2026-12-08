@@ -14,6 +14,7 @@ use vgpu_core::allowlist::{
     Action, classify_deferred_icmd, classify_internal_ctrl, engine_runlist_allowed,
     is_foreign_root_handle,
 };
+use vgpu_core::arch::{profile_engine_runlist_allowed, profile_from_id};
 use vgpu_core::bar1_rebar::{
     BAR1_LEGACY_BASE_SLOT, BAR1_LEGACY_PD0_SLOTS, BAR1_LEGACY_SLOT_BYTES, BAR1_PD0_SPAN_BYTES,
     BAR1_REBAR_PD0_POOL_OFF, BAR1_REBAR_PT_BIG_BYTES, BAR1_REBAR_PT_SMALL_BYTES,
@@ -1282,6 +1283,29 @@ pub extern "C" fn vgpu_policy_engine_runlist_v1(
     is_nvenc: u32,
 ) -> u32 {
     u32::from(engine_runlist_allowed(
+        req_runlist,
+        has_work_token != 0,
+        is_ce != 0,
+        has_gr != 0,
+        is_nvdec != 0,
+        is_nvenc != 0,
+    ))
+}
+
+/// Profile-gated Verus-proved hardware runlist allowlist (`GA102` / `GB202`;
+/// fail-closed `0` for unknown profiles and unconditionally denies GB202 SEC2 runlist 4).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_profile_engine_runlist_v1(
+    profile_id: u32,
+    req_runlist: u32,
+    has_work_token: u32,
+    is_ce: u32,
+    has_gr: u32,
+    is_nvdec: u32,
+    is_nvenc: u32,
+) -> u32 {
+    u32::from(profile_engine_runlist_allowed(
+        profile_from_id(profile_id),
         req_runlist,
         has_work_token != 0,
         is_ce != 0,

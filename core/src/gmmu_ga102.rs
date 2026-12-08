@@ -11,7 +11,7 @@
 //!   ever map any active channel `inst_base`, and any VAS VID leaf overlapping an
 //!   active `inst_base` is forced `READ_ONLY` (bit 6).
 //! - Shared-ancestor (`multi_parent`) dirty propagation completeness.
-#![allow(missing_docs)]
+#![allow(missing_docs, clippy::cast_lossless)]
 
 use vstd::prelude::*;
 
@@ -747,9 +747,36 @@ pub const SHADOW_VA_HOLE_PD2: usize = 3;
 pub const SHADOW_VA_HOLE_PD1: usize = 511;
 pub const SHADOW_VA_HOLE_BASE: u64 = 0x00FF_E000_0000u64;
 pub const SHADOW_VA_HOLE_END: u64 = 0x0100_0000_0000u64;
+pub const SHADOW_SLOT_STRIDE: u64 = 0x0020_0000u64;
+pub const SHADOW_SLOT_COUNT: u32 = 256u32;
 pub const SHADOW_GPFIFO_VA: u64 = 0x00FF_E000_0000u64;
 pub const SHADOW_PB_VA: u64 = 0x00FF_E001_0000u64;
 pub const SHADOW_COMP_VA: u64 = 0x00FF_E01F_F000u64;
+
+/// Compute the canonical 2 MiB shadow-slot `(gpfifo_va, pb_va, comp_va)` tuple
+/// for `slot < SHADOW_SLOT_COUNT` (each slot owns one `PD0` entry inside
+/// `PD1[511]`, allowing multiple shadowed CE channels in the same TSG to share
+/// one `priv_pd4`/`priv_pd3` root without aliasing their private shadow rings).
+pub fn shadow_slot_vas(slot: u32) -> (r: Option<(u64, u64, u64)>)
+    ensures
+        slot >= SHADOW_SLOT_COUNT ==> r.is_none(),
+        slot < SHADOW_SLOT_COUNT ==> (r matches Some((gp, pb, comp)) && (
+            gp >= SHADOW_VA_HOLE_BASE
+                && gp + SHADOW_SLOT_STRIDE <= SHADOW_VA_HOLE_END
+                && pb == gp + 0x0001_0000u64
+                && comp == gp + 0x001F_F000u64
+                && comp + 0x1000u64 <= SHADOW_VA_HOLE_END
+        )),
+{
+    if slot >= SHADOW_SLOT_COUNT {
+        return None;
+    }
+    let off = (slot as u64) * SHADOW_SLOT_STRIDE;
+    let gp = SHADOW_VA_HOLE_BASE + off;
+    let pb = gp + 0x0001_0000u64;
+    let comp = gp + 0x001F_F000u64;
+    Some((gp, pb, comp))
+}
 
 /// Returns `true` iff `[va, va + len)` overlaps (or overflows past) the host-only
 /// physical-CE shadow VA reservation `[SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END)`.

@@ -7,8 +7,11 @@ use core::ffi::c_void;
 use core::ptr;
 use core::slice;
 
+use vgpu_core::arch::{
+    profile_classify_alloc_kind, profile_from_id, profile_is_tracked_alloc_class,
+};
 use vgpu_core::rpc_med::{
-    chan_requests_phys_ce, compute_guest_work_token, enforce_chan_alloc_flags,
+    AllocClassKind, chan_requests_phys_ce, compute_guest_work_token, enforce_chan_alloc_flags,
     is_tracked_alloc_class, patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid,
     remap_chan_upg, validate_guest_root_alloc_handle, validate_rpc_fb_buf,
 };
@@ -42,7 +45,7 @@ pub struct VgpuRpcVmCfgC {
     pub guest_bar1_bytes: u64,
     pub rusd_dma: u64,
     pub has_rusd: u32,
-    pub pad: u32,
+    pub profile_id: u32,
 }
 
 #[repr(C)]
@@ -229,7 +232,7 @@ pub struct VgpuRpcMedOpsC {
     pub alloc_root_commit: Option<VgpuRpcAllocRootCommitFn>,
     pub alloc_chan_has_slot: Option<VgpuRpcSimpleBoolFn>,
     pub alloc_chan_commit: Option<VgpuRpcAllocChanCommitFn>,
-    pub alloc_tsg_commit: Option<VgpuRpcTripleU32Fn>,
+    pub alloc_tsg_commit: Option<VgpuRpcQuadU32Fn>,
     pub alloc_engine_pre: Option<VgpuRpcEnginePreFn>,
     pub alloc_engine_post: Option<VgpuRpcQuadU32Fn>,
     pub ctrl_singleton_acquire: Option<VgpuRpcSglAcqFn>,
@@ -249,6 +252,8 @@ pub struct VgpuRpcMedOpsC {
     pub alloc_chan_prep_shadow: Option<VgpuRpcAllocChanPrepShadowFn>,
     pub alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
     pub is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
+    pub lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
+    pub alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
 }
 
 struct CRpcOps {
@@ -267,7 +272,7 @@ struct CRpcOps {
     alloc_root_commit: VgpuRpcAllocRootCommitFn,
     alloc_chan_has_slot: VgpuRpcSimpleBoolFn,
     alloc_chan_commit: VgpuRpcAllocChanCommitFn,
-    alloc_tsg_commit: VgpuRpcTripleU32Fn,
+    alloc_tsg_commit: VgpuRpcQuadU32Fn,
     alloc_engine_pre: VgpuRpcEnginePreFn,
     alloc_engine_post: VgpuRpcQuadU32Fn,
     ctrl_singleton_acquire: VgpuRpcSglAcqFn,
@@ -287,6 +292,8 @@ struct CRpcOps {
     alloc_chan_prep_shadow: Option<VgpuRpcAllocChanPrepShadowFn>,
     alloc_chan_abort_shadow: Option<VgpuRpcAllocChanAbortShadowFn>,
     is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
+    lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
+    alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
 }
 
 impl RpcMedOps for CRpcOps {
@@ -445,6 +452,22 @@ impl RpcMedOps for CRpcOps {
             false
         }
     }
+    fn lookup_tsg_eng_type(&mut self, hc: u32, hp: u32) -> u32 {
+        if let Some(f) = self.lookup_tsg_eng_type {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx, hc, hp) }
+        } else {
+            0
+        }
+    }
+    fn alloc_tsg_has_slot(&mut self) -> bool {
+        if let Some(f) = self.alloc_tsg_has_slot {
+            // SAFETY: Valid C callback.
+            unsafe { f(self.ctx) != 0 }
+        } else {
+            true
+        }
+    }
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
         let c = VgpuChanAllocCommitC {
             hc: info.hc,
@@ -470,9 +493,9 @@ impl RpcMedOps for CRpcOps {
         // SAFETY: `&raw const c` is valid for the duration of the callback.
         unsafe { (self.alloc_chan_commit)(self.ctx, &raw const c) };
     }
-    fn alloc_tsg_commit(&mut self, hc: u32, hp: u32, ho: u32) {
+    fn alloc_tsg_commit(&mut self, hc: u32, hp: u32, ho: u32, eng_type: u32) {
         // SAFETY: Valid C callback.
-        unsafe { (self.alloc_tsg_commit)(self.ctx, hc, hp, ho) };
+        unsafe { (self.alloc_tsg_commit)(self.ctx, hc, hp, ho, eng_type) };
     }
     fn alloc_engine_pre(&mut self, hc: u32, hp: u32, ho: u32, hcls: u32) -> EnginePreAction {
         // SAFETY: Valid C callback.
@@ -789,7 +812,11 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
     // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` writable `u64`s.
     let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS]>() };
 
+    let Some(profile) = profile_from_id(c_cfg.profile_id) else {
+        return VGPU_ERR_DENIED;
+    };
     let vm_cfg = RpcVmCfg {
+        profile,
         vm_id: c_cfg.vm_id,
         handle_prefix: c_cfg.handle_prefix,
         slice: VramSlice {
@@ -837,6 +864,8 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
         alloc_chan_prep_shadow: c_ops.alloc_chan_prep_shadow,
         alloc_chan_abort_shadow: c_ops.alloc_chan_abort_shadow,
         is_shadowed_chan: c_ops.is_shadowed_chan,
+        lookup_tsg_eng_type: c_ops.lookup_tsg_eng_type,
+        alloc_tsg_has_slot: c_ops.alloc_tsg_has_slot,
     };
 
     mdev_handle_rpc_v1(
@@ -1054,4 +1083,30 @@ pub unsafe extern "C" fn vgpu_rpc_enforce_chan_flags_v1(
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_rpc_is_tracked_alloc_class_v1(hcls: u32) -> u32 {
     u32::from(is_tracked_alloc_class(hcls))
+}
+
+/// Profile-gated Verus-proved tracked `GSP_RM_ALLOC` class predicate (`Root` or
+/// supported `Channel` for `profile_id`; fail-closed `0` for unknown profiles).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_profile_is_tracked_alloc_v1(profile_id: u32, hcls: u32) -> u32 {
+    u32::from(profile_is_tracked_alloc_class(
+        profile_from_id(profile_id),
+        hcls,
+    ))
+}
+
+/// Profile-gated Verus-proved engine/object `GSP_RM_ALLOC` class kind tag:
+/// `0` = other/denied, `1` = `EngineGr`, `2` = `EngineCe`, `3` = `EngineNvdec`,
+/// `4` = `EngineNvenc`, `5` = `Root`, `6` = `Channel`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_profile_alloc_kind_v1(profile_id: u32, hcls: u32) -> u32 {
+    match profile_classify_alloc_kind(profile_from_id(profile_id), hcls) {
+        Some(AllocClassKind::EngineGr) => 1,
+        Some(AllocClassKind::EngineCe) => 2,
+        Some(AllocClassKind::EngineNvdec) => 3,
+        Some(AllocClassKind::EngineNvenc) => 4,
+        Some(AllocClassKind::Root) => 5,
+        Some(AllocClassKind::Channel) => 6,
+        _ => 0,
+    }
 }

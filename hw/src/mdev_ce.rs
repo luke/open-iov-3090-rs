@@ -23,15 +23,19 @@
     clippy::verbose_bit_mask
 )]
 
+use vgpu_core::arch::{
+    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090, profile_from_id, profile_is_ce_class,
+    profile_shadow_launch_dma_valid,
+};
 use vgpu_core::ce_precopy::{
     PbHeader, PreCopyRangeLog, ce_blocklinear_surface_bytes, ce_launch_spans, ce_plan_phys_vid,
-    decode_pb_header, decode_pb_header_shadow, is_ce_class, precopy_remap_fill_kind,
-    shadow_ce_sem_va_check, shadow_host_sem_va_check, shadow_launch_dma_valid,
+    decode_pb_header, decode_pb_header_shadow, precopy_remap_fill_kind,
+    shadow_ce_sem_va_check, shadow_host_sem_va_check,
     shadow_remap_comp_valid, shadow_remap_is_const_only,
 };
 use vgpu_core::ce_shadow::{CE_SHADOW_MAX_PB_DW, CeShadowRing};
 use vgpu_core::gmmu_ga102::{
-    SHADOW_COMP_VA, SHADOW_PB_VA, SHADOW_VA_HOLE_END, va_overlaps_shadow_hole,
+    SHADOW_VA_HOLE_END, shadow_slot_vas, va_overlaps_shadow_hole,
 };
 use vgpu_core::types::VramSlice;
 
@@ -95,7 +99,8 @@ pub const CE_COMPLETION_SEM_EXECUTE_WORD: u32 = 0x0110_0001u32;
 /// Preserves `GP_ENTRY1_LEVEL` (`bit 9`, linear `MAIN`/`SUBROUTINE` segment
 /// marker used by Windows WDDM) and `GP_ENTRY1_SYNC` (`bit 31`).
 #[must_use]
-pub fn ce_validate_and_rebuild_gpe(
+pub fn ce_validate_and_rebuild_gpe_slot(
+    slot: u32,
     guest_gpe0: u32,
     guest_gpe1: u32,
     pb_off_dw: u32,
@@ -118,11 +123,12 @@ pub fn ce_validate_and_rebuild_gpe(
     if end_dw > pb_cap_dw {
         return None;
     }
+    let (_gp_va, pb_base_va, comp_va) = shadow_slot_vas(slot)?;
     let byte_off = u64::from(pb_off_dw).checked_mul(4u64)?;
     let byte_len = u64::from(host_dw).checked_mul(4u64)?;
-    let host_pb_va = SHADOW_PB_VA.checked_add(byte_off)?;
+    let host_pb_va = pb_base_va.checked_add(byte_off)?;
     let host_pb_end = host_pb_va.checked_add(byte_len)?;
-    if host_pb_end > SHADOW_COMP_VA || host_pb_end > SHADOW_VA_HOLE_END {
+    if host_pb_end > comp_va || host_pb_end > SHADOW_VA_HOLE_END {
         return None;
     }
     let ctrl_bits = guest_gpe1 & ((1u32 << 31) | (1u32 << 9));
@@ -130,6 +136,32 @@ pub fn ce_validate_and_rebuild_gpe(
     let hi8 = u32::try_from((host_pb_va >> 32) & 0xffu64).ok()?;
     let gpe1 = hi8 | ((host_dw & 0x1f_ffffu32) << 10) | ctrl_bits;
     Some((gpe0, gpe1))
+}
+
+#[must_use]
+pub fn ce_validate_and_rebuild_gpe(
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    pb_off_dw: u32,
+    pb_cap_dw: u32,
+    host_dw: u32,
+) -> Option<(u32, u32)> {
+    ce_validate_and_rebuild_gpe_slot(0, guest_gpe0, guest_gpe1, pb_off_dw, pb_cap_dw, host_dw)
+}
+
+/// Reservation-bound GPFIFO entry builder for shadow slot `slot < 256`.
+#[must_use]
+pub fn ce_validate_and_rebuild_gpe_reserved_slot(
+    ring: &CeShadowRing,
+    res_id: u64,
+    slot: u32,
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    rel_off_dw: u32,
+    host_dw: u32,
+) -> Option<(u32, u32)> {
+    let abs_off_dw = ring.resolve_reserved_subspan(res_id, rel_off_dw, host_dw)?;
+    ce_validate_and_rebuild_gpe_slot(slot, guest_gpe0, guest_gpe1, abs_off_dw, ring.pb_cap_dw, host_dw)
 }
 
 /// Reservation-bound GPFIFO entry builder: resolves `(rel_off_dw, host_dw)`
@@ -148,30 +180,17 @@ pub fn ce_validate_and_rebuild_gpe_reserved(
     rel_off_dw: u32,
     host_dw: u32,
 ) -> Option<(u32, u32)> {
-    let abs_off_dw = ring.resolve_reserved_subspan(res_id, rel_off_dw, host_dw)?;
-    ce_validate_and_rebuild_gpe(guest_gpe0, guest_gpe1, abs_off_dw, ring.pb_cap_dw, host_dw)
+    ce_validate_and_rebuild_gpe_reserved_slot(ring, res_id, 0, guest_gpe0, guest_gpe1, rel_off_dw, host_dw)
 }
 
-/// Emit a host-generated `NVC56F` completion pushbuffer segment into `out`:
-/// 1. `MEM_OP_C(SYS_MEMBAR)` + `MEM_OP_D(MEMBAR)` — orders preceding CE DMA writes.
-/// 2. `SEM_ADDR_LO/HI(SHADOW_COMP_VA)` + `SEM_PAYLOAD_LO/HI(submit_seq)` +
-///    `SEM_EXECUTE(RELEASE | RELEASE_WFI_EN | PAYLOAD_SIZE_64BIT)`.
-/// 3. Restore guest sticky `SEM_ADDR_LO/HI` + `SEM_PAYLOAD_LO/HI` without executing.
-///
-/// Completion destination is fixed internally to `SHADOW_COMP_VA` so callers
-/// Build the 9-dword host-generated `NVC56F` completion trailer into `out`.
-///
-/// The completion address is fixed to canonical `SHADOW_COMP_VA` so a caller
-/// cannot redirect completion writes to any other GPU VA. `SEM_EXECUTE` is
-/// unconditionally the final word (`out[CE_COMPLETION_PB_DW - 1]`) with ZERO
-/// trailing commands so observing `submit_seq` guarantees GA102 has finished
-/// fetching every word of the lease before the PB span is recycled.
+/// Build the 9-dword host-generated `NVC56F` completion trailer into `out`
+/// targeting canonical slot `slot < 256` inside `SHADOW_VA_HOLE`.
 #[must_use]
-pub fn ce_build_completion_pb(out: &mut [u32], submit_seq: u64) -> Option<usize> {
+pub fn ce_build_completion_pb_slot(out: &mut [u32], submit_seq: u64, slot: u32) -> Option<usize> {
     if out.len() < CE_COMPLETION_PB_DW || submit_seq == 0u64 {
         return None;
     }
-    let comp_va = SHADOW_COMP_VA;
+    let (_gp_va, _pb_va, comp_va) = shadow_slot_vas(slot)?;
     let lo = u32::try_from(comp_va & 0xffff_fffcu64).ok()?;
     let hi = u32::try_from((comp_va >> 32) & 0xffu64).ok()?;
     let seq_lo = u32::try_from(submit_seq & 0xffff_ffffu64).ok()?;
@@ -193,6 +212,11 @@ pub fn ce_build_completion_pb(out: &mut [u32], submit_seq: u64) -> Option<usize>
     let dst = out.get_mut(..CE_COMPLETION_PB_DW)?;
     dst.copy_from_slice(&words);
     Some(CE_COMPLETION_PB_DW)
+}
+
+#[must_use]
+pub fn ce_build_completion_pb(out: &mut [u32], submit_seq: u64) -> Option<usize> {
+    ce_build_completion_pb_slot(out, submit_seq, 0)
 }
 
 /// Build the 5-dword host-generated `NVC56F` prefix that restores the guest's
@@ -293,6 +317,7 @@ pub struct CeChanRegs {
 #[derive(Debug, Clone, Copy)]
 pub struct CeBatchState {
     pub regs: CeChanRegs,
+    pub profile_id: u32,
     pub is_ce_chan: bool,
     pub is_shadowed: bool,
     pub fence_pending: bool,
@@ -348,6 +373,7 @@ impl CeBatchState {
         };
         Self {
             regs: r,
+            profile_id: VGPU_PROFILE_GA102_RTX3090,
             is_ce_chan,
             is_shadowed: false,
             fence_pending,
@@ -709,8 +735,9 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     {
         let is_remap = (val & (1u32 << 10)) != 0;
         let is_src_phys = (val & (1u32 << 12)) != 0;
+        let is_mem_scrub = is_gb202_mem_scrub_launch(st.profile_id, val);
 
-        if !is_remap && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
+        if !is_remap && !is_mem_scrub && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
             // Use the original guest IOVA captured BEFORE physical SRC relocation
             // overwrote `st.regs.in_hi/in_lo` with the host DMA address (Astra PR #4 R4 #1).
             let g_src_pa = orig_src_gpa;
@@ -722,7 +749,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
                 this_pre_copied = true;
                 st.batch_pre_copied = true;
             }
-        } else if !is_remap && !is_src_phys {
+        } else if !is_remap && !is_mem_scrub && !is_src_phys {
             let src_va =
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
             if src_va != 0 {
@@ -809,6 +836,18 @@ fn remap_comp_multipliers(val: u32, remap_comp: u32) -> (u64, u64) {
     (csz.saturating_mul(src_comp), csz.saturating_mul(dst_comp))
 }
 
+/// True when `LAUNCH_DMA` invokes Hopper/Blackwell fast memory scrub
+/// (`NVC8B5_LAUNCH_DMA_MEMORY_SCRUB_ENABLE_TRUE`, bit 23) with `REMAP_ENABLE == 0`
+/// on GB202. Hardware zero-fills `OFFSET_OUT` without reading `OFFSET_IN`
+/// (OpenRM `mem_utils_gm107.c` still sets `SRC_TYPE_PHYSICAL` without pushing
+/// `OFFSET_IN`).
+#[inline]
+fn is_gb202_mem_scrub_launch(profile_id: u32, val: u32) -> bool {
+    profile_id == vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090
+        && (val & (1u32 << 23)) != 0
+        && (val & (1u32 << 10)) == 0
+}
+
 /// Hardware-accurate virtual SRC (read) & virtual DST (write) footprint check
 /// for shadowed physical-CE channels (`clc6b5.h` / `clc7b5.h`).
 ///
@@ -834,7 +873,10 @@ fn shadow_check_virt_footprint(
     let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
 
     // 1. Virtual SRC (when SRC_TYPE == VIRTUAL and copy is NOT proven source-independent)
-    if (val & (1u32 << 12)) == 0 && !shadow_remap_is_const_only(val, st.regs.remap_comp) {
+    if (val & (1u32 << 12)) == 0
+        && !shadow_remap_is_const_only(val, st.regs.remap_comp)
+        && !is_gb202_mem_scrub_launch(st.profile_id, val)
+    {
         if (st.regs.addr_domain_flags & (CE_ADDR_DOM_IN_HI_RELOC | CE_ADDR_DOM_IN_LO_RELOC)) != 0 {
             return st.fail(
                 CeFailReason::ShadowHoleBlocked,
@@ -946,7 +988,7 @@ fn ce_handle_one_method<O: CeScanOps>(
 ) -> bool {
     if mcur == 0x0000 {
         let cls16 = val & 0xffffu32;
-        if is_ce_class(cls16) {
+        if profile_is_ce_class(profile_from_id(st.profile_id), cls16) {
             if !st.is_ce_chan {
                 return st.fail(CeFailReason::SetObjectNonCeChan, u64::from(cls16), 0);
             }
@@ -1190,6 +1232,14 @@ fn ce_handle_one_method<O: CeScanOps>(
         0x0414 => st.regs.pitch_out = val,
         0x0418 => st.regs.line_len = val,
         0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
+        // Hopper/Blackwell NVC8B5_SET_MEMORY_SCRUB_PARAMETERS (0x06fc): bit 0 DISCARDABLE only, GB202 only.
+        0x06fc => {
+            if st.is_shadowed
+                && (st.profile_id != VGPU_PROFILE_GB202_RTX5090 || (val & !1u32) != 0u32)
+            {
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+            }
+        }
         0x0700 => st.regs.remap_ca = val,
         0x0704 => st.regs.remap_cb = val,
         0x0708 => st.regs.remap_comp = val,
@@ -1210,7 +1260,9 @@ fn ce_handle_one_method<O: CeScanOps>(
             if pos_opt.is_none() && (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
                 return st.fail(CeFailReason::ImmdPhysLaunchBlocked, u64::from(val), 0);
             }
-            if st.is_shadowed && !shadow_launch_dma_valid(val) {
+            if st.is_shadowed
+                && !profile_shadow_launch_dma_valid(profile_from_id(st.profile_id), val)
+            {
                 return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
             }
             let lc: u64 = if (val & (1u32 << 9)) != 0 && st.regs.line_cnt > 1 {
@@ -1240,8 +1292,9 @@ fn ce_handle_one_method<O: CeScanOps>(
             let orig_src_gpa =
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
 
-            // Physical SRC validation & relocation.
-            if (val & (1u32 << 12)) != 0 {
+            // Physical SRC validation & relocation (skipped for GB202 fast memory scrub,
+            // which zero-fills OFFSET_OUT without reading OFFSET_IN).
+            if (val & (1u32 << 12)) != 0 && !is_gb202_mem_scrub_launch(st.profile_id, val) {
                 let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
                 let pitch_neg = lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
                 let (Some(hp_idx), Some(lp_idx)) = (*in_hi_p, *in_lo_p) else {
@@ -1409,10 +1462,25 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
     let mut dirty = false;
 
     while i < dw {
-        let Some(&hdr) = pb.get(i) else {
+        let hdr_idx = i;
+        let Some(&hdr) = pb.get(hdr_idx) else {
             break;
         };
         i = i.saturating_add(1);
+
+        // NVIDIA Vulkan/OpenGL UMD emits 1-dword `GRP0_SET_SUB_DEV_MASK(0xfff)`
+        // (`0x0001_fff0` = all subdevices enabled) on shadowed CE transfer channels
+        // on both GA102 and GB202. On a single-GPU host, enabling all subdevices is
+        // semantically identical to `NOP`; rewrite exact `0x0001_fff0` in place to
+        // `0x0000_0000` in the host shadow PB so hardware executes only `NOP`, while
+        // continuing to reject every other `op == 0` / `SET/STORE/USE_SUB_DEV_MASK`.
+        if st.is_shadowed && hdr == 0x0001_fff0u32 {
+            if let Some(slot) = pb.get_mut(hdr_idx) {
+                *slot = 0u32;
+                dirty = true;
+            }
+            continue;
+        }
 
         let decoded = if st.is_shadowed {
             decode_pb_header_shadow(hdr)
@@ -2523,6 +2591,82 @@ mod tests {
             assert_eq!(emitted_in, expected_hdma, "emitted PB OFFSET_IN MUST contain host DMA!");
             assert_eq!(st16.regs.in_hi, pb16[4]);
             assert_eq!(st16.regs.in_lo, pb16[5]);
+        }
+
+        // 17. GB202 256-slot shadow GPE & completion PB builders + fast memory scrub (0x06fc + bit 23).
+        {
+            let gpe_opt = ce_validate_and_rebuild_gpe_slot(1, 0, 0, 16, 1024, 8);
+            let vas_opt = shadow_slot_vas(1);
+            assert!(gpe_opt.is_some() && vas_opt.is_some());
+            if let (Some(gpe_s1), Some((_, expected_pb_s1, expected_comp_s1))) = (gpe_opt, vas_opt) {
+                let pb_va_s1 = ((u64::from(gpe_s1.1 & 0xff)) << 32) | u64::from(gpe_s1.0 & !3u32);
+                assert_eq!(pb_va_s1, expected_pb_s1 + 16 * 4);
+                let mut comp_buf = [0u32; CE_COMPLETION_PB_DW];
+                assert_eq!(ce_build_completion_pb_slot(&mut comp_buf, 0x1122_3344_5566_7788, 1), Some(CE_COMPLETION_PB_DW));
+                let comp_va = (u64::from(comp_buf[5]) << 32) | u64::from(comp_buf[4]);
+                assert_eq!(comp_va, expected_comp_s1);
+                assert!(ce_build_completion_pb_slot(&mut comp_buf, 1, 256).is_none());
+            }
+            assert!(ce_validate_and_rebuild_gpe_slot(256, 0, 0, 0, 1024, 8).is_none());
+
+            // GB202 fast memory scrub: 0x06fc + LAUNCH_DMA bit 23 with SRC_TYPE_PHYSICAL
+            // and NO OFFSET_IN relocates OFFSET_OUT into slice without copying from stale SRC.
+            let mut ops17 = MockOps::default();
+            let mut st17 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st17.is_shadowed = true;
+            st17.profile_id = vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090;
+            let mut pb17 = [
+                inc_hdr(4, 0x0260, 2), 1, 0, // stale SYS src_pm, VID dst_pm
+                inc_hdr(4, 0x0408, 2), 0x0000_0000, 0x0020_0000, // OFFSET_OUT only (no OFFSET_IN)
+                inc_hdr(4, 0x0418, 2), 0x0000_1000, 1, // LINE_LENGTH_IN=4K, LINE_COUNT=1
+                inc_hdr(4, 0x06fc, 1), 0, // NVC8B5_SET_MEMORY_SCRUB_PARAMETERS_DISCARDABLE_FALSE
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 23) | (1u32 << 13) | (1u32 << 12) | (1u32 << 8) | (1u32 << 7) | 2u32,
+            ];
+            let r17 = ce_scan_pb_v1(&mut st17, &mut ops17, &mut pb17);
+            assert!(r17.ok && r17.dirty);
+            assert_eq!(ops17.sys_calls, 0, "fast memory scrub must NOT pre-copy from stale SRC!");
+            let emitted_out = (u64::from(pb17[4]) << 32) | u64::from(pb17[5]);
+            assert_eq!(emitted_out, sl.base + 0x0020_0000);
+
+            // Non-bit-0 0x06fc rejected on GB202, and 0x06fc rejected unconditionally on GA102.
+            let mut st17_bad_val = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st17_bad_val.is_shadowed = true;
+            st17_bad_val.profile_id = vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090;
+            let mut pb17_bad_val = [inc_hdr(4, 0x06fc, 1), 2];
+            assert!(!ce_scan_pb_v1(&mut st17_bad_val, &mut ops17, &mut pb17_bad_val).ok);
+
+            let mut st17_ga = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st17_ga.is_shadowed = true;
+            st17_ga.profile_id = vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090;
+            let mut pb17_ga = [inc_hdr(4, 0x06fc, 1), 0];
+            assert!(!ce_scan_pb_v1(&mut st17_ga, &mut ops17, &mut pb17_ga).ok);
+
+            // Vulkan/OpenGL UMD `GRP0_SET_SUB_DEV_MASK(0xfff)` (`0x0001_fff0`) is
+            // sanitized in place to hardware NOP (`0`) on both GB202 and GA102. Every
+            // other subdev mask (`0x0001_0010`, `0x0001_0000`, `0x0001_ffe0`) and
+            // STORE/USE header MUST still be rejected!
+            for prof in [
+                vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090,
+                vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090,
+            ] {
+                let mut st17_sd = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st17_sd.is_shadowed = true;
+                st17_sd.profile_id = prof;
+                let mut pb17_sd = [0x0001_fff0u32, 0x0000_0000u32];
+                let r17_sd = ce_scan_pb_v1(&mut st17_sd, &mut ops17, &mut pb17_sd);
+                assert!(r17_sd.ok && r17_sd.dirty);
+                assert_eq!(pb17_sd, [0u32, 0u32]);
+            }
+
+            for bad_sd in [0x0001_0010u32, 0x0001_0000u32, 0x0001_ffe0u32, 0x0002_fff0u32, 0x0003_fff0u32, 0x0001_fff1u32] {
+                let mut st_bad = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st_bad.is_shadowed = true;
+                st_bad.profile_id = vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090;
+                let mut pb_bad = [bad_sd];
+                assert!(!ce_scan_pb_v1(&mut st_bad, &mut ops17, &mut pb_bad).ok, "must reject 0x{bad_sd:08x}");
+                assert_eq!(st_bad.fail_reason, CeFailReason::InvalidHeader);
+            }
         }
     }
 }

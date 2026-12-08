@@ -1,6 +1,9 @@
-# Production Deployment & Verification Guide
+# Deployment & Verification Guide
 
-Operator guide for building, deploying, verifying, and operating **`open-iov-lab-rs`** (`vgpu_rs.ko`) on NVIDIA GA102 (GeForce RTX 3090) hosts running Proxmox VE / Linux `vfio-mdev`.
+> [!WARNING]
+> This is experimental kernel code that takes full control of a GPU. It can crash the host or lose data. Do not rely on it to isolate guests you do not trust.
+
+Operator guide for building, deploying, verifying, and operating **`open-iov-lab-rs`** (`vgpu_rs.ko`) on NVIDIA GA102 (GeForce RTX 3090) and GB202 (GeForce RTX 5090) hosts running Linux `>= 6.13` / Proxmox VE `vfio-mdev`.
 
 ---
 
@@ -18,7 +21,7 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 +-------------------------------v-----------------------------------+
 |  kmod/ (vgpu_rs.ko — thin Linux C shim)                           |
 |  - vgpu_rs_kmod.c: PCI/power lock, BAR0/PRAMIN WC, firmware, DMA  |
-|  - vgpu_rs_mdev.c: VFIO-mdev lifecycle, PRAMIN/PT/RPC mediation   |
+|  - mdev_{vfio,mmu,ce,rpc,bar}.c + vgpu_rs_ce_shadow.c             |
 |  - Links prebuilt vgpu_rs_rust.o_shipped via Kbuild / dkms.conf   |
 +-------------------------------+-----------------------------------+
                                 | C ABI (include/vgpu_rs.h)
@@ -46,11 +49,11 @@ Operator guide for building, deploying, verifying, and operating **`open-iov-lab
 
 | Component | Requirement / Verified Target |
 | :--- | :--- |
-| **GPU** | NVIDIA GeForce RTX 3090 (GA102, 24 GiB GDDR6X) |
-| **GSP Firmware** | NVIDIA `570.144` under `/lib/firmware/nvidia/ga102/gsp/`: `gsp-570.144.bin`, `bootloader-570.144.bin`, `booter_load-570.144.bin`, `booter_unload-570.144.bin` |
-| **Host Kernel** | Linux 7.0 (Proxmox VE `x86_64`) with IOMMU (`intel_iommu=on` / `amd_iommu=on`), `vfio`, `vfio_iommu_type1`, and `mdev` |
-| **Guest Driver** | NVIDIA Linux guest driver matching `570.144` |
-| **mdev Profiles** | `pci-4g` (4 GiB real VRAM slice, max 4 instances)<br>`pci-8g` (8 GiB real VRAM slice, max 2 instances) |
+| **GPU** | NVIDIA GeForce RTX 3090 (GA102, 24 GiB GDDR6X) and GeForce RTX 5090 (GB202, 32 GiB GDDR7) |
+| **GSP Firmware** | NVIDIA `570.144` under `/lib/firmware/nvidia/ga102/gsp/` (`gsp-570.144.bin`, `bootloader-570.144.bin`, `booter_load-570.144.bin`, `booter_unload-570.144.bin`) or `/lib/firmware/nvidia/gb202/gsp/` (`gsp-570.144.bin`, `bootloader-570.144.bin`, `fmc-570.144.bin`) |
+| **Host Kernel** | Linux `>= 6.13` (tested on Linux `7.0` Proxmox VE & Ubuntu `x86_64`) with IOMMU (`intel_iommu=on` / `amd_iommu=on`), `vfio`, `vfio_iommu_type1`, and `mdev` |
+| **Guest Driver** | Unmodified NVIDIA Linux `570.144` (GA102 & GB202); unmodified Windows Server 2022 WDDM `572.83` (GA102 only) |
+| **mdev Profiles** | `pci-1g`, `pci-2g`, `pci-4g`, `pci-8g` (fixed contiguous 2 MiB-aligned real VRAM slices) |
 
 > **Hardware-verified baseline (RTX 3090, `570.144`, Proxmox Linux 7.0):** Up to **4 concurrent KVM VMs** (`pci-4g` × 4, `16 GiB` disjoint VRAM) and **2 concurrent VMs** (`pci-8g` × 2) running heterogeneous workloads simultaneously — **CUDA 3D 4×SSAA Raytracer** (`1,661 FPS`) + **cuBLAS Tensor Cores** (`140.7 TF`), **Google Chrome WebGL 2.0**, **Vulkan 1.4.303** (`211.2 GB/s`, `0` errs) + **OpenGL 4.6** (`19,050 FPS`), and **NVENC 13.0** + **3-Process CUDA** + **128 MiB Pinned PCIe DMA** (`24.13 GB/s`) — with **0 Xids**, **0 MMU faults**, **0 IOMMU faults**, **5/5 live adversarial isolation tests passing**, **97.7%–101.0% of direct VFIO passthrough compute/bandwidth/DMA performance**, and clean `WPR2_HI=0x00000000` teardown.
 
@@ -62,21 +65,21 @@ Run the full verification suite locally with `./scripts/verify.sh`:
 
 | Layer | Tool | Verified Result | Scope |
 | :--- | :--- | :--- | :--- |
-| `core/` (`vgpu-core`) | **Verus** | **461 verified, 0 errors** (0 `assume`, 0 `admit`, 0 `external_body`) | Range/slice arithmetic, GMMU VID/SYS leaf bounds & kind sanitization, block-level `FbHeap::in_slice` poison/RM-overlap proofs, scrub state machine, `HandleMap`/`TokenMap` (`remove_by_host`), `page_span_count`, pitched/cross-segment CE bounds, allowlist & release safety |
-| `ffi/` (`vgpu-ffi`) | **Kani** | **15/15 harnesses verified** | C ABI pointer/null/slice/integer safety across all exported `extern "C"` wrappers |
-| Workspace | **`cargo test --offline`** | **26/26 tests passing** | Core invariants, GA102 simulator, guest boot FSM, dual-flavor proxy, `vgsp_gtrace` replay |
+| `core/` (`vgpu-core`) | **Verus** | **940 verified, 0 errors** (0 `assume`, 0 `admit`, 0 `external_body`) | Arch profiles, range/slice arithmetic, GMMU v2/v3 VID/SYS leaf bounds & kind sanitization, ReBAR BAR1 partitioning, block-level `FbHeap::in_slice` poison/RM-overlap proofs, scrub state machine, `HandleMap`/`TokenMap`, CE precopy & shadow ring, allowlist & release safety |
+| `ffi/` (`vgpu-ffi`) | **Kani** | **41/41 harnesses verified** | C ABI pointer/null/slice/integer safety across exported `extern "C"` wrappers |
+| Workspace | **`cargo test --offline`** | **61/61 tests passing** | Core invariants, GA102 & GB202 simulators, guest boot FSM, GMMU v2/v3 mirroring, CE shadow scanner, dual-flavor proxy, `vgsp_gtrace` replay |
 | Workspace | **`cargo clippy --offline --all-targets -- -D warnings`** | **0 warnings** | Pedantic lints, `panic`/`unwrap`/`expect`/`as`/indexing/float denied |
 
 ### Trust Boundary
 
-- **Machine-checked (Rust):** All isolation arithmetic, slice allocation/scrubbing transitions, handle/token namespace separation, GMMU leaf relocation, CE geometry checks, and FFI boundary conversions live in `core/`, `hw/`, and `ffi/`.
-- **Audited TCB (Linux C shim + host):** `kmod/vgpu_rs_kmod.c` and `kmod/vgpu_rs_mdev.c` perform PCI/power management, coherent DMA setup, WC PRAMIN MMIO access, VFIO/mdev kernel callbacks, and external mutex serialization around FFI calls. Physical hardware correctness (IOMMU, PCIe root port, NVIDIA GSP firmware `570.144`) is part of the host TCB.
+- **Machine-checked (Rust):** All isolation arithmetic, slice allocation/scrubbing transitions, handle/token namespace separation, GMMU v2/v3 leaf relocation, CE shadow ring & geometry checks, and FFI boundary conversions live in `core/`, `hw/`, and `ffi/`.
+- **Unverified TCB (Linux C shim + host):** `kmod/vgpu_rs_kmod.c`, `kmod/mdev_{vfio,mmu,ce,rpc,bar}.c`, and `kmod/vgpu_rs_ce_shadow.c` perform PCI/power management, coherent DMA setup, WC PRAMIN MMIO access, VFIO/mdev kernel callbacks, and external mutex serialization around FFI calls. Formal verification does not cover the C kernel module, the hardware, or NVIDIA's firmware.
 
 ---
 
-## 4. Security & Multi-VM Isolation Guarantees
+## 4. Security & Multi-VM Isolation Design
 
-All **26 High-severity findings** from the **GPT-6.2-Astra** audit plus all **16 deep security & concurrency findings** from the **Astra T3 (`pro`)** audit are resolved and enforced:
+Findings from AI-assisted review rounds across the initial bring-up and subsequent PRs have been addressed in the design below. There has been no independent human security audit yet.
 
 1. **Disjoint Physical VRAM Slices (`FbHeap`):** Every mdev receives a contiguous 2 MiB-aligned slice strictly outside GSP WPR2, RM heap allocations, and the 96 MiB reserved `region[0]`. Verus proves `FbHeap::in_slice` rejects any overlap with RM-owned, poisoned, or unowned blocks.
 2. **Physical WC PRAMIN VRAM Scrubbing & Quarantine:**

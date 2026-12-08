@@ -1303,21 +1303,31 @@ fn handle_rm_control<O: RpcMedOps>(
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         };
-        let va_span = if va_lo < GA102_VA_LIMIT && va_hi < GA102_VA_LIMIT && va_hi >= va_lo {
-            va_hi.saturating_sub(va_lo).saturating_add(1u64)
+        // OpenRM `gvaspaceCopyServerReservedPdes_IMPL` skips `gvaspaceReservePageTableEntries`
+        // when `virtAddrHi < virtAddrLo` (Windows WDDM 572.83 sends the canonical empty
+        // range `va_lo == 1, va_hi == 0` to update an already-reserved server-RM PDE level).
+        // Still require power-of-two `page_size >= 4096`, and reject any non-empty range that
+        // is out of the 49-bit domain, unaligned, or overlaps the host shadow VA hole
+        // (Astra PR #4 R2/R3/R5).
+        let empty_range_update = va_lo == 1u64 && va_hi == 0u64;
+        let va_range_ok = if empty_range_update {
+            page_size >= 4096u64 && page_size.is_power_of_two()
+        } else if va_lo < GA102_VA_LIMIT && va_hi < GA102_VA_LIMIT && va_hi >= va_lo {
+            let va_span = va_hi.saturating_sub(va_lo).saturating_add(1u64);
+            let page_mask = page_size.saturating_sub(1u64);
+            page_size >= 4096u64
+                && page_size.is_power_of_two()
+                && (va_lo & page_mask) == 0u64
+                && (va_span & page_mask) == 0u64
+                && !va_overlaps_shadow_hole(va_lo, va_span)
         } else {
-            0u64
+            false
         };
-        let page_mask = page_size.saturating_sub(1u64);
-        let page_sz_ok = page_size >= 4096u64
-            && page_size.is_power_of_two()
-            && (va_lo & page_mask) == 0u64
-            && (va_span & page_mask) == 0u64;
-        // Reject out-of-49-bit-domain, unaligned, or shadow-hole reservations (Astra PR #4 R2/R3/R5).
-        if va_span == 0u64 || !page_sz_ok || va_overlaps_shadow_hole(va_lo, va_span) {
+        if !va_range_ok {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
+        let cb_va_lo = if empty_range_update { 0u64 } else { va_lo };
         let num_u = usize::try_from(num).unwrap_or(usize::MAX);
         let need = num_u.saturating_mul(24).saturating_add(64);
         if num_u == 0 || num_u > 4 || need > tx_slice.len() {
@@ -1350,8 +1360,18 @@ fn handle_rm_control<O: RpcMedOps>(
             };
             let ap_ok = matches!(ap, 1u32 | 4u32 | 5u32);
             let align_mask = if ps == 47u8 { 0x1fu64 } else { 0xfffu64 };
-            let pa_ok = gpa != 0u64 && (gpa & align_mask) == 0u64;
             let sz_ok = (32u64..=HOST_PT_ALLOC_BYTES).contains(&sz) && (sz & 0x1fu64) == 0u64;
+            // In guest VRAM (`ap == 1`), offset 0 is a valid guest VRAM page (`slice.base + 0`)
+            // and must lie strictly inside `[0 .. cfg.slice.size)`. In SYSMEM (`ap == 4 | 5`),
+            // reject null GPA 0.
+            let pa_ok = if ap == 1u32 {
+                (gpa & align_mask) == 0u64
+                    && gpa
+                        .checked_add(sz)
+                        .is_some_and(|end| end <= cfg.slice.size)
+            } else {
+                gpa != 0u64 && (gpa & align_mask) == 0u64
+            };
             if !ps_ok || !adj_ok || !ap_ok || !pa_ok || !sz_ok {
                 post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
                 return;
@@ -1381,7 +1401,7 @@ fn handle_rm_control<O: RpcMedOps>(
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         };
-        if !ops.ctrl_vas_copy_reserved_pdes(va_lo, lvl_slice) {
+        if !ops.ctrl_vas_copy_reserved_pdes(cb_va_lo, lvl_slice) {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
@@ -3421,7 +3441,7 @@ mod tests {
                 r
             };
 
-            let bad_cases: [(&str, [u8; 256]); 7] = [
+            let bad_cases: [(&str, [u8; 256]); 10] = [
                 ("shadow hole", mk_vas_req(0x20_0000, 0x00ff_e000_0000, 0x00ff_e01f_ffff, &[(0x1000, 32, 4, 47)])),
                 ("lo >= 49b", mk_vas_req(0x1000, 1u64 << 49, (1u64 << 49) + 0xfff, &[(0x1000, 32, 4, 47)])),
                 ("hi >= 49b", mk_vas_req(0x1000, 0x0001_0000_0000, 1u64 << 49, &[(0x1000, 32, 4, 47)])),
@@ -3429,6 +3449,9 @@ mod tests {
                 ("high-bit aperture", mk_vas_req(0x20_0000, 0x0020_0000, 0x003f_ffff, &[(0x1000, 32, 0x0001_0004, 47)])),
                 ("skipped level 47->29", mk_vas_req(0x20_0000, 0x0020_0000, 0x003f_ffff, &[(0x1000, 32, 4, 47), (0x2000, 4096, 4, 29)])),
                 ("oversized level > 4096", mk_vas_req(0x20_0000, 0x0020_0000, 0x003f_ffff, &[(0x1000, 8192, 4, 47)])),
+                ("non-canonical empty range", mk_vas_req(0x1000, 2, 0, &[(0x0, 4096, 1, 29)])),
+                ("sys pa=0", mk_vas_req(0x1000, 1, 0, &[(0x0, 4096, 4, 29)])),
+                ("vid pa out of slice", mk_vas_req(0x1000, 1, 0, &[(cfg.slice.size, 4096, 1, 29)])),
             ];
             for (name, ctrl_req) in bad_cases {
                 let mut ops7 = ShOps { vas_cb_ok: true, ..ShOps::base() };
@@ -3467,6 +3490,17 @@ mod tests {
             assert_eq!(rd_u32(&rsp, 64 + 16), Some(4));
             assert_eq!(rd_u64(&rsp, 64 + 72), Some(0x4000));
             assert_eq!(rd_u32(&rsp, 64 + 72 + 16), Some(5));
+
+            // Windows WDDM 572.83 canonical empty-range PDE update (`lo=1, hi=0`, `ap=1`, `pa=0` in slice):
+            let wddm_req = mk_vas_req(0x1000, 1, 0, &[(0x0, 4096, 1, 29)]);
+            let mut ops7_wddm = ShOps { rsp_len: 256, vas_cb_ok: true, ..ShOps::base() };
+            mdev_handle_rpc_v1(&cfg, &mut ops7_wddm, &mut insts, RPC_FN_GSP_RM_CONTROL, 9, &wddm_req, &mut tx, &mut rsp);
+            assert_eq!(ops7_wddm.replied_res, 0);
+            assert_eq!(ops7_wddm.vas_cb_calls, 1);
+            assert_eq!(ops7_wddm.raw_calls, 1);
+            assert_eq!(rd_u64(&tx, 64), Some(0x9000_0000));
+            assert_eq!(rd_u64(&rsp, 64), Some(0x0));
+            assert_eq!(rd_u32(&rsp, 64 + 16), Some(1));
         }
     }
 }

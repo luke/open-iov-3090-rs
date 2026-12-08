@@ -6630,8 +6630,13 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 		}
 		if (ap != 1u && ap != 4u && ap != 5u)
 			return 0u;
-		if (pa == 0ULL || (pa & align_mask) != 0ULL)
-			return 0u;
+		if (ap == 1u) {
+			if (pa >= m->slice.size || (pa & align_mask) != 0ULL)
+				return 0u;
+		} else {
+			if (pa == 0ULL || (pa & align_mask) != 0ULL)
+				return 0u;
+		}
 	}
 	mutex_lock(&m->pt_lock);
 	for (k = 0; k < cnt; k++) {

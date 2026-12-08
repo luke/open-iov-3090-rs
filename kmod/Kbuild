@@ -1,10 +1,10 @@
 ifeq ($(VGPU_FAULT_TEST),1)
 obj-m += vgpu_rs_fault_test.o
-vgpu_rs_fault_test-y := vgpu_rs_kmod.o vgpu_rs_mdev.o vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_rust.o
+vgpu_rs_fault_test-y := vgpu_rs_kmod.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_rust.o
 ccflags-y += -I$(src)/../include -DVGPU_FAULT_TEST=1
 else
 obj-m += vgpu_rs.o
-vgpu_rs-y := vgpu_rs_kmod.o vgpu_rs_mdev.o vgpu_rs_ce_shadow.o vgpu_rs_rust.o
+vgpu_rs-y := vgpu_rs_kmod.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o vgpu_rs_ce_shadow.o vgpu_rs_rust.o
 ccflags-y += -I$(src)/../include
 endif
 

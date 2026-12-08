@@ -2308,14 +2308,13 @@ static int mdev_flush_phys_mmu(struct vgpu_rs_dev *d)
 		return -ENODEV;
 
 	/* Serialize PF MMU invalidations across VMs and require completion (Astra #12).
-	 * GA102 NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET (0x00b80000) + 0x30a0/30a4/30b0.
-	 * Bit 0 = ALL_VA, Bit 1 = ALL_PDB, Bit 5 = SYS_MEMBAR, Bit 31 = TRIGGER. */
+	 * Register offsets & trigger word come from the validated PF chip descriptor. */
 	mutex_lock(&d->mmu_inv_lock);
-	vgpu_rs_phys_write32(d, 0x00b830a0u, 0u);
-	vgpu_rs_phys_write32(d, 0x00b830a4u, 0u);
-	vgpu_rs_phys_write32(d, 0x00b830b0u, 0x80000023u);
+	vgpu_rs_phys_write32(d, d->chip.reg_mmu_inv_lo, 0u);
+	vgpu_rs_phys_write32(d, d->chip.reg_mmu_inv_hi, 0u);
+	vgpu_rs_phys_write32(d, d->chip.reg_mmu_inv_trigger, d->chip.mmu_inv_trigger_val);
 	for (tries = 0; tries < 1000u; tries++) {
-		v_ga = vgpu_rs_phys_read32(d, 0x00b830b0u);
+		v_ga = vgpu_rs_phys_read32(d, d->chip.reg_mmu_inv_trigger);
 		if (!(v_ga & 0x80000000u)) {
 			ok = true;
 			break;
@@ -4357,7 +4356,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	WRITE_ONCE(((u32 *)sc->hw_userd_cpu)[0x8c / 4], hw_put);
 	wmb();
 	atomic_set(&m->doorbell_seen, 1);
-	vgpu_rs_phys_write32(d, 0x00bb0090u, host_tok);
+	vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
 	return true;
 }
 
@@ -7669,22 +7668,28 @@ static int vgpu_rs_gsp_thread(void *data)
 
 static void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 {
+	struct vgpu_rs_dev *d = m->parent;
 	u8 *cfg = m->pci_cfg;
+	u16 ven = d && d->chip_detected ? d->chip.guest_pci_vendor : 0x10deu;
+	u16 dev = d && d->chip_detected ? d->chip.guest_pci_device : 0x2204u;
+	u16 sven = d && d->chip_detected ? d->chip.guest_pci_subsys_vendor : 0x1458u;
+	u16 sdev = d && d->chip_detected ? d->chip.guest_pci_subsys_device : 0x4044u;
+	u8 rev = d && d->chip_detected ? d->chip.guest_pci_rev : 0xa1u;
 
 	memset(cfg, 0, sizeof(m->pci_cfg));
 
-	/* Vendor 0x10de (NVIDIA), Device 0x2204 (GA102 GeForce RTX 3090) */
-	cfg[0x00] = 0xde;
-	cfg[0x01] = 0x10;
-	cfg[0x02] = 0x04;
-	cfg[0x03] = 0x22;
+	/* Guest PCI Vendor / Device ID from validated profile guest identity */
+	cfg[0x00] = (u8)(ven & 0xffu);
+	cfg[0x01] = (u8)(ven >> 8);
+	cfg[0x02] = (u8)(dev & 0xffu);
+	cfg[0x03] = (u8)(dev >> 8);
 
 	/* Command: IO + Mem + BusMaster; Status: Capabilities list */
 	cfg[0x04] = 0x07;
 	cfg[0x06] = 0x10;
 
-	/* Revision A1, Class 03:00:00 (VGA compatible controller) */
-	cfg[0x08] = 0xa1;
+	/* Revision, Class 03:00:00 (VGA compatible controller) */
+	cfg[0x08] = rev;
 	cfg[0x0b] = 0x03;
 	cfg[0x0c] = 0x10; /* Cache line size */
 
@@ -7693,11 +7698,11 @@ static void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	cfg[0x14] = 0x0c;
 	cfg[0x20] = 0x0c;
 
-	/* Subsystem Vendor 0x1458, Device 0x4044 (RTX 3090) */
-	cfg[0x2c] = 0x58;
-	cfg[0x2d] = 0x14;
-	cfg[0x2e] = 0x44;
-	cfg[0x2f] = 0x40;
+	/* Subsystem Vendor / Device from validated profile guest identity */
+	cfg[0x2c] = (u8)(sven & 0xffu);
+	cfg[0x2d] = (u8)(sven >> 8);
+	cfg[0x2e] = (u8)(sdev & 0xffu);
+	cfg[0x2f] = (u8)(sdev >> 8);
 
 	/* Capabilities Pointer -> 0x40 (PM) */
 	cfg[0x34] = 0x40;
@@ -8675,7 +8680,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 										if (ch->is_ce_chan || ch->is_phys_ce || ce_did_phys)
 											ch->ce_ever_rung = true;
 										atomic_set(&m->doorbell_seen, 1);
-										vgpu_rs_phys_write32(d, 0x00bb0090u, host_tok);
+										vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
 										committed = true;
 									} else {
 										if (have_ce_rollback) {
@@ -8854,7 +8859,7 @@ static void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, si
 								overlay_seq = 0ULL;
 							}
 							atomic_set(&m->doorbell_seen, 1);
-							vgpu_rs_phys_write32(d, 0x00bb0090u, host_tok);
+							vgpu_rs_phys_write32(d, d->chip.reg_vf_doorbell, host_tok);
 							pre_committed = true;
 						} else {
 							/* Sole-owner rollback: dma_unmap sets pending_submit_canceled
@@ -11977,6 +11982,12 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 {
 	int rc;
+
+	/* Fail closed unless a single PF with a validated profile is active (PR #5). */
+	if (!d || !d->chip_detected || d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090)
+		return -EOPNOTSUPP;
+	if (g_mdev_parent_dev != NULL)
+		return -EBUSY;
 
 	g_mdev_parent_dev = d;
 	mutex_lock(&g_singleton_lock);

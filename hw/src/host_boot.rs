@@ -25,6 +25,8 @@
 //!    for `GSP MB0 == 0x8000_0000` (never resetting a running GSP), execute
 //!    FWSEC-SB + Booter Unload, and confirm WPR2 down.
 
+use vgpu_core::arch::SupportedProfile;
+
 use crate::fw::BromParams;
 use crate::ga102::{
     BAR0_SIZE, BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF, FALCON_BOOTVEC_OFF, FALCON_CPUCTL_ALIAS_EN,
@@ -203,6 +205,7 @@ const MAX_UNRELATED_RPC_POLLS: u64 = 4_096;
 /// Explicit GA102 (`570.144`) host bring-up and teardown state machine.
 #[derive(Debug, Clone)]
 pub struct HostBootFsm {
+    profile: SupportedProfile,
     state: HostBootState,
     boot_0: u32,
     tx_seq: u32,
@@ -223,10 +226,12 @@ impl Default for HostBootFsm {
 }
 
 impl HostBootFsm {
-    /// Creates a fresh [`HostBootFsm`] in [`HostBootState::Unchecked`].
+    /// Creates a fresh [`HostBootFsm`] bound to a validated [`SupportedProfile`]
+    /// in [`HostBootState::Unchecked`], pairing boot and teardown together.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn for_profile(profile: SupportedProfile) -> Self {
         Self {
+            profile,
             state: HostBootState::Unchecked,
             boot_0: 0,
             tx_seq: 0,
@@ -239,6 +244,18 @@ impl HostBootFsm {
             reg_save_area: [0u32; SEQ_REG_SAVE_SLOTS],
             transport_desynced: false,
         }
+    }
+
+    /// Creates a fresh GA102 [`HostBootFsm`] in [`HostBootState::Unchecked`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::for_profile(SupportedProfile::Ga102Rtx3090)
+    }
+
+    /// Returns the validated [`SupportedProfile`] governing boot and teardown.
+    #[must_use]
+    pub const fn profile(&self) -> SupportedProfile {
+        self.profile
     }
 
     /// Returns `true` if a prior [`Self::wait_rpc_reply`] timed out with an

@@ -10,6 +10,7 @@
 #![allow(clippy::doc_markdown, clippy::missing_errors_doc)]
 
 pub mod backends;
+pub mod chip;
 pub mod fw;
 pub mod ga102;
 pub mod gtrace;

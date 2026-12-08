@@ -40,6 +40,7 @@ mod globals {
 }
 
 pub mod allowlist;
+pub mod arch;
 pub mod bar1_rebar;
 pub mod ce_guard;
 pub mod ce_precopy;

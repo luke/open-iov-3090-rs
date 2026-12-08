@@ -32,6 +32,8 @@ mod boot_ffi;
 pub use boot_ffi::*;
 mod ce_ffi;
 pub use ce_ffi::*;
+mod chip_ffi;
+pub use chip_ffi::*;
 mod heap_ffi;
 pub use heap_ffi::*;
 mod mdev_ffi;

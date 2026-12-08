@@ -18,6 +18,8 @@
 
 use vgpu_core::types::WIN_2M;
 
+use crate::chip::{GA102_GUEST_IDENTITY, GuestIdentityProfile};
+
 /// `NV_PMC_BOOT_0` register offset.
 pub const REG_PMC_BOOT_0: u32 = 0x0000_0000;
 /// `NV_PMC_BOOT_1` register offset (0 = physical GSP path).
@@ -254,6 +256,7 @@ pub enum GuestTrapAction {
 /// Emulated GA102 BAR0 register model and GSP boot FSM for a single guest VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestBar0Model {
+    guest_id: GuestIdentityProfile,
     fb_bytes: u64,
     usable_fb_mb: u32,
     local_memory_range: u32,
@@ -295,10 +298,18 @@ impl GuestBar0Model {
     /// Create a new GA102 BAR0 model seeded for a guest with `fb_bytes` of VRAM.
     #[must_use]
     pub fn new(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, GA102_GUEST_IDENTITY)
+    }
+
+    /// Create a new BAR0 model with an explicit guest-visible identity profile
+    /// (decoupling host silicon identity from guest-visible BAR0 registers).
+    #[must_use]
+    pub fn new_with_identity(fb_bytes: u64, guest_id: GuestIdentityProfile) -> Self {
         let usable_fb_mb = lo32(fb_bytes.wrapping_shr(20));
         let local_memory_range = encode_local_memory_range(fb_bytes);
 
         Self {
+            guest_id,
             fb_bytes,
             usable_fb_mb,
             local_memory_range,
@@ -337,9 +348,10 @@ impl GuestBar0Model {
         }
     }
 
-    /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close).
+    /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close),
+    /// preserving the guest-visible identity profile selected at construction.
     pub fn reset(&mut self) {
-        *self = Self::new(self.fb_bytes);
+        *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
     }
 
     /// Returns the current `PBUS_BAR0_WINDOW` (`0x1700`) value.
@@ -413,9 +425,9 @@ impl GuestBar0Model {
             return Some(v);
         }
         match off {
-            REG_PMC_BOOT_0 => Some(GA102_PMC_BOOT_0),
+            REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 => Some(0),
-            REG_PMC_BOOT_42 => Some(GA102_PMC_BOOT_42),
+            REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW => Some(self.bar0_window),
 

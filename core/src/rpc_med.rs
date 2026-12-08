@@ -115,9 +115,46 @@ pub enum AllocClassKind {
     Other,
 }
 
+/// Exact spec for GA102 `GSP_RM_ALLOC` mediation routing (`b8e7397` baseline).
+pub open spec fn spec_classify_alloc_class(hcls: u32) -> AllocClassKind {
+    if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
+        AllocClassKind::DisplaylessReject
+    } else if hcls == 0x0000u32 {
+        AllocClassKind::Root
+    } else if hcls == 0x0080u32 {
+        AllocClassKind::Device
+    } else if hcls == 0xa06cu32 {
+        AllocClassKind::Tsg
+    } else if hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32 {
+        AllocClassKind::Channel
+    } else if (hcls & 0xffu32) == 0x6fu32 {
+        AllocClassKind::DeniedChannel
+    } else if hcls == 0x0005u32
+        || hcls == 0x0078u32
+        || hcls == 0x0079u32
+        || hcls == 0x007eu32
+        || hcls == 0x83deu32
+    {
+        AllocClassKind::Event
+    } else if hcls == 0xc574u32 {
+        AllocClassKind::ReturnClient
+    } else if hcls == 0xc797u32 || hcls == 0xc7c0u32 || hcls == 0xc597u32 || hcls == 0xc5c0u32 {
+        AllocClassKind::EngineGr
+    } else if ((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xc9b5u32 {
+        AllocClassKind::EngineCe
+    } else if hcls == 0xc7b0u32 || hcls == 0xc6b0u32 || hcls == 0xc4b0u32 || hcls == 0xb8b0u32 {
+        AllocClassKind::EngineNvdec
+    } else if hcls == 0xc7b7u32 || hcls == 0xc6b7u32 || hcls == 0xc4b7u32 {
+        AllocClassKind::EngineNvenc
+    } else {
+        AllocClassKind::Other
+    }
+}
+
 /// Classify a `GSP_RM_ALLOC` class ID (`hcls`).
 pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
     ensures
+        r == spec_classify_alloc_class(hcls),
         (hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32)
             <==> matches!(r, AllocClassKind::DisplaylessReject),
         (hcls == 0x0000u32) <==> matches!(r, AllocClassKind::Root),

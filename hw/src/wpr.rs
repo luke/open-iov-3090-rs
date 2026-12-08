@@ -41,8 +41,17 @@ pub const GSP_QUEUE_STAT_OFFSET: u64 = 0x41000;
 /// LibOS argument ID `"LOGINIT"` packed big-endian into `u64`.
 pub const LIBOS_ID_LOGINIT: u64 = 0x004c_4f47_494e_4954;
 
+/// LibOS3 argument ID `"LOGINTR"` packed big-endian into `u64`.
+pub const LIBOS_ID_LOGINTR: u64 = 0x004c_4f47_494e_5452;
+
 /// LibOS argument ID `"LOGRM"` packed big-endian into `u64`.
 pub const LIBOS_ID_LOGRM: u64 = 0x0000_004c_4f47_524d;
+
+/// LibOS3 argument ID `"LOGMNOC"` packed big-endian into `u64`.
+pub const LIBOS_ID_LOGMNOC: u64 = 0x004c_4f47_4d4e_4f43;
+
+/// LibOS3 argument ID `"LOGKRNL"` packed big-endian into `u64`.
+pub const LIBOS_ID_LOGKRNL: u64 = 0x004c_4f47_4b52_4e4c;
 
 /// LibOS argument ID `"RMARGS"` packed big-endian into `u64`.
 pub const LIBOS_ID_RMARGS: u64 = 0x0000_524d_4152_4753;
@@ -223,6 +232,49 @@ pub fn encode_libos_args(
     Ok(())
 }
 
+/// Encodes the 6 LibOS3 init-argument entries (`LOGINIT`, `LOGINTR`, `LOGRM`,
+/// `LOGMNOC`, `LOGKRNL`, `RMARGS`) plus trailing zero terminator for Hopper+/Blackwell.
+pub fn encode_libos_args_v3(
+    log_pas: [u64; 5],
+    gsp_args_pa: u64,
+    out: &mut [u8],
+) -> Result<(), HwError> {
+    if out.len() < 224 {
+        return Err(HwError::BufferTooSmall);
+    }
+    out.fill(0);
+
+    let entries = [
+        (LIBOS_ID_LOGINIT, log_pas[0], LIBOS_LOG_BUFFER_SIZE),
+        (LIBOS_ID_LOGINTR, log_pas[1], LIBOS_LOG_BUFFER_SIZE),
+        (LIBOS_ID_LOGRM, log_pas[2], LIBOS_LOG_BUFFER_SIZE),
+        (LIBOS_ID_LOGMNOC, log_pas[3], LIBOS_LOG_BUFFER_SIZE),
+        (LIBOS_ID_LOGKRNL, log_pas[4], LIBOS_LOG_BUFFER_SIZE),
+        (LIBOS_ID_RMARGS, gsp_args_pa, GSP_ARGS_PAGE_SIZE),
+    ];
+    for (idx, (id8, pa, size)) in entries.into_iter().enumerate() {
+        let base = idx.checked_mul(32).ok_or(HwError::BufferTooSmall)?;
+        wr_u64(out, base, id8)?;
+        wr_u64(out, base.checked_add(8).ok_or(HwError::BufferTooSmall)?, pa)?;
+        wr_u64(
+            out,
+            base.checked_add(16).ok_or(HwError::BufferTooSmall)?,
+            size,
+        )?;
+        wr_u8(
+            out,
+            base.checked_add(24).ok_or(HwError::BufferTooSmall)?,
+            LIBOS_KIND_CONTIGUOUS,
+        )?;
+        wr_u8(
+            out,
+            base.checked_add(25).ok_or(HwError::BufferTooSmall)?,
+            LIBOS_LOC_SYSMEM,
+        )?;
+    }
+    Ok(())
+}
+
 /// Encodes `GspArgumentsCached` (`MESSAGE_QUEUE_INIT_ARGUMENTS` + `bDmemStack = 1`)
 /// into `out` (typically a 4 KiB page).
 pub fn encode_gsp_args(queue_pt_pa: u64, out: &mut [u8]) -> Result<(), HwError> {
@@ -289,9 +341,22 @@ pub struct GspSystemInfoParams {
     pub host_page_size: u64,
 }
 
-/// Encodes the exact 928-byte `570.144` `GspSystemInfo` payload for `fn 72`.
+/// Encodes the exact 928-byte `570.144` `GspSystemInfo` payload for `fn 72`
+/// (GA102 defaults: `pci_config_mirror_base = 0x88000`, `sys_timer_offset_ns = 0`).
 pub fn encode_gsp_system_info(
     p: &GspSystemInfoParams,
+    out: &mut [u8],
+) -> Result<usize, HwError> {
+    encode_gsp_system_info_ex(p, PCI_CONFIG_MIRROR_BASE, 0, out)
+}
+
+/// Encodes the exact 928-byte `570.144` `GspSystemInfo` payload for `fn 72`
+/// with explicit architecture PCI config mirror base (`0x88000` on GA102,
+/// `0x92000` on GB202) and `sys_timer_offset_ns`.
+pub fn encode_gsp_system_info_ex(
+    p: &GspSystemInfoParams,
+    pci_config_mirror_base: u32,
+    sys_timer_offset_ns: u64,
     out: &mut [u8],
 ) -> Result<usize, HwError> {
     if out.len() < GSP_SYSTEM_INFO_SIZE {
@@ -308,7 +373,7 @@ pub fn encode_gsp_system_info(
     wr_u64(dst, 24, 0)?; // gpu_phys_io_addr
     wr_u64(dst, 32, p.nv_domain_bus_device_func)?;
     wr_u64(dst, 72, p.max_user_va)?;
-    wr_u32(dst, 80, PCI_CONFIG_MIRROR_BASE)?;
+    wr_u32(dst, 80, pci_config_mirror_base)?;
     wr_u32(dst, 84, PCI_CONFIG_MIRROR_SIZE)?;
     wr_u32(dst, 88, p.pci_device_id)?;
     wr_u32(dst, 92, p.pci_sub_device_id)?;
@@ -328,7 +393,7 @@ pub fn encode_gsp_system_info(
     dst.get_mut(148..158)
         .ok_or(HwError::BufferTooSmall)?
         .copy_from_slice(&p.chipset_id_info);
-    wr_u64(dst, 848, 0)?; // sys_timer_offset_ns = 0 on GA102 (PTIMER holds wall time)
+    wr_u64(dst, 848, sys_timer_offset_ns)?;
     wr_u8(dst, 896, p.b_is_primary)?;
     wr_u32(dst, 900, p.pcie_config_reg_link_cap)?;
     wr_u8(dst, 912, 1)?; // b_clock_boost_supported
@@ -336,6 +401,69 @@ pub fn encode_gsp_system_info(
     wr_u64(dst, 920, p.host_page_size)?;
 
     Ok(GSP_SYSTEM_INFO_SIZE)
+}
+
+/// Additional Hopper+/Blackwell fields in `GspSystemInfo` (`fn 72`, 928 B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gb202SystemInfoExt {
+    /// Physical DMA address of the 4 KiB `NotifyOpSharedSurface`.
+    pub notify_op_surf_dma: u64,
+    /// PCIe atomics completer capability mask (`PCI_EXP_DEVCAP2` atomics bits).
+    pub pcie_atomics_cpl_cap_mask: u32,
+    /// Hypervisor type (`0` = baremetal, `3` = KVM).
+    pub hypervisor_type: u32,
+    /// `1` if GPU is passed through to a VM.
+    pub b_is_passthru: u8,
+    /// `1` if FSP clock boost capability is enabled.
+    pub b_clock_boost_supported: u8,
+    /// SR-IOV total VF count (`0` if SR-IOV capability absent).
+    pub vf_total: u32,
+    /// SR-IOV first VF RID offset (`0` if absent).
+    pub vf_first_offset: u32,
+    /// SR-IOV first VF BAR0 base address.
+    pub vf_bar0: u64,
+    /// SR-IOV first VF BAR1 base address.
+    pub vf_bar1: u64,
+    /// SR-IOV first VF BAR2 base address.
+    pub vf_bar2: u64,
+    /// Per-VF BAR 64-bit indicator flags (`[bar0, bar1, bar2]`).
+    pub vf_bar_64bit: [u8; 3],
+}
+
+/// Encodes the exact 928-byte `570.144` GB202 `GspSystemInfo` payload (`fn 72`).
+pub fn encode_gb202_system_info(
+    p: &GspSystemInfoParams,
+    sys_timer_offset_ns: u64,
+    ext: &Gb202SystemInfoExt,
+    out: &mut [u8],
+) -> Result<usize, HwError> {
+    let n = encode_gsp_system_info_ex(p, 0x0009_2000, sys_timer_offset_ns, out)?;
+    let dst = out
+        .get_mut(..GSP_SYSTEM_INFO_SIZE)
+        .ok_or(HwError::BufferTooSmall)?;
+
+    wr_u64(dst, 48, ext.notify_op_surf_dma)?;
+    wr_u32(dst, 100, ext.pcie_atomics_cpl_cap_mask)?;
+    // Mark ACPI sub-method statuses as unsupported (`0xffff` / `0x59` = NV_ERR_NOT_SUPPORTED)
+    // matching OpenRM 570.144 Linux default initialization of `ACPI_METHOD_DATA`.
+    wr_u32(dst, 160, 1)?;
+    wr_u32(dst, 164, 0xffff)?;
+    wr_u32(dst, 168, 0x40)?;
+    wr_u32(dst, 236, 0x59)?;
+    wr_u32(dst, 828, 0x59)?;
+    wr_u32(dst, 836, ext.hypervisor_type)?;
+    wr_u8(dst, 840, ext.b_is_passthru)?;
+    wr_u32(dst, 856, ext.vf_total)?;
+    wr_u32(dst, 860, ext.vf_first_offset)?;
+    wr_u64(dst, 864, ext.vf_bar0)?;
+    wr_u64(dst, 872, ext.vf_bar1)?;
+    wr_u64(dst, 880, ext.vf_bar2)?;
+    wr_u8(dst, 888, ext.vf_bar_64bit[0])?;
+    wr_u8(dst, 889, ext.vf_bar_64bit[1])?;
+    wr_u8(dst, 890, ext.vf_bar_64bit[2])?;
+    wr_u8(dst, 912, ext.b_clock_boost_supported)?;
+
+    Ok(n)
 }
 
 // ---------------------------------------------------------------------------
@@ -451,4 +579,50 @@ pub fn encode_packed_registry(
 /// Encodes the default `570.144` `SET_REGISTRY` (`fn 73`) payload (`1344` bytes).
 pub fn encode_default_registry(out: &mut [u8]) -> Result<usize, HwError> {
     encode_packed_registry(&DEFAULT_REGISTRY_ENTRIES, out)
+}
+
+/// Default `570.144` GB202 Linux driver registry profile matching stock OpenRM `570.144`.
+pub const GB202_REGISTRY_ENTRIES: [(&str, u32); 37] = [
+    ("GrdmaPciTopoCheckOverride", 0x0000_0000),
+    ("CreateImexChannel0", 0x0000_0000),
+    ("ImexChannelCount", 0x0000_0800),
+    ("DmaRemapPeerMmio", 0x0000_0001),
+    ("OpenRmEnableUnsupportedGpus", 0x0000_0001),
+    ("EnableDbgBreakpoint", 0x0000_0000),
+    ("RmNvlinkBandwidthLinkCount", 0x0000_0000),
+    ("EnableGpuFirmwareLogs", 0x0000_0002),
+    ("EnableGpuFirmware", 0x0000_0012),
+    ("EnableResizableBar", 0x0000_0000),
+    ("EnablePCIERelaxedOrderingMode", 0x0000_0000),
+    ("RegisterPCIDriver", 0x0000_0001),
+    ("DynamicPowerManagementVideoMemoryThreshold", 0x0000_00c8),
+    ("DynamicPowerManagement", 0x0000_0003),
+    ("S0ixPowerManagementVideoMemoryThreshold", 0x0000_0100),
+    ("EnableS0ixPowerManagement", 0x0000_0000),
+    ("PreserveVideoMemoryAllocations", 0x0000_0000),
+    ("RmProfilingAdminOnly", 0x0000_0001),
+    ("NvLinkDisable", 0x0000_0000),
+    ("EnableUserNUMAManagement", 0x0000_0001),
+    ("EnableStreamMemOPs", 0x0000_0000),
+    ("IgnoreMMIOCheck", 0x0000_0000),
+    ("VMallocHeapMaxSize", 0x0000_0000),
+    ("KMallocHeapMaxSize", 0x0000_0000),
+    ("MemoryPoolSize", 0x0000_0000),
+    ("EnablePCIeGen3", 0x0000_0000),
+    ("EnableMSI", 0x0000_0001),
+    ("UsePageAttributeTable", 0xffff_ffff),
+    ("InitializeSystemMemoryAllocations", 0x0000_0001),
+    ("DeviceFileMode", 0x0000_01b6),
+    ("DeviceFileGID", 0x0000_0000),
+    ("DeviceFileUID", 0x0000_0000),
+    ("ModifyDeviceFiles", 0x0000_0001),
+    ("RmLogonRC", 0x0000_0001),
+    ("ResmanDebugLevel", 0xffff_ffff),
+    ("RMForcePcieConfigSave", 0x0000_0001),
+    ("RMSecBusResetEnable", 0x0000_0001),
+];
+
+/// Encodes the `570.144` GB202 `SET_REGISTRY` (`fn 73`) payload (`1383` bytes).
+pub fn encode_gb202_registry(out: &mut [u8]) -> Result<usize, HwError> {
+    encode_packed_registry(&GB202_REGISTRY_ENTRIES, out)
 }

@@ -3,22 +3,30 @@
 
 use core::ptr;
 
+use vgpu_core::arch::{SupportedProfile, profile_from_id};
 use vgpu_hw::fw::{
     BromParams, FwsecV3Desc, build_nvfw_booter_image, encode_frts_cmd, encode_sb_cmd,
-    parse_elf_gsp_sections, parse_nvfw_booter, parse_riscv_bootloader, parse_vbios_fwsec_v3,
-    patch_fwsec_dmem_cmd, read_vbios_from_prom, stage_fwsec_v3_image,
+    parse_elf_gsp_sections, parse_elf_gsp_sections_for_sig, parse_nvfw_booter,
+    parse_riscv_bootloader, parse_vbios_fwsec_v3, patch_fwsec_dmem_cmd, read_vbios_from_prom,
+    stage_fwsec_v3_image,
 };
 use vgpu_hw::ga102::{FWSEC_CMD_FRTS, FWSEC_CMD_SB, WprLayout, decode_hsfw_fuse_version};
+use vgpu_hw::gb202::{
+    GB202_GSP_SIG_SECTION, encode_gb202_wpr_meta, encode_gsp_fmc_boot_params, parse_fmc_elf,
+};
 use vgpu_hw::gtrace::GtraceRing;
 use vgpu_hw::rpc_codec::decode_record;
 use vgpu_hw::wpr::{
-    BootloaderOffsets, GspSystemInfoParams, WPR_META_SIZE, WprSysmemAddrs, encode_default_registry,
-    encode_gsp_args, encode_gsp_fw_wpr_meta, encode_gsp_system_info, encode_libos_args,
+    BootloaderOffsets, Gb202SystemInfoExt, GspSystemInfoParams, WPR_META_SIZE, WprSysmemAddrs,
+    encode_default_registry, encode_gb202_registry, encode_gb202_system_info, encode_gsp_args,
+    encode_gsp_fw_wpr_meta, encode_gsp_system_info, encode_gsp_system_info_ex, encode_libos_args,
+    encode_libos_args_v3,
 };
 
 use crate::{
-    CClock, CMmio, CQueue, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_OK,
-    VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuQueueOps, VgpuWprLayout, fsm_mut, map_hw_error,
+    CClock, CMmio, CQueue, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_INVAL, VGPU_ERR_PRI,
+    VGPU_ERR_UNSUPPORTED, VGPU_OK, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuQueueOps,
+    VgpuWprLayout, fsm_mut, map_hw_error,
 };
 
 // ---------------------------------------------------------------------------
@@ -1051,6 +1059,562 @@ pub unsafe extern "C" fn vgpu_boot_submit_rpc(
         }
     };
     match fsm.submit_rpc(&mut c_mmio, &c_clock, &mut c_queue, function, slice) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// C-layout mirror of [`vgpu_hw::gb202::FmcElfSections`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuFmcElfSections {
+    /// Offset of `image` section inside `fmc-570.144.bin`.
+    pub image_off: u32,
+    /// Size of `image` section in bytes.
+    pub image_size: u32,
+    /// Offset of `hash` (SHA-384) section.
+    pub hash_off: u32,
+    /// Size of `hash` section (`48`).
+    pub hash_size: u32,
+    /// Offset of `signature` (ECDSA P-384) section.
+    pub sig_off: u32,
+    /// Size of `signature` section (`96`).
+    pub sig_size: u32,
+    /// Offset of `publickey` (ECDSA P-384) section.
+    pub pubkey_off: u32,
+    /// Size of `publickey` section (`97`).
+    pub pubkey_size: u32,
+}
+
+/// Parses ELF64 RISC-V `gsp-570.144.bin` for a validated `profile_id`
+/// (`.fwsignature_ga10x` for GA102, `.fwsignature_gb20x` for GB202).
+///
+/// # Safety
+/// `elf` must be readable for `elf_len` bytes; `out` must be aligned and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fw_parse_elf_profile(
+    profile_id: u32,
+    elf: *const u8,
+    elf_len: usize,
+    out: *mut VgpuElfSections,
+) -> i32 {
+    if elf.is_null() || elf_len == 0 || out.is_null() || !out.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let sig_name: &[u8] = match profile_from_id(profile_id) {
+        Some(SupportedProfile::Ga102Rtx3090) => b".fwsignature_ga10x",
+        Some(SupportedProfile::Gb202Rtx5090) => GB202_GSP_SIG_SECTION.as_bytes(),
+        None => return VGPU_ERR_UNSUPPORTED,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `elf` is readable for `elf_len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts(elf, elf_len) };
+    match parse_elf_gsp_sections_for_sig(slice, sig_name) {
+        Ok(s) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out` checked non-null and aligned.
+            unsafe {
+                ptr::write(
+                    out,
+                    VgpuElfSections {
+                        fwimage_off: s.fwimage_off,
+                        fwimage_size: s.fwimage_size,
+                        sig_off: s.sig_off,
+                        sig_size: s.sig_size,
+                    },
+                );
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Parses ELF32 `nvidia/gb202/gsp/fmc-570.144.bin` sections.
+///
+/// # Safety
+/// `blob` must be readable for `blob_len` bytes; `out` must be aligned and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fw_parse_fmc_elf(
+    blob: *const u8,
+    blob_len: usize,
+    out: *mut VgpuFmcElfSections,
+) -> i32 {
+    if blob.is_null() || blob_len == 0 || out.is_null() || !out.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `blob` is readable for `blob_len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts(blob, blob_len) };
+    match parse_fmc_elf(slice) {
+        Ok(s) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out` checked non-null and aligned.
+            unsafe {
+                ptr::write(
+                    out,
+                    VgpuFmcElfSections {
+                        image_off: s.image_off,
+                        image_size: s.image_size,
+                        hash_off: s.hash_off,
+                        hash_size: s.hash_size,
+                        sig_off: s.sig_off,
+                        sig_size: s.sig_size,
+                        pubkey_off: s.pubkey_off,
+                        pubkey_size: s.pubkey_size,
+                    },
+                );
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// C-layout mirror of [`Gb202SystemInfoExt`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VgpuGb202SystemInfoExt {
+    /// Physical DMA address of the 4 KiB `NotifyOpSharedSurface`.
+    pub notify_op_surf_dma: u64,
+    /// SR-IOV first VF BAR0 address.
+    pub vf_bar0: u64,
+    /// SR-IOV first VF BAR1 address.
+    pub vf_bar1: u64,
+    /// SR-IOV first VF BAR2 address.
+    pub vf_bar2: u64,
+    /// PCIe atomics completer capability mask.
+    pub pcie_atomics_cpl_cap_mask: u32,
+    /// Hypervisor type (`0` baremetal, `3` KVM).
+    pub hypervisor_type: u32,
+    /// SR-IOV total VF count.
+    pub vf_total: u32,
+    /// SR-IOV first VF offset.
+    pub vf_first_offset: u32,
+    /// `1` if GPU is passed through to a VM.
+    pub b_is_passthru: u8,
+    /// `1` if FSP clock boost is enabled.
+    pub b_clock_boost_supported: u8,
+    /// Per-VF BAR 64-bit indicator flags.
+    pub vf_bar_64bit: [u8; 3],
+    /// Reserved padding (must be zero).
+    pub reserved: [u8; 3],
+}
+
+/// Encodes the 256-byte GB202 `GspFwWprMeta` (`kgspCalculateFbLayout_GH100`).
+///
+/// # Safety
+/// `out` must be writable for `out_cap >= 256` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_gb202_encode_wpr_meta(
+    radix3_dma: u64,
+    radix3_size: u64,
+    bl_dma: u64,
+    bl_size: u64,
+    sig_dma: u64,
+    sig_size: u64,
+    bl_code_off: u32,
+    bl_data_off: u32,
+    bl_manifest_off: u32,
+    gsp_fw_heap_size: u64,
+    crash_queue_dma: u64,
+    crash_queue_size: u32,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap < WPR_META_SIZE {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `out` checked non-null and `out_cap >= WPR_META_SIZE`.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    dst.fill(0);
+    match encode_gb202_wpr_meta(
+        &WprSysmemAddrs {
+            radix3_dma,
+            radix3_size,
+            bootloader_dma: bl_dma,
+            bootloader_size: bl_size,
+            signature_dma: sig_dma,
+            signature_size: sig_size,
+        },
+        &BootloaderOffsets {
+            code_off: bl_code_off,
+            data_off: bl_data_off,
+            manifest_off: bl_manifest_off,
+        },
+        gsp_fw_heap_size,
+        crash_queue_dma,
+        crash_queue_size,
+        dst,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes the 6 LibOS3 init-argument entries (`LOGINIT`, `LOGINTR`, `LOGRM`,
+/// `LOGMNOC`, `LOGKRNL`, `RMARGS`) into `out[..out_cap]`.
+///
+/// # Safety
+/// `out` must be writable for `out_cap` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_wpr_encode_libos_args_v3(
+    login_pa: u64,
+    logintr_pa: u64,
+    logrm_pa: u64,
+    logmnoc_pa: u64,
+    logkrnl_pa: u64,
+    gsp_args_pa: u64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_libos_args_v3(
+        [login_pa, logintr_pa, logrm_pa, logmnoc_pa, logkrnl_pa],
+        gsp_args_pa,
+        dst,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes the exact 928-byte `570.144` GB202 `GspSystemInfo` (`fn 72`) payload.
+///
+/// # Safety
+/// `params` and `ext` must be valid and aligned; `out` writable for `out_cap` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_wpr_encode_gb202_system_info(
+    params: *const VgpuSystemInfoParams,
+    sys_timer_offset_ns: u64,
+    ext: *const VgpuGb202SystemInfoExt,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if params.is_null()
+        || !params.is_aligned()
+        || ext.is_null()
+        || !ext.is_aligned()
+        || out.is_null()
+        || out_cap == 0
+    {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `params` verified non-null and aligned.
+    let p = unsafe { ptr::read(params) };
+    #[allow(unsafe_code)]
+    // SAFETY: `ext` verified non-null and aligned.
+    let e = unsafe { ptr::read(ext) };
+    let rust_p = GspSystemInfoParams {
+        gpu_phys_addr: p.gpu_phys_addr,
+        gpu_phys_fb_addr: p.gpu_phys_fb_addr,
+        gpu_phys_inst_addr: p.gpu_phys_inst_addr,
+        nv_domain_bus_device_func: p.nv_domain_bus_device_func,
+        max_user_va: p.max_user_va,
+        pci_device_id: p.pci_device_id,
+        pci_sub_device_id: p.pci_sub_device_id,
+        pci_revision_id: p.pci_revision_id,
+        cl_pdb_properties: p.cl_pdb_properties,
+        b_gpu_behind_bridge: p.b_gpu_behind_bridge,
+        b_flr_supported: p.b_flr_supported,
+        chipset_l1ss_enable: p.chipset_l1ss_enable,
+        b_upstream_l0s_unsupported: p.b_upstream_l0s_unsupported,
+        b_upstream_l1_unsupported: p.b_upstream_l1_unsupported,
+        upstream_address_valid: p.upstream_address_valid,
+        fhb_bus_info: p.fhb_bus_info,
+        chipset_id_info: p.chipset_id_info,
+        b_is_primary: p.b_is_primary,
+        pcie_config_reg_link_cap: p.pcie_config_reg_link_cap,
+        host_page_size: p.host_page_size,
+    };
+    let rust_e = Gb202SystemInfoExt {
+        notify_op_surf_dma: e.notify_op_surf_dma,
+        pcie_atomics_cpl_cap_mask: e.pcie_atomics_cpl_cap_mask,
+        hypervisor_type: e.hypervisor_type,
+        b_is_passthru: e.b_is_passthru,
+        b_clock_boost_supported: e.b_clock_boost_supported,
+        vf_total: e.vf_total,
+        vf_first_offset: e.vf_first_offset,
+        vf_bar0: e.vf_bar0,
+        vf_bar1: e.vf_bar1,
+        vf_bar2: e.vf_bar2,
+        vf_bar_64bit: e.vf_bar_64bit,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gb202_system_info(&rust_p, sys_timer_offset_ns, &rust_e, dst) {
+        Ok(n) => {
+            if !out_len.is_null() && out_len.is_aligned() {
+                #[allow(unsafe_code)]
+                // SAFETY: `out_len` verified non-null and aligned.
+                unsafe {
+                    ptr::write(out_len, n);
+                }
+            }
+            VGPU_OK
+        }
+        Err(err) => map_hw_error(err),
+    }
+}
+
+/// Encodes the `570.144` GB202 `SET_REGISTRY` (`fn 73`, `1383` B) payload.
+///
+/// # Safety
+/// `out` must be writable for `out_cap` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_wpr_encode_gb202_registry(
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gb202_registry(dst) {
+        Ok(n) => {
+            if !out_len.is_null() && out_len.is_aligned() {
+                #[allow(unsafe_code)]
+                // SAFETY: `out_len` verified non-null and aligned.
+                unsafe {
+                    ptr::write(out_len, n);
+                }
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes `GSP_FMC_BOOT_PARAMS` (`80` bytes) into `out[..out_cap]`.
+///
+/// # Safety
+/// `out` must be writable for `out_cap` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gb202_encode_fmc_boot_params(
+    wpr_meta_dma: u64,
+    libos_args_dma: u64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gsp_fmc_boot_params(wpr_meta_dma, libos_args_dma, dst) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes the 928-byte `GspSystemInfo` (`fn 72`) payload with explicit
+/// `pci_config_mirror_base` (`0x88000` GA102 / `0x92000` GB202) and
+/// `sys_timer_offset_ns`.
+///
+/// # Safety
+/// `params` must be valid and aligned; `out` writable for `out_cap` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_wpr_encode_system_info_ex(
+    params: *const VgpuSystemInfoParams,
+    pci_config_mirror_base: u32,
+    sys_timer_offset_ns: u64,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if params.is_null() || !params.is_aligned() || out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `params` verified non-null and aligned.
+    let p = unsafe { ptr::read(params) };
+    let rust_p = GspSystemInfoParams {
+        gpu_phys_addr: p.gpu_phys_addr,
+        gpu_phys_fb_addr: p.gpu_phys_fb_addr,
+        gpu_phys_inst_addr: p.gpu_phys_inst_addr,
+        nv_domain_bus_device_func: p.nv_domain_bus_device_func,
+        max_user_va: p.max_user_va,
+        pci_device_id: p.pci_device_id,
+        pci_sub_device_id: p.pci_sub_device_id,
+        pci_revision_id: p.pci_revision_id,
+        cl_pdb_properties: p.cl_pdb_properties,
+        b_gpu_behind_bridge: p.b_gpu_behind_bridge,
+        b_flr_supported: p.b_flr_supported,
+        chipset_l1ss_enable: p.chipset_l1ss_enable,
+        b_upstream_l0s_unsupported: p.b_upstream_l0s_unsupported,
+        b_upstream_l1_unsupported: p.b_upstream_l1_unsupported,
+        upstream_address_valid: p.upstream_address_valid,
+        fhb_bus_info: p.fhb_bus_info,
+        chipset_id_info: p.chipset_id_info,
+        b_is_primary: p.b_is_primary,
+        pcie_config_reg_link_cap: p.pcie_config_reg_link_cap,
+        host_page_size: p.host_page_size,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gsp_system_info_ex(&rust_p, pci_config_mirror_base, sys_timer_offset_ns, dst) {
+        Ok(n) => {
+            if !out_len.is_null() && out_len.is_aligned() {
+                #[allow(unsafe_code)]
+                // SAFETY: `out_len` verified non-null and aligned.
+                unsafe {
+                    ptr::write(out_len, n);
+                }
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Stage 3d (GB202 Blackwell):** Boots GSP-FMC via FSP Chain-of-Trust EMEM channel 0.
+///
+/// # Safety
+/// All callback pointers and crypto slice pointers must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_boot_gb202_fsp_cot(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    fmc_image_dma: u64,
+    frts_sysmem_dma: u64,
+    frts_sysmem_size: u32,
+    boot_args_dma: u64,
+    bl_app_version: u32,
+    hash: *const u8,
+    hash_len: usize,
+    pubkey: *const u8,
+    pubkey_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> i32 {
+    if hash.is_null() || pubkey.is_null() || sig.is_null() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `hash` is valid for `hash_len` bytes.
+    let hash_s = unsafe { core::slice::from_raw_parts(hash, hash_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `pubkey` is valid for `pubkey_len` bytes.
+    let pubkey_s = unsafe { core::slice::from_raw_parts(pubkey, pubkey_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `sig` is valid for `sig_len` bytes.
+    let sig_s = unsafe { core::slice::from_raw_parts(sig, sig_len) };
+
+    match fsm.step_gb202_fsp_cot(
+        &mut c_mmio,
+        &mut c_clock,
+        fmc_image_dma,
+        frts_sysmem_dma,
+        frts_sysmem_size,
+        boot_args_dma,
+        bl_app_version,
+        hash_s,
+        pubkey_s,
+        sig_s,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Clean Teardown (GB202 Blackwell):** Sends `fn 47`, drains status queue
+/// until the `fn 47` completion reply arrives, waits for GSP RISC-V halt +
+/// `WPR2_HI == 0` (`kgspTeardown_GH100`), and clears FRTS sysmem scratch regs.
+///
+/// # Safety
+/// All callback pointers and `rx_buf[..rx_buf_len]` must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_boot_teardown_gb202(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    queue: *const VgpuQueueOps,
+    rx_buf: *mut u8,
+    rx_buf_len: usize,
+) -> i32 {
+    if rx_buf.is_null() || rx_buf_len < 4096 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CQueue::from_ptr` validates callbacks.
+    let mut c_queue = match unsafe { CQueue::from_ptr(queue) } {
+        Ok(q) => q,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `rx_buf` writable for `rx_buf_len` bytes.
+    let rx = unsafe { core::slice::from_raw_parts_mut(rx_buf, rx_buf_len) };
+
+    match fsm.teardown_gb202(
+        &mut c_mmio,
+        &mut c_clock,
+        &mut c_queue,
+        rx,
+        Option::<&mut GtraceRing<1>>::None,
+    ) {
         Ok(()) => VGPU_OK,
         Err(e) => map_hw_error(e),
     }

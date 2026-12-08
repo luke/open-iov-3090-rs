@@ -23,6 +23,20 @@ static inline u64 shadow_sys_pte4k(dma_addr_t dma, bool read_only)
 	return flags | ((((u64)dma) >> 4) & 0x000fffffffffff00ULL);
 }
 
+/* GB202 V3 4 KiB SYS_COH PDE & PTE encodings (verified in core/src/gmmu_v3.rs). */
+static inline u64 shadow_sys_pde4k_v3(dma_addr_t dma)
+{
+	/* AP=2 (SYS_COH=0x4) | PCF=3 (UNCACHED_ATS_NOT_ALLOWED=0x18) | addr[51:12] */
+	return 0x1cULL | (((u64)dma) & 0x000ffffffffff000ULL);
+}
+
+static inline u64 shadow_sys_pte4k_v3(dma_addr_t dma, bool read_only)
+{
+	/* VALID(1) | AP=2(SYS_COH=0x4) | UNCACHED(0x8) | RO(0x20 if read_only) | addr[51:12] */
+	u64 flags = read_only ? 0x2dULL : 0x0dULL;
+	return flags | (((u64)dma) & 0x000ffffffffff000ULL);
+}
+
 static atomic_t g_pf_shadow_chans = ATOMIC_INIT(0);
 static DEFINE_SPINLOCK(g_shadow_quarantine_lock);
 static LIST_HEAD(g_shadow_quarantined_list);
@@ -65,6 +79,8 @@ static void shadow_free_dma_resources(struct vgpu_ce_shadow_chan *sc)
 			dma_free_coherent(dev, PAGE_SIZE, sc->priv_pd2_cpu, sc->priv_pd2_dma);
 		if (sc->priv_pd3_cpu)
 			dma_free_coherent(dev, PAGE_SIZE, sc->priv_pd3_cpu, sc->priv_pd3_dma);
+		if (sc->priv_pd4_cpu)
+			dma_free_coherent(dev, PAGE_SIZE, sc->priv_pd4_cpu, sc->priv_pd4_dma);
 		if (sc->comp_cpu)
 			dma_free_coherent(dev, PAGE_SIZE, sc->comp_cpu, sc->comp_dma);
 		for (i = 0; i < VGPU_CE_SHADOW_PB_PAGES; i++) {
@@ -97,12 +113,41 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 						 bool alloc_hw_inst,
 						 const void *init_inst_4k)
 {
+	return vgpu_ce_shadow_alloc_ex(pdev, vm_quota_cnt, guest_gp_entries,
+				       guest_mthdbuf_sz, alloc_hw_inst,
+				       init_inst_4k, false);
+}
+
+struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_ex(struct pci_dev *pdev,
+						    atomic_t *vm_quota_cnt,
+						    u32 guest_gp_entries,
+						    size_t guest_mthdbuf_sz,
+						    bool alloc_hw_inst,
+						    const void *init_inst_4k,
+						    bool is_v3)
+{
+	return vgpu_ce_shadow_alloc_slot(pdev, vm_quota_cnt, guest_gp_entries,
+					 guest_mthdbuf_sz, alloc_hw_inst,
+					 init_inst_4k, is_v3, 0u, NULL, 0);
+}
+
+struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_slot(struct pci_dev *pdev,
+						      atomic_t *vm_quota_cnt,
+						      u32 guest_gp_entries,
+						      size_t guest_mthdbuf_sz,
+						      bool alloc_hw_inst,
+						      const void *init_inst_4k,
+						      bool is_v3,
+						      u32 slot,
+						      u64 *shared_pd0_cpu,
+						      dma_addr_t shared_pd0_dma)
+{
 	struct vgpu_ce_shadow_chan *sc;
 	struct device *dev;
 	size_t ring_sz;
 	u32 i, gpe_guest;
 
-	if (!pdev || !vm_quota_cnt)
+	if (!pdev || !vm_quota_cnt || slot >= VGPU_CE_SHADOW_SLOT_COUNT)
 		return NULL;
 	if (atomic_inc_return(&g_pf_shadow_chans) > (int)VGPU_CE_SHADOW_MAX_PER_PF) {
 		atomic_dec(&g_pf_shadow_chans);
@@ -123,6 +168,10 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 	INIT_LIST_HEAD(&sc->lnode);
 	sc->pdev = pdev;
 	sc->vm_quota_cnt = vm_quota_cnt;
+	sc->is_v3 = is_v3;
+	sc->slot = slot;
+	sc->shared_pd0_cpu = shared_pd0_cpu;
+	sc->shared_pd0_dma = shared_pd0_dma;
 	dev = &pdev->dev;
 
 	gpe_guest = guest_gp_entries ? guest_gp_entries : 1024u;
@@ -198,6 +247,13 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 	memset(sc->comp_cpu, 0, PAGE_SIZE);
 	sc->total_dma_bytes += PAGE_SIZE;
 
+	if (is_v3) {
+		sc->priv_pd4_cpu = dma_alloc_coherent(dev, PAGE_SIZE, &sc->priv_pd4_dma, GFP_KERNEL);
+		if (!sc->priv_pd4_cpu)
+			goto err_free;
+		memset(sc->priv_pd4_cpu, 0, PAGE_SIZE);
+		sc->total_dma_bytes += PAGE_SIZE;
+	}
 	sc->priv_pd3_cpu = dma_alloc_coherent(dev, PAGE_SIZE, &sc->priv_pd3_dma, GFP_KERNEL);
 	sc->priv_pd2_cpu = dma_alloc_coherent(dev, PAGE_SIZE, &sc->priv_pd2_dma, GFP_KERNEL);
 	sc->priv_pd1_cpu = dma_alloc_coherent(dev, PAGE_SIZE, &sc->priv_pd1_dma, GFP_KERNEL);
@@ -213,27 +269,54 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 	memset(sc->priv_pt_cpu,  0, PAGE_SIZE);
 	sc->total_dma_bytes += 5u * PAGE_SIZE;
 
-	/* Populate immutable host-only PT_SMALL for [0x00FF_E000_0000 .. +2 MiB):
+	/* Populate immutable host-only PT_SMALL for slot [0x00FF_E000_0000 + slot*2M .. +2M):
 	 *  pt[0..4)     = shadow_gpfifo (16 KiB, RO)
 	 *  pt[16..272)  = shadow_pb     (1 MiB, RO)
-	 *  pt[511]      = completion_page (4 KiB, RW only inside this priv_pd3)
+	 *  pt[511]      = completion_page (4 KiB, RW only inside this private VAS)
 	 * All other slots remain 0 (unmapped guard pages). */
-	for (i = 0; i < VGPU_CE_SHADOW_GPFIFO_PAGES; i++)
-		sc->priv_pt_cpu[i] = shadow_sys_pte4k(sc->gpfifo_dma[i], true);
-	for (i = 0; i < VGPU_CE_SHADOW_PB_PAGES; i++)
-		sc->priv_pt_cpu[16u + i] = shadow_sys_pte4k(sc->pb_dma[i], true);
-	sc->priv_pt_cpu[511u] = shadow_sys_pte4k(sc->comp_dma, false);
+	if (is_v3) {
+		dma_addr_t pd0_target = sc->shared_pd0_cpu ? sc->shared_pd0_dma : sc->priv_pd0_dma;
+		for (i = 0; i < VGPU_CE_SHADOW_GPFIFO_PAGES; i++)
+			sc->priv_pt_cpu[i] = shadow_sys_pte4k_v3(sc->gpfifo_dma[i], true);
+		for (i = 0; i < VGPU_CE_SHADOW_PB_PAGES; i++)
+			sc->priv_pt_cpu[16u + i] = shadow_sys_pte4k_v3(sc->pb_dma[i], true);
+		sc->priv_pt_cpu[511u] = shadow_sys_pte4k_v3(sc->comp_dma, false);
 
-	/* Wire PD0[0].small -> priv_pt, PD1[511] -> priv_pd0, PD2[3] -> priv_pd1, PD3[0] -> priv_pd2. */
-	sc->priv_pd0_cpu[1u]   = shadow_sys_pde4k(sc->priv_pt_dma);
-	sc->priv_pd1_cpu[511u] = shadow_sys_pde4k(sc->priv_pd0_dma);
-	sc->priv_pd2_cpu[3u]   = shadow_sys_pde4k(sc->priv_pd1_dma);
-	sc->priv_pd3_cpu[0u]   = shadow_sys_pde4k(sc->priv_pd2_dma);
+		if (sc->shared_pd0_cpu) {
+			WRITE_ONCE(sc->shared_pd0_cpu[slot * 2u], 0ULL);
+			WRITE_ONCE(sc->shared_pd0_cpu[slot * 2u + 1u], shadow_sys_pde4k_v3(sc->priv_pt_dma));
+		} else {
+			sc->priv_pd0_cpu[slot * 2u + 1u] = shadow_sys_pde4k_v3(sc->priv_pt_dma);
+		}
+		sc->priv_pd1_cpu[511u] = shadow_sys_pde4k_v3(pd0_target);
+		sc->priv_pd2_cpu[3u]   = shadow_sys_pde4k_v3(sc->priv_pd1_dma);
+		sc->priv_pd3_cpu[0u]   = shadow_sys_pde4k_v3(sc->priv_pd2_dma);
+		sc->priv_pd4_cpu[0u]   = shadow_sys_pde4k_v3(sc->priv_pd3_dma);
+	} else {
+		dma_addr_t pd0_target = sc->shared_pd0_cpu ? sc->shared_pd0_dma : sc->priv_pd0_dma;
+		for (i = 0; i < VGPU_CE_SHADOW_GPFIFO_PAGES; i++)
+			sc->priv_pt_cpu[i] = shadow_sys_pte4k(sc->gpfifo_dma[i], true);
+		for (i = 0; i < VGPU_CE_SHADOW_PB_PAGES; i++)
+			sc->priv_pt_cpu[16u + i] = shadow_sys_pte4k(sc->pb_dma[i], true);
+		sc->priv_pt_cpu[511u] = shadow_sys_pte4k(sc->comp_dma, false);
+
+		/* Wire PD0[slot].small -> priv_pt, PD1[511] -> pd0, PD2[3] -> priv_pd1, PD3[0] -> priv_pd2. */
+		if (sc->shared_pd0_cpu) {
+			WRITE_ONCE(sc->shared_pd0_cpu[slot * 2u], 0ULL);
+			WRITE_ONCE(sc->shared_pd0_cpu[slot * 2u + 1u], shadow_sys_pde4k(sc->priv_pt_dma));
+		} else {
+			sc->priv_pd0_cpu[slot * 2u + 1u] = shadow_sys_pde4k(sc->priv_pt_dma);
+		}
+		sc->priv_pd1_cpu[511u] = shadow_sys_pde4k(pd0_target);
+		sc->priv_pd2_cpu[3u]   = shadow_sys_pde4k(sc->priv_pd1_dma);
+		sc->priv_pd3_cpu[0u]   = shadow_sys_pde4k(sc->priv_pd2_dma);
+	}
 
 	if (sc->hw_inst_cpu) {
+		dma_addr_t root_dma = is_v3 ? sc->priv_pd4_dma : sc->priv_pd3_dma;
 		u32 init_pdb[2];
-		init_pdb[0] = (u32)(sc->priv_pd3_dma & ~0xfffULL) | 0x406u; /* VER2|VOL|SYS_COH */
-		init_pdb[1] = (u32)(sc->priv_pd3_dma >> 32);
+		init_pdb[0] = (u32)(root_dma & ~0xfffULL) | 0x406u; /* VER2/3|VOL|SYS_COH */
+		init_pdb[1] = (u32)(root_dma >> 32);
 		memcpy((u8 *)sc->hw_inst_cpu + 0x200u, init_pdb, 8u);
 	}
 	dma_wmb();
@@ -388,6 +471,70 @@ void vgpu_ce_shadow_sync_priv_vas(struct vgpu_ce_shadow_chan *sc,
 	sc->priv_vas_installed = true;
 }
 
+void vgpu_ce_shadow_sync_priv_vas_v3(struct vgpu_ce_shadow_chan *sc,
+				     const u64 *h_pd4_cpu, u64 h_pd4_dma,
+				     const u64 *h_pd3_cpu, u64 h_pd3_e,
+				     const u64 *h_pd2_cpu, u64 h_pd2_e,
+				     const u64 *h_pd1_cpu, u64 h_pd1_e,
+				     u64 pt_mirror_gen,
+				     bool force_refresh)
+{
+	u32 i;
+
+	if (!sc || !sc->is_v3 || !sc->priv_pd4_cpu || !h_pd4_cpu)
+		return;
+	if (!force_refresh && sc->priv_vas_installed &&
+	    sc->last_pt_mirror_gen == pt_mirror_gen &&
+	    sc->last_h_pd4_dma == h_pd4_dma &&
+	    sc->last_h_pd3_e == h_pd3_e &&
+	    sc->last_h_pd2_e == h_pd2_e &&
+	    sc->last_h_pd1_e == h_pd1_e)
+		return;
+
+	for (i = 0u; i < 511u; i++) {
+		u64 v = h_pd1_cpu ? READ_ONCE(h_pd1_cpu[i]) : 0ULL;
+		if (sc->priv_pd1_cpu[i] != v)
+			WRITE_ONCE(sc->priv_pd1_cpu[i], v);
+	}
+	if (!sc->priv_vas_installed)
+		WRITE_ONCE(sc->priv_pd1_cpu[511u], shadow_sys_pde4k_v3(sc->priv_pd0_dma));
+
+	for (i = 0u; i < 512u; i++) {
+		u64 v;
+		if (i == 3u)
+			continue;
+		v = h_pd2_cpu ? READ_ONCE(h_pd2_cpu[i]) : 0ULL;
+		if (sc->priv_pd2_cpu[i] != v)
+			WRITE_ONCE(sc->priv_pd2_cpu[i], v);
+	}
+	if (!sc->priv_vas_installed)
+		WRITE_ONCE(sc->priv_pd2_cpu[3u], shadow_sys_pde4k_v3(sc->priv_pd1_dma));
+
+	for (i = 1u; i < 512u; i++) {
+		u64 v = h_pd3_cpu ? READ_ONCE(h_pd3_cpu[i]) : 0ULL;
+		if (sc->priv_pd3_cpu[i] != v)
+			WRITE_ONCE(sc->priv_pd3_cpu[i], v);
+	}
+	if (!sc->priv_vas_installed)
+		WRITE_ONCE(sc->priv_pd3_cpu[0u], shadow_sys_pde4k_v3(sc->priv_pd2_dma));
+
+	{
+		u64 v = READ_ONCE(h_pd4_cpu[1u]);
+		if (sc->priv_pd4_cpu[1u] != v)
+			WRITE_ONCE(sc->priv_pd4_cpu[1u], v);
+	}
+	if (!sc->priv_vas_installed)
+		WRITE_ONCE(sc->priv_pd4_cpu[0u], shadow_sys_pde4k_v3(sc->priv_pd3_dma));
+	dma_wmb();
+
+	sc->last_h_pd4_dma = h_pd4_dma;
+	sc->last_h_pd3_e = h_pd3_e;
+	sc->last_h_pd2_e = h_pd2_e;
+	sc->last_h_pd1_e = h_pd1_e;
+	sc->last_pt_mirror_gen = pt_mirror_gen;
+	sc->priv_vas_installed = true;
+}
+
 void vgpu_ce_shadow_clear_guest_vas(struct vgpu_ce_shadow_chan *sc)
 {
 	u32 i;
@@ -409,14 +556,114 @@ void vgpu_ce_shadow_clear_guest_vas(struct vgpu_ce_shadow_chan *sc)
 		}
 	}
 	if (sc->priv_pd3_cpu) {
-		for (i = 1u; i < 4u; i++)
+		u32 lim = sc->is_v3 ? 512u : 4u;
+		for (i = 1u; i < lim; i++)
 			WRITE_ONCE(sc->priv_pd3_cpu[i], 0ULL);
 	}
+	if (sc->priv_pd4_cpu)
+		WRITE_ONCE(sc->priv_pd4_cpu[1u], 0ULL);
 	dma_wmb();
+	sc->last_h_pd4_dma = 0ULL;
+	sc->last_h_pd3_e = 0ULL;
 	sc->last_h_pd3_dma = 0ULL;
 	sc->last_h_pd2_e = 0ULL;
 	sc->last_h_pd1_e = 0ULL;
 	sc->last_pt_mirror_gen = 0ULL;
+}
+
+void vgpu_ce_shadow_sync_shared_vas(bool is_v3,
+				    u64 *priv_pd4_cpu, dma_addr_t priv_pd3_dma,
+				    u64 *priv_pd3_cpu, dma_addr_t priv_pd2_dma,
+				    u64 *priv_pd2_cpu, dma_addr_t priv_pd1_dma,
+				    u64 *priv_pd1_cpu, dma_addr_t shadow_pd0_dma,
+				    const u64 *h_pd4_cpu,
+				    const u64 *h_pd3_cpu,
+				    const u64 *h_pd2_cpu,
+				    const u64 *h_pd1_cpu,
+				    bool init_host_hole)
+{
+	u32 i;
+
+	if (!priv_pd3_cpu || !priv_pd2_cpu || !priv_pd1_cpu)
+		return;
+	if (is_v3 && (!priv_pd4_cpu || !h_pd4_cpu))
+		return;
+	if (!is_v3 && !h_pd3_cpu)
+		return;
+
+	for (i = 0u; i < 511u; i++) {
+		u64 v = h_pd1_cpu ? READ_ONCE(h_pd1_cpu[i]) : 0ULL;
+		if (priv_pd1_cpu[i] != v)
+			WRITE_ONCE(priv_pd1_cpu[i], v);
+	}
+	if (init_host_hole)
+		WRITE_ONCE(priv_pd1_cpu[511u],
+			   is_v3 ? shadow_sys_pde4k_v3(shadow_pd0_dma)
+				 : shadow_sys_pde4k(shadow_pd0_dma));
+
+	for (i = 0u; i < 512u; i++) {
+		u64 v;
+		if (i == 3u)
+			continue;
+		v = h_pd2_cpu ? READ_ONCE(h_pd2_cpu[i]) : 0ULL;
+		if (priv_pd2_cpu[i] != v)
+			WRITE_ONCE(priv_pd2_cpu[i], v);
+	}
+	if (init_host_hole)
+		WRITE_ONCE(priv_pd2_cpu[3u],
+			   is_v3 ? shadow_sys_pde4k_v3(priv_pd1_dma)
+				 : shadow_sys_pde4k(priv_pd1_dma));
+
+	{
+		u32 lim = is_v3 ? 512u : 4u;
+		for (i = 1u; i < lim; i++) {
+			u64 v = h_pd3_cpu ? READ_ONCE(h_pd3_cpu[i]) : 0ULL;
+			if (priv_pd3_cpu[i] != v)
+				WRITE_ONCE(priv_pd3_cpu[i], v);
+		}
+	}
+	if (init_host_hole)
+		WRITE_ONCE(priv_pd3_cpu[0u],
+			   is_v3 ? shadow_sys_pde4k_v3(priv_pd2_dma)
+				 : shadow_sys_pde4k(priv_pd2_dma));
+
+	if (is_v3) {
+		u64 v = READ_ONCE(h_pd4_cpu[1u]);
+		if (priv_pd4_cpu[1u] != v)
+			WRITE_ONCE(priv_pd4_cpu[1u], v);
+		if (init_host_hole)
+			WRITE_ONCE(priv_pd4_cpu[0u], shadow_sys_pde4k_v3(priv_pd3_dma));
+	}
+	dma_wmb();
+}
+
+void vgpu_ce_shadow_clear_shared_guest_vas(bool is_v3,
+					   u64 *priv_pd4_cpu,
+					   u64 *priv_pd3_cpu,
+					   u64 *priv_pd2_cpu,
+					   u64 *priv_pd1_cpu)
+{
+	u32 i;
+
+	if (priv_pd1_cpu) {
+		for (i = 0u; i < 511u; i++)
+			WRITE_ONCE(priv_pd1_cpu[i], 0ULL);
+	}
+	if (priv_pd2_cpu) {
+		for (i = 0u; i < 512u; i++) {
+			if (i == 3u)
+				continue;
+			WRITE_ONCE(priv_pd2_cpu[i], 0ULL);
+		}
+	}
+	if (priv_pd3_cpu) {
+		u32 lim = is_v3 ? 512u : 4u;
+		for (i = 1u; i < lim; i++)
+			WRITE_ONCE(priv_pd3_cpu[i], 0ULL);
+	}
+	if (is_v3 && priv_pd4_cpu)
+		WRITE_ONCE(priv_pd4_cpu[1u], 0ULL);
+	dma_wmb();
 }
 
 u64 vgpu_ce_shadow_read_completed_seq(const struct vgpu_ce_shadow_chan *sc)

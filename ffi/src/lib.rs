@@ -1037,9 +1037,29 @@ pub unsafe extern "C" fn vgpu_allowlist_decide(
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_boot_init(ctx: *mut VgpuHostBoot) -> i32 {
+    // SAFETY: Delegated with validated GA102 profile ID.
+    unsafe { vgpu_boot_init_profile(ctx, vgpu_core::arch::VGPU_PROFILE_GA102_RTX3090) }
+}
+
+/// Initializes a caller-owned [`VgpuHostBoot`] handle bound to a validated
+/// `profile_id` (`VGPU_PROFILE_GA102_RTX3090` or `VGPU_PROFILE_GB202_RTX5090`).
+///
+/// Fails closed with `VGPU_ERR_UNSUPPORTED` for any unknown or `NONE` profile.
+///
+/// # Safety
+/// `ctx` (if non-null) must point to aligned writable storage for `VgpuHostBoot`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_boot_init_profile(
+    ctx: *mut VgpuHostBoot,
+    profile_id: u32,
+) -> i32 {
     if ctx.is_null() || !ctx.is_aligned() {
         return VGPU_ERR_INVAL;
     }
+    let Some(profile) = vgpu_core::arch::profile_from_id(profile_id) else {
+        return VGPU_ERR_UNSUPPORTED;
+    };
     #[allow(unsafe_code)]
     // SAFETY: `ctx` was checked non-null and aligned above; we overwrite the
     // whole struct without reading any potentially uninitialized bytes.
@@ -1060,7 +1080,7 @@ pub unsafe extern "C" fn vgpu_boot_init(ctx: *mut VgpuHostBoot) -> i32 {
     // SAFETY: Compile-time assert guarantees `storage` has sufficient size and
     // alignment for `HostBootFsm`.
     unsafe {
-        ptr::write(dst, HostBootFsm::new());
+        ptr::write(dst, HostBootFsm::for_profile(profile));
     }
     wrapper.magic = VGPU_HOST_BOOT_MAGIC;
     VGPU_OK

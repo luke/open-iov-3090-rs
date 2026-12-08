@@ -787,7 +787,8 @@ fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs(
 #[test]
 fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2204), VGPU_OK);
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2b85), VGPU_ERR_UNSUPPORTED); // RTX 5090
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2b85), VGPU_OK); // RTX 5090 (GB202)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2c02), VGPU_ERR_UNSUPPORTED); // RTX 5080
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_ERR_UNSUPPORTED); // RTX 4090
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti
 

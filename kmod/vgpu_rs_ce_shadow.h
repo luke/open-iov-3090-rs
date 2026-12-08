@@ -36,6 +36,8 @@
 #define VGPU_CE_SHADOW_MAX_PER_VM     24u
 #define VGPU_CE_SHADOW_MAX_PER_PF     96u
 #define VGPU_CE_SHADOW_MAX_BATCH_GPES 1024u
+#define VGPU_CE_SHADOW_SLOT_COUNT     256u
+#define VGPU_CE_SHADOW_SLOT_STRIDE    0x00200000ULL
 
 struct vgpu_ce_shadow_snap_gpe {
 	u32 gpe0;
@@ -74,7 +76,18 @@ struct vgpu_ce_shadow_chan {
 	void *comp_cpu;
 	dma_addr_t comp_dma;
 
-	/* Private 5-level top overlay (20 KiB) splicing PD3[0]->PD2[3]->PD1[511]. */
+	/* Private 5-level (GA102) or 6-level (GB202 V3) top overlay splicing
+	 * [PD4[0]->]PD3[0]->PD2[3]->PD1[511].
+	 * When shared_pd0_cpu is set, this channel owns disjoint 2 MiB slot `slot`
+	 * inside the per-VM shadow_pd0 so sibling channels in the same TSG share
+	 * one per-VAS PDB (`installed_root_dma`) without aliasing shadow rings. */
+	bool is_v3;
+	u32 slot;
+	u64 *shared_pd0_cpu;
+	dma_addr_t shared_pd0_dma;
+	u64 installed_root_dma;
+	u64 *priv_pd4_cpu;
+	dma_addr_t priv_pd4_dma;
 	u64 *priv_pd3_cpu;
 	dma_addr_t priv_pd3_dma;
 	u64 *priv_pd2_cpu;
@@ -87,6 +100,8 @@ struct vgpu_ce_shadow_chan {
 	dma_addr_t priv_pt_dma;
 
 	/* Cached guest mirror pointers & mirror generation to avoid stale top-level copies. */
+	u64 last_h_pd4_dma;
+	u64 last_h_pd3_e;
 	u64 last_h_pd3_dma;
 	u64 last_h_pd2_e;
 	u64 last_h_pd1_e;
@@ -133,6 +148,41 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc(struct pci_dev *pdev,
 						 size_t guest_mthdbuf_sz,
 						 bool alloc_hw_inst,
 						 const void *init_inst_4k);
+struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_ex(struct pci_dev *pdev,
+						    atomic_t *vm_quota_cnt,
+						    u32 guest_gp_entries,
+						    size_t guest_mthdbuf_sz,
+						    bool alloc_hw_inst,
+						    const void *init_inst_4k,
+						    bool is_v3);
+struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_slot(struct pci_dev *pdev,
+						      atomic_t *vm_quota_cnt,
+						      u32 guest_gp_entries,
+						      size_t guest_mthdbuf_sz,
+						      bool alloc_hw_inst,
+						      const void *init_inst_4k,
+						      bool is_v3,
+						      u32 slot,
+						      u64 *shared_pd0_cpu,
+						      dma_addr_t shared_pd0_dma);
+
+/* Sync/clear a shared per-VAS shadow overlay (owned by root vgpu_pt_node)
+ * whose PD1[511] points to the VM's shared shadow_pd0_dma. */
+void vgpu_ce_shadow_sync_shared_vas(bool is_v3,
+				    u64 *priv_pd4_cpu, dma_addr_t priv_pd3_dma,
+				    u64 *priv_pd3_cpu, dma_addr_t priv_pd2_dma,
+				    u64 *priv_pd2_cpu, dma_addr_t priv_pd1_dma,
+				    u64 *priv_pd1_cpu, dma_addr_t shadow_pd0_dma,
+				    const u64 *h_pd4_cpu,
+				    const u64 *h_pd3_cpu,
+				    const u64 *h_pd2_cpu,
+				    const u64 *h_pd1_cpu,
+				    bool init_host_hole);
+void vgpu_ce_shadow_clear_shared_guest_vas(bool is_v3,
+					   u64 *priv_pd4_cpu,
+					   u64 *priv_pd3_cpu,
+					   u64 *priv_pd2_cpu,
+					   u64 *priv_pd1_cpu);
 
 /* Free ONLY after confirmed hardware isolation (calls vgpu_ce_shadow_reset_isolated_v1(1)). */
 void vgpu_ce_shadow_free_isolated(struct vgpu_ce_shadow_chan *sc);
@@ -156,6 +206,15 @@ void vgpu_ce_shadow_sync_priv_vas(struct vgpu_ce_shadow_chan *sc,
 				  const u64 *h_pd1_cpu, u64 h_pd1_e,
 				  u64 pt_mirror_gen,
 				  bool force_refresh);
+
+/* Splice GB202 6-level V3 guest mirror PD4/PD3/PD2/PD1 with private shadow hole PD1[511]. */
+void vgpu_ce_shadow_sync_priv_vas_v3(struct vgpu_ce_shadow_chan *sc,
+				     const u64 *h_pd4_cpu, u64 h_pd4_dma,
+				     const u64 *h_pd3_cpu, u64 h_pd3_e,
+				     const u64 *h_pd2_cpu, u64 h_pd2_e,
+				     const u64 *h_pd1_cpu, u64 h_pd1_e,
+				     u64 pt_mirror_gen,
+				     bool force_refresh);
 
 /* Clear ONLY guest-owned slots in priv_pd3/priv_pd2/priv_pd1 while preserving
  * the immutable host-only shadow subtree (PD3[0]->PD2[3]->PD1[511]->priv_pd0->priv_pt)

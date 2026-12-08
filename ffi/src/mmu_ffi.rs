@@ -12,11 +12,17 @@ use vgpu_core::gmmu_ga102::{
     Ga102PdeTarget, decode_ga102_pde, ga102_va_indices, translate_bar1_vid_leaf,
     translate_vas_vid_leaf,
 };
+use vgpu_core::gmmu_v3::{
+    V3PdeTarget, decode_v3_pde, v3_build_vid_leaf_aligned, v3_encode_vram_pde_big,
+    v3_encode_vram_pde4k,
+};
+use vgpu_core::leaf::VolPolicy;
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_mmu::{
     Bar1MirrorOps, Bar1MirrorScratch, GuestMemReader, MAX_WALK_VID_PTS, VasMirrorOps,
-    VasMirrorScratch, VasPtNodeInfo, WalkRoot, bar1_mirror_pd0_v1, gmmu_walk_v1,
-    vas_mirror_node_level_for_va, vas_mirror_pd3_v1,
+    VasMirrorScratch, VasPtNodeInfo, WalkRoot, bar1_mirror_pd0_v1, bar1_mirror_pd0_v3,
+    gmmu_walk_v1, gmmu_walk_v3, vas_mirror_node_level_for_va, vas_mirror_node_level_for_va_v3,
+    vas_mirror_pd3_v1, vas_mirror_pd4_v3,
 };
 
 use crate::{VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_OK};
@@ -27,6 +33,7 @@ use crate::{VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_OK};
 
 pub const VGPU_WALK_ROOT_SINGLE_PD3E: u32 = 0;
 pub const VGPU_WALK_ROOT_CHAN_PDB: u32 = 1;
+pub const VGPU_WALK_ROOT_SINGLE_PD4E: u32 = 2;
 
 pub type VgpuReadGuestMemFn = unsafe extern "C" fn(
     ctx: *mut c_void,
@@ -43,6 +50,8 @@ pub struct VgpuWalkResultC {
     pub is_sys: u32,
     pub all_pt_vid: u32,
     pub vid_pt_cnt: u32,
+    pub is_msg_kind: u32,
+    pub pad_msg: u32,
     pub pa_pg: u64,
     pub vid_pt_pages: [u64; MAX_WALK_VID_PTS],
 }
@@ -98,6 +107,8 @@ pub unsafe extern "C" fn vgpu_gmmu_walk_v1(
         is_sys: u32::from(r.is_sys),
         all_pt_vid: u32::from(r.all_pt_vid),
         vid_pt_cnt: r.vid_pt_cnt,
+        is_msg_kind: u32::from(r.is_msg_kind),
+        pad_msg: 0,
         pa_pg: r.pa_pg,
         vid_pt_pages: r.vid_pt_pages,
     };
@@ -744,4 +755,337 @@ pub unsafe extern "C" fn vgpu_translate_vas_leaf_v1(
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_vas_mirror_node_level_v1(va: u64, geom_level: u8) -> u8 {
     vas_mirror_node_level_for_va(va, geom_level)
+}
+
+// ---------------------------------------------------------------------------
+// 4. GB202 6-Level 57-bit GMMU V3 FFI Exports
+// ---------------------------------------------------------------------------
+
+/// Walk a GB202 6-level 57-bit GMMU V3 page table (`SINGLE_PD4E` or `CHAN_PDB`).
+///
+/// # Safety
+/// `read_fn` must be valid, `out_res` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gmmu_walk_v3(
+    root_kind: u32,
+    root_val: u64,
+    root_is_sys: u32,
+    va: u64,
+    dirty_path_only: u32,
+    ctx: *mut c_void,
+    read_fn: Option<VgpuReadGuestMemFn>,
+    out_res: *mut VgpuWalkResultC,
+) -> i32 {
+    if out_res.is_null() || !out_res.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let Some(rfn) = read_fn else {
+        return VGPU_ERR_INVAL;
+    };
+    let root = match root_kind {
+        VGPU_WALK_ROOT_SINGLE_PD4E => WalkRoot::SinglePd4e { pd4e: root_val },
+        VGPU_WALK_ROOT_CHAN_PDB => WalkRoot::ChanPdb {
+            pdb_pa: root_val,
+            pdb_sys: root_is_sys != 0,
+        },
+        _ => return VGPU_ERR_INVAL,
+    };
+    let mut rdr = CGuestReader { ctx, read_fn: rfn };
+    let r = gmmu_walk_v3(&mut rdr, root, va, dirty_path_only != 0);
+    let out = VgpuWalkResultC {
+        found: u32::from(r.found),
+        is_sys: u32::from(r.is_sys),
+        all_pt_vid: u32::from(r.all_pt_vid),
+        vid_pt_cnt: r.vid_pt_cnt,
+        is_msg_kind: u32::from(r.is_msg_kind),
+        pad_msg: 0,
+        pa_pg: r.pa_pg,
+        vid_pt_pages: r.vid_pt_pages,
+    };
+    // SAFETY: `out_res` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_res, out);
+    }
+    VGPU_OK
+}
+
+/// Decode a GB202 GMMU V3 PDE entry (`4 KiB` table or `256 B` PT_BIG).
+/// Returns: `0 = invalid`, `1 = sparse`, `2 = VID`, `3 = SYS`, writing PA to `out_pa`.
+///
+/// # Safety
+/// `out_pa` must be non-null and aligned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gmmu_decode_pde_v3(
+    entry: u64,
+    is_big_pt: u32,
+    out_pa: *mut u64,
+) -> u32 {
+    if out_pa.is_null() || !out_pa.is_aligned() {
+        return 0;
+    }
+    let (tag, pa) = match decode_v3_pde(entry, is_big_pt != 0) {
+        V3PdeTarget::Invalid => (0u32, 0u64),
+        V3PdeTarget::Sparse => (1u32, 0u64),
+        V3PdeTarget::Vid(p) => (2u32, p),
+        V3PdeTarget::Sys(p) => (3u32, p),
+    };
+    // SAFETY: `out_pa` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_pa, pa);
+    }
+    tag
+}
+
+/// Encode a Verus-verified GB202 GMMU V3 VRAM 4 KiB PDE (`0` if invalid/misaligned).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_gmmu_encode_vram_pde4k_v3(vram_pa: u64) -> u64 {
+    v3_encode_vram_pde4k(vram_pa)
+}
+
+/// Encode a Verus-verified GB202 GMMU V3 VRAM 256 B PT_BIG PDE (`0` if invalid/misaligned).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_gmmu_encode_vram_pde_big_v3(vram_pa: u64) -> u64 {
+    v3_encode_vram_pde_big(vram_pa)
+}
+
+/// Build a Verus-verified GB202 GMMU V3 VID leaf PTE (`0` if invalid/out of slice).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_gmmu_build_vid_leaf_v3(
+    slice_base: u64,
+    slice_size: u64,
+    gpte: u64,
+    leaf_bytes: u64,
+) -> u64 {
+    v3_build_vid_leaf_aligned(
+        VramSlice {
+            base: slice_base,
+            size: slice_size,
+        },
+        gpte,
+        leaf_bytes,
+        false,
+        VolPolicy::Guest,
+    )
+    .unwrap_or(0)
+}
+
+/// Execute physical BAR1 PD0 mirroring for GB202 GMMU V3 with Verus-proved Astra C1 exclusion.
+///
+/// # Safety
+/// All non-null pointers must be valid, aligned, and sized for `pd0_slots * 2` u64s.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3(
+    ops: *const VgpuBar1MirrorOpsC,
+    slice_base: u64,
+    slice_size: u64,
+    g_pd0: *const u64,
+    pd0_slots: u32,
+    pt_small_base: u64,
+    pt_big_base: u64,
+    pt_big_stride: u64,
+    insts: *const u64,
+    inst_cnt: u32,
+    pd0_cache: *mut u64,
+    pt_hash: *mut u64,
+    scratch: *mut VgpuBar1Scratch,
+    out_stats: *mut VgpuBar1MirrorStatsC,
+) -> i32 {
+    if ops.is_null()
+        || !ops.is_aligned()
+        || g_pd0.is_null()
+        || !g_pd0.is_aligned()
+        || pd0_cache.is_null()
+        || !pd0_cache.is_aligned()
+        || pt_hash.is_null()
+        || !pt_hash.is_aligned()
+        || scratch.is_null()
+        || !scratch.is_aligned()
+        || out_stats.is_null()
+        || !out_stats.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    if inst_cnt > 0 && (insts.is_null() || !insts.is_aligned()) {
+        return VGPU_ERR_INVAL;
+    }
+    let Some(u64_len) = usize::try_from(pd0_slots).ok().and_then(|s| s.checked_mul(2)) else {
+        return VGPU_ERR_INVAL;
+    };
+    if u64_len > 512 {
+        return VGPU_ERR_INVAL;
+    }
+    let Ok(icnt) = usize::try_from(inst_cnt) else {
+        return VGPU_ERR_INVAL;
+    };
+    if icnt > 128 {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `ops` validated non-null and aligned.
+    let cops = unsafe { *ops };
+    let (Some(rg), Some(wv), Some(npb), Some(nm4), Some(nm2)) = (
+        cops.read_guest,
+        cops.write_vram,
+        cops.note_pt_bloom,
+        cops.note_mapped_4k,
+        cops.note_mapped_2m,
+    ) else {
+        return VGPU_ERR_INVAL;
+    };
+
+    let mut adapter = CBar1Ops {
+        ctx: cops.ctx,
+        read_guest: rg,
+        write_vram: wv,
+        note_pt_bloom: npb,
+        note_mapped_4k: nm4,
+        note_mapped_2m: nm2,
+    };
+    // SAFETY: Slices are caller-owned, aligned, and valid for `u64_len` elements.
+    let g_pd0_sl = unsafe { slice::from_raw_parts(g_pd0, u64_len) };
+    let insts_sl = if icnt == 0 {
+        &[]
+    } else {
+        // SAFETY: `insts` validated non-null and aligned for `icnt` elements.
+        unsafe { slice::from_raw_parts(insts, icnt) }
+    };
+    // SAFETY: Caller guarantees disjoint mutable slices of length `u64_len`.
+    let pd0_cache_sl = unsafe { slice::from_raw_parts_mut(pd0_cache, u64_len) };
+    // SAFETY: Caller guarantees disjoint mutable slices of length `u64_len`.
+    let pt_hash_sl = unsafe { slice::from_raw_parts_mut(pt_hash, u64_len) };
+    // SAFETY: Caller guarantees exclusive mutable scratch buffer.
+    let scr = unsafe { &mut (*scratch).inner };
+
+    let st = bar1_mirror_pd0_v3(
+        &mut adapter,
+        VramSlice {
+            base: slice_base,
+            size: slice_size,
+        },
+        g_pd0_sl,
+        pd0_slots,
+        pt_small_base,
+        pt_big_base,
+        pt_big_stride,
+        insts_sl,
+        pd0_cache_sl,
+        pt_hash_sl,
+        scr,
+    );
+    let out = VgpuBar1MirrorStatsC {
+        changed: u32::from(st.changed),
+        has_mapped_vram: u32::from(st.has_mapped_vram),
+        vid_cnt: st.vid_cnt,
+        sys_cnt: st.sys_cnt,
+    };
+    // SAFETY: `out_stats` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_stats, out);
+    }
+    if st.ok { VGPU_OK } else { VGPU_ERR_PRI }
+}
+
+/// Mirror a 2-entry GB202 57-bit PD4 VAS root through `PD3 -> PD2 -> PD1 -> PD0 -> PT_BIG/PT_SMALL`.
+///
+/// # Safety
+/// All non-null pointers must be valid, aligned, and caller-owned.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_vas_mirror_pd4_v3(
+    ops: *const VgpuVasMirrorOpsC,
+    slice_base: u64,
+    slice_size: u64,
+    pdb_pa: u64,
+    pdb_sys: u32,
+    g_pd4: *const u64,
+    insts: *const u64,
+    inst_cnt: u32,
+    scratch: *mut VgpuVasScratch,
+    out_res: *mut VgpuVasMirrorResultC,
+) -> i32 {
+    if ops.is_null()
+        || !ops.is_aligned()
+        || g_pd4.is_null()
+        || !g_pd4.is_aligned()
+        || scratch.is_null()
+        || !scratch.is_aligned()
+        || out_res.is_null()
+        || !out_res.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    if inst_cnt > 0 && (insts.is_null() || !insts.is_aligned()) {
+        return VGPU_ERR_INVAL;
+    }
+    let Ok(icnt) = usize::try_from(inst_cnt) else {
+        return VGPU_ERR_INVAL;
+    };
+    if icnt > 128 {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `ops` validated non-null and aligned.
+    let cops = unsafe { *ops };
+    let (Some(acq), Some(rg), Some(rh), Some(wh), Some(fin), Some(pin), Some(resched)) = (
+        cops.pt_acquire,
+        cops.pt_read_guest,
+        cops.pt_read_host,
+        cops.pt_write_host,
+        cops.pt_finish,
+        cops.pin_gpa,
+        cops.cond_resched,
+    ) else {
+        return VGPU_ERR_INVAL;
+    };
+
+    let mut adapter = CVasOps {
+        ctx: cops.ctx,
+        pt_acquire: acq,
+        pt_read_guest: rg,
+        pt_read_host: rh,
+        pt_write_host: wh,
+        pt_finish: fin,
+        pin_gpa: pin,
+        cond_resched: resched,
+    };
+    // SAFETY: `g_pd4` points to 2 aligned u64 entries.
+    let pd4_arr: [u64; 2] = unsafe { ptr::read(g_pd4.cast::<[u64; 2]>()) };
+    let insts_sl = if icnt == 0 {
+        &[]
+    } else {
+        // SAFETY: `insts` validated non-null and aligned for `icnt` elements.
+        unsafe { slice::from_raw_parts(insts, icnt) }
+    };
+    // SAFETY: Caller guarantees exclusive mutable scratch buffer.
+    let scr = unsafe { &mut (*scratch).inner };
+
+    let r = vas_mirror_pd4_v3(
+        &mut adapter,
+        VramSlice {
+            base: slice_base,
+            size: slice_size,
+        },
+        pdb_pa,
+        pdb_sys != 0,
+        &pd4_arr,
+        insts_sl,
+        scr,
+    );
+    let out = VgpuVasMirrorResultC {
+        ok: u32::from(r.ok),
+        vid_cnt: r.vid_cnt,
+        sys_cnt: r.sys_cnt,
+        reserved: 0,
+        pd3_dma: r.pd3_dma,
+    };
+    // SAFETY: `out_res` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_res, out);
+    }
+    if r.ok { VGPU_OK } else { VGPU_ERR_INVAL }
+}
+
+/// Canonical 57-bit GMMU V3 VAS mirror PT-node level tag for `(va, geom_level)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_vas_mirror_node_level_v3(va: u64, geom_level: u8) -> u8 {
+    vas_mirror_node_level_for_va_v3(va, geom_level)
 }

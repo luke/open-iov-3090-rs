@@ -56,27 +56,53 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	cfg[0x41] = 0x48;
 	cfg[0x42] = 0x03;
 
-	/* 0x48: MSI Cap (64-bit, 1 vector) -> next 0x68 */
-	cfg[0x48] = 0x05;
-	cfg[0x49] = 0x68;
-	cfg[0x4a] = 0x80;
+	if (mdev_is_v3(m)) {
+		/* GB202 hardware PCFG layout (gh100/dev_xtl_ep_pcfg_gpu.h):
+		 * 0x48: MSI Cap -> next 0x60
+		 * 0x60: PCIe Endpoint Cap v2 (LinkCap at 0x6c, LinkCtrl/Sta at 0x70/0x72) -> next 0xa0
+		 * 0xa0: MSI-X Cap (32 vectors, table BAR0+0x2000, PBA BAR0+0x3000) -> next 0x00 */
+		cfg[0x48] = 0x05;
+		cfg[0x49] = 0x60;
+		cfg[0x4a] = 0x80;
 
-	/* 0x68: MSI-X Cap (32 vectors, table BAR0+0x2000, PBA BAR0+0x3000) -> next 0x78 */
-	cfg[0x68] = 0x11;
-	cfg[0x69] = 0x78;
-	cfg[0x6a] = (u8)(VGPU_MDEV_MAX_IRQS - 1);
-	cfg[0x6d] = 0x20; /* Table BIR=0, off=0x2000 */
-	cfg[0x71] = 0x30; /* PBA BIR=0, off=0x3000 */
+		cfg[0x60] = 0x10;
+		cfg[0x61] = 0xa0;
+		cfg[0x62] = 0x02;
+		cfg[0x6a] = 0x10;
+		cfg[0x6c] = 0x04; /* Gen4 (5GT/8GT/16GT) x16 */
+		cfg[0x6d] = 0x01;
+		cfg[0x72] = 0x04; /* Negotiated Link Speed Gen4 x16 */
+		cfg[0x73] = 0x01;
 
-	/* 0x78: PCIe Endpoint Cap v2 (Gen4 x16 at 0x84 / 0x8a) */
-	cfg[0x78] = 0x10;
-	cfg[0x79] = 0x00;
-	cfg[0x7a] = 0x02;
-	cfg[0x82] = 0x10;
-	cfg[0x84] = 0x04;
-	cfg[0x85] = 0x01;
-	cfg[0x8a] = 0x04;
-	cfg[0x8b] = 0x01;
+		cfg[0xa0] = 0x11;
+		cfg[0xa1] = 0x00;
+		cfg[0xa2] = (u8)(VGPU_MDEV_MAX_IRQS - 1);
+		cfg[0xa5] = 0x20; /* Table BIR=0, off=0x2000 */
+		cfg[0xa9] = 0x30; /* PBA BIR=0, off=0x3000 */
+	} else {
+		/* GA102 hardware PCFG layout:
+		 * 0x48: MSI Cap (64-bit, 1 vector) -> next 0x68 */
+		cfg[0x48] = 0x05;
+		cfg[0x49] = 0x68;
+		cfg[0x4a] = 0x80;
+
+		/* 0x68: MSI-X Cap (32 vectors, table BAR0+0x2000, PBA BAR0+0x3000) -> next 0x78 */
+		cfg[0x68] = 0x11;
+		cfg[0x69] = 0x78;
+		cfg[0x6a] = (u8)(VGPU_MDEV_MAX_IRQS - 1);
+		cfg[0x6d] = 0x20; /* Table BIR=0, off=0x2000 */
+		cfg[0x71] = 0x30; /* PBA BIR=0, off=0x3000 */
+
+		/* 0x78: PCIe Endpoint Cap v2 (Gen4 x16 at 0x84 / 0x8a) */
+		cfg[0x78] = 0x10;
+		cfg[0x79] = 0x00;
+		cfg[0x7a] = 0x02;
+		cfg[0x82] = 0x10;
+		cfg[0x84] = 0x04;
+		cfg[0x85] = 0x01;
+		cfg[0x8a] = 0x04;
+		cfg[0x8b] = 0x01;
+	}
 }
 
 void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
@@ -89,11 +115,12 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 
 	/* BAR0 / BAR1 sizing probes */
 	if (off == 0x10 && len == 4) {
+		u64 bar0_sz = mdev_bar0_size(m);
 		val32 = get_unaligned_le32(src);
 		if (val32 == 0xffffffffu)
-			val32 = (u32)(~(VGPU_MDEV_BAR0_SIZE - 1));
+			val32 = (u32)(~(bar0_sz - 1ULL));
 		else
-			val32 &= (u32)(~(VGPU_MDEV_BAR0_SIZE - 1));
+			val32 &= (u32)(~(bar0_sz - 1ULL));
 		put_unaligned_le32(val32, m->pci_cfg + 0x10);
 		return;
 	}
@@ -130,12 +157,21 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 		return;
 	}
 	/* Command, cache line, latency, interrupt line, PM, MSI, MSI-X control,
-	 * and writable PCIe Cap registers (never overwrite RO LinkCap 0x84 or LinkSta 0x8a) */
-	if (off == 0x04 || off == 0x0c || off == 0x3c ||
-	    (off >= 0x44 && off < 0x60) || (off >= 0x6a && off < 0x6c) ||
-	    (off >= 0x80 && off < 0x84) || (off >= 0x88 && off < 0x8a) ||
-	    (off >= 0x98 && off < 0x9c) || (off >= 0xa0 && off < 0xb0)) {
-		memcpy(m->pci_cfg + off, src, len);
+	 * and writable PCIe Cap registers (never overwrite RO LinkCap or LinkSta) */
+	if (mdev_is_v3(m)) {
+		if (off == 0x04 || off == 0x0c || off == 0x3c ||
+		    (off >= 0x44 && off < 0x60) ||
+		    (off >= 0x68 && off < 0x6c) || (off >= 0x70 && off < 0x72) ||
+		    (off >= 0x80 && off < 0x98) || (off >= 0xa2 && off < 0xa4)) {
+			memcpy(m->pci_cfg + off, src, len);
+		}
+	} else {
+		if (off == 0x04 || off == 0x0c || off == 0x3c ||
+		    (off >= 0x44 && off < 0x60) || (off >= 0x6a && off < 0x6c) ||
+		    (off >= 0x80 && off < 0x84) || (off >= 0x88 && off < 0x8a) ||
+		    (off >= 0x98 && off < 0x9c) || (off >= 0xa0 && off < 0xb0)) {
+			memcpy(m->pci_cfg + off, src, len);
+		}
 	}
 }
 
@@ -167,6 +203,8 @@ static bool phys_bar0_ro_safe(u32 off)
 	if (off >= 0x00001000u && off < 0x00001800u) /* NV_PBUS identity/config */
 		return true;
 	if (off == 0x0008c300u) /* NV_XP_PL_CYA_1 PCIe link config (read-only) */
+		return true;
+	if (off == 0x001040d8u) /* NV_CE_GRCE_MASK constant hardware strap (GB202 C--4R) */
 		return true;
 	if (off != 0x00110094u)
 		pr_info_ratelimited("vgpu_rs: BAR0 read blocked by allowlist off=0x%08x\n", off);
@@ -213,11 +251,14 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 		return;
 	}
 
-	/* 2. NV_PCFG mirror (BAR0+0x88000 -> PCI config space) */
-	if (off >= VGPU_MDEV_PCFG_OFF &&
-	    off + count <= VGPU_MDEV_PCFG_OFF + VGPU_MDEV_PCFG_SIZE) {
-		memcpy(dst, m->pci_cfg + (off - VGPU_MDEV_PCFG_OFF), count);
-		return;
+	/* 2. NV_PCFG mirror (BAR0+0x88000 on GA102, BAR0+0x92000 on GB202 -> PCI config space) */
+	{
+		u32 pcfg_off = mdev_pcfg_off(m);
+		if (off >= pcfg_off &&
+		    off + count <= pcfg_off + VGPU_MDEV_PCFG_SIZE) {
+			memcpy(dst, m->pci_cfg + (off - pcfg_off), count);
+			return;
+		}
 	}
 
 	/* 3. VBIOS PROM (BAR0+0x300000..0x400000 -> real RTX 3090 VBIOS) */
@@ -284,10 +325,13 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 	}
 
 	/* 2. NV_PCFG mirror writes */
-	if (off >= VGPU_MDEV_PCFG_OFF &&
-	    off + count <= VGPU_MDEV_PCFG_OFF + VGPU_MDEV_PCFG_SIZE) {
-		mdev_cfg_write_bytes(m, off - VGPU_MDEV_PCFG_OFF, src, count);
-		return;
+	{
+		u32 pcfg_off = mdev_pcfg_off(m);
+		if (off >= pcfg_off &&
+		    off + count <= pcfg_off + VGPU_MDEV_PCFG_SIZE) {
+			mdev_cfg_write_bytes(m, off - pcfg_off, src, count);
+			return;
+		}
 	}
 
 	/* 3. PRAMIN window writes -> real RTX 3090 VRAM slice or guest sysmem! */
@@ -358,6 +402,15 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		case VGPU_TRAP_BOOTER_LOADED:
 			pr_info("vgpu_rs[vm%u]: guest Booter Load -> rmargs_gpa=0x%llx\n",
 				m->vm_id, act.arg_u64);
+			m->pending_gb202_cot = false;
+			m->pending_rmargs_gpa = act.arg_u64;
+			atomic_set(&m->gsp_kick, 1);
+			wake_up_interruptible(&m->gsp_wq);
+			break;
+		case VGPU_TRAP_GB202_COT_BOOT:
+			pr_info("vgpu_rs[vm%u]: guest GB202 FSP-COT boot -> boot_params_gpa=0x%llx\n",
+				m->vm_id, act.arg_u64);
+			m->pending_gb202_cot = true;
 			m->pending_rmargs_gpa = act.arg_u64;
 			atomic_set(&m->gsp_kick, 1);
 			wake_up_interruptible(&m->gsp_wq);
@@ -435,30 +488,88 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						      act.arg_u32, &host_tok);
 			mutex_unlock(&m->map_lock);
 			if (tlk_rc != VGPU_OK) {
-				/* Try GSP-RM token query first; for GA102 OpenRM channels where GSP-RM
+				/* Try GSP-RM token query first; for OpenRM channels where GSP-RM
 				 * returns NV_ERR_NOT_SUPPORTED (0x40), bind strictly within this VM's
 				 * disjoint 128-channel bank (req_chid < 128, matching owned gchid) and
-				 * valid GA102 hardware runlist IDs (0..6) only (Astra T3 #12). */
-				u32 req_runlist = act.arg_u32 >> 16;
-				u32 req_chid = act.arg_u32 & 0xffffu;
+				 * valid hardware runlist IDs only (Astra T3 #12).
+				 *
+				 * Token bitfield layout:
+				 * - GA102: [31:16] = runlistId, [15:0] = chId
+				 * - GB202 (dev_vm.h NV_VIRTUAL_FUNCTION_DOORBELL):
+				 *   bit 30 = RUNLIST_DOORBELL_ENABLE (0x40000000),
+				 *   [22:16] = RUNLIST_ID, [11:0] = VECTOR (chId),
+				 *   reserved bits 0xbf80f000 MUST be zero (fail-closed). */
+				bool is_v3 = mdev_is_v3(m);
+				bool tok_shape_ok = is_v3 ? ((act.arg_u32 & 0xbf80f000u) == 0u) : true;
+				u32 rl_enable_bit = is_v3 ? (act.arg_u32 & 0x40000000u) : 0u;
+				u32 req_runlist = is_v3 ? ((act.arg_u32 >> 16) & 0x7fu)
+							: (act.arg_u32 >> 16);
+				u32 req_chid = is_v3 ? (act.arg_u32 & 0xfffu)
+						     : (act.arg_u32 & 0xffffu);
 				u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
 
 				mutex_lock(&m->chan_lock);
 				mdev_query_all_unbound_tokens(m);
-				if (req_runlist <= 6u) {
+				if (tok_shape_ok) {
 					u32 ci;
 					for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 						struct vgpu_guest_chan *ch = &m->chans[ci];
 						bool matched_gchid = false;
 						bool matched_cid = false;
 						u32 gchid;
+						u32 cur_rl = is_v3 ? ((ch->work_token >> 16) & 0x7fu)
+								   : (ch->work_token >> 16);
 						bool rl_ok = false;
 						if (!ch->active || !ch->mirror_installed || ch->runlist_locked)
 							continue;
-						if (ch->work_token && (ch->work_token >> 16) != 0u)
+						if (ch->work_token && cur_rl != 0u)
 							continue;
-						/* Strict Verus-proved per-engine hardware runlist allowlist (Astra C4). */
-						rl_ok = (vgpu_policy_engine_runlist_v1(
+						/* On GB202 (per-runlist ChRAM), distinct runlists reuse the same
+						 * per-runlist ChID (e.g. ChID 1 on GR0 runlist 0 AND ChID 1 on
+						 * LCE4 runlist 13). Match ch->eng_type to req_runlist so an async
+						 * CE channel never steals GR0's runlist-0 doorbell or vice versa. */
+						if (is_v3) {
+							bool eng_match = false;
+							switch (ch->eng_type) {
+							case 0x00u: /* NULL (default GR) */
+							case 0x01u: /* GR0 */
+							case 0x09u: /* COPY0 / GRCE0 */
+								eng_match = (req_runlist == 0u);
+								break;
+							case 0x0au: /* COPY1 / GRCE1 */
+								eng_match = (req_runlist == 0u || req_runlist == 1u);
+								break;
+							case 0x0bu: /* COPY2 / GRCE2 */
+								eng_match = (req_runlist == 0u || req_runlist == 2u);
+								break;
+							case 0x0cu: /* COPY3 / GRCE3 */
+								eng_match = (req_runlist == 0u || req_runlist == 3u);
+								break;
+							case 0x0du: /* COPY4 / LCE4 */
+								eng_match = (req_runlist == 13u);
+								break;
+							case 0x0eu: /* COPY5 / LCE5 */
+								eng_match = (req_runlist == 14u);
+								break;
+							case 0x0fu: /* COPY6 / LCE6 */
+								eng_match = (req_runlist == 15u);
+								break;
+							case 0x10u: /* COPY7 / LCE7 */
+								eng_match = (req_runlist == 16u);
+								break;
+							default:
+								if (ch->eng_type >= 0x13u && ch->eng_type <= 0x1au)
+									eng_match = (req_runlist >= 9u && req_runlist <= 12u);
+								else if (ch->eng_type >= 0x1bu && ch->eng_type <= 0x1du)
+									eng_match = (req_runlist >= 6u && req_runlist <= 8u);
+								break;
+							}
+							if (!eng_match)
+								continue;
+						}
+						/* Strict Verus-proved profile-gated per-engine hardware runlist allowlist (Astra C4). */
+						rl_ok = (vgpu_profile_engine_runlist_v1(
+								m->parent->chip.profile_id,
 								req_runlist,
 								ch->work_token ? 1u : 0u,
 								(ch->is_ce_chan || ch->is_phys_ce) ? 1u : 0u,
@@ -474,8 +585,13 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 							matched_cid = true;
 						if (matched_gchid || matched_cid) {
 							u32 host_chid = matched_gchid ? (req_chid + vm_chid_off) : ch->cid;
-							u32 bound_host_tok = (req_runlist << 16) | (host_chid & 0xffffu);
+							u32 bound_host_tok;
 							int irc;
+							if (is_v3 && host_chid >= 4096u)
+								continue;
+							bound_host_tok = is_v3
+								? (rl_enable_bit | (req_runlist << 16) | (host_chid & 0xfffu))
+								: ((req_runlist << 16) | (host_chid & 0xffffu));
 							mutex_lock(&m->map_lock);
 							if (ch->guest_token && ch->guest_token != act.arg_u32)
 								(void)vgpu_tokenmap_remove(m->tmap, m->vm_id,
@@ -528,6 +644,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 				struct vgpu_doorbell_ticket pre_ticket;
 				bool have_ce_rollback = false;
 				u32 ce_orig_gp_put = 0;
+				u64 ce_orig_pb_ext_base = 0;
 				struct vgpu_ce_chan_regs ce_orig_regs;
 				LIST_HEAD(staged_pbs);
 				LIST_HEAD(staged_pres);
@@ -589,6 +706,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 								/* Snapshot cursor & persistent CE regs so a rejected ticket
 								 * never leaves prematurely advanced state (Astra #10). */
 								ce_orig_gp_put = ch->last_gp_put;
+								ce_orig_pb_ext_base = ch->gp_pb_ext_base;
 								ce_orig_regs.carry_non_ce_skip = ch->carry_non_ce_skip;
 								ce_orig_regs.subch_mask = ch->ce_subch_mask;
 								ce_orig_regs.addr_domain_flags = ch->ce_addr_domain_flags;
@@ -694,6 +812,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 									} else {
 										if (have_ce_rollback) {
 											ch->last_gp_put = ce_orig_gp_put;
+											ch->gp_pb_ext_base = ce_orig_pb_ext_base;
 											ch->carry_non_ce_skip = ce_orig_regs.carry_non_ce_skip;
 											ch->ce_subch_mask = ce_orig_regs.subch_mask;
 											ch->ce_addr_domain_flags = ce_orig_regs.addr_domain_flags;
@@ -877,6 +996,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 							if (owns_pending) {
 								if (have_ce_rollback) {
 									pch->last_gp_put = ce_orig_gp_put;
+									pch->gp_pb_ext_base = ce_orig_pb_ext_base;
 									pch->carry_non_ce_skip = ce_orig_regs.carry_non_ce_skip;
 									pch->ce_subch_mask = ce_orig_regs.subch_mask;
 									pch->ce_addr_domain_flags = ce_orig_regs.addr_domain_flags;
@@ -1081,9 +1201,11 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						const struct vgpu_guest_chan *c = &m->chans[ci];
 						if (!c->active)
 							continue;
-						pr_info("vgpu_rs[vm%u]: CHAN[%u] ho=0x%x cid=%u flags=0x%x gtok=0x%x htok=0x%x mir=%d\n",
-							m->vm_id, ci, c->ho, c->cid, c->flags,
-							c->guest_token, c->work_token, c->mirror_installed);
+						pr_info("vgpu_rs[vm%u]: CHAN[%u] ho=0x%x cid=%u eng=0x%x flags=0x%x gtok=0x%x htok=0x%x mir=%d ce=%u pce=%u gr=%u dec=%u enc=%u sh=%u\n",
+							m->vm_id, ci, c->ho, c->cid, c->eng_type, c->flags,
+							c->guest_token, c->work_token, c->mirror_installed,
+							c->is_ce_chan, c->is_phys_ce, c->has_gr_obj,
+							c->is_nvdec_chan, c->is_nvenc_chan, c->is_shadowed);
 					}
 					mutex_unlock(&m->chan_lock);
 				}
@@ -1133,7 +1255,7 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 			u32 gen, snap_epoch;
 			bool revoked, gen_changed = false, epoch_same;
 			u64 pa = 0;
-			bool is_sys = false;
+			bool is_sys = false, is_msg_kind = false;
 			int wrc;
 
 			spin_lock_irqsave(&m->bar_root_lock, rflags);
@@ -1148,8 +1270,8 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 					mdev_guest_mem_rw(m, cur, false, (u8 *)buf + done, chunk, write);
 				break;
 			}
-			wrc = mdev_gmmu_v2_walk_once(m, root_pd3e, cur, true, gen,
-						     &pa, &is_sys, &gen_changed);
+			wrc = mdev_gmmu_v2_walk_once_ex(m, root_pd3e, cur, true, gen,
+							&pa, &is_sys, &gen_changed, &is_msg_kind);
 			if (gen_changed)
 				continue;
 			spin_lock_irqsave(&m->bar_root_lock, rflags);
@@ -1157,8 +1279,31 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 			spin_unlock_irqrestore(&m->bar_root_lock, rflags);
 			if (!epoch_same)
 				continue;
-			if (wrc == 0)
-				mdev_guest_mem_rw(m, pa, is_sys, (u8 *)buf + done, chunk, write);
+			if (wrc == 0) {
+				if (is_bar1 && mdev_is_v3(m) && is_sys && is_msg_kind) {
+					/* Hopper/Blackwell BLACKWELL_USERMODE_A (pBar1VF) maps
+					 * NV_VIRTUAL_FUNCTION (0x30000..0x3ffff) via BAR1 SYS PTE
+					 * with KIND=0xF (SMSKED_MESSAGE). Route doorbell writes
+					 * (0x30090) and PTIMER reads (0x30080/84) through our
+					 * Verus-verified BAR0 trap handler; fail-closed otherwise. */
+					if (write &&
+					    (pa == 0x00030090ULL || pa == 0x00bb0090ULL) &&
+					    chunk == 4u) {
+						mdev_bar0_write(m, 0x00bb0090u, (u8 *)buf + done, 4u);
+					} else if (!write && chunk == 4u &&
+						   (pa == 0x00030080ULL || pa == 0x00030084ULL ||
+						    pa == 0x00bb0080ULL || pa == 0x00bb0084ULL)) {
+						u32 b0_off = (pa < 0x00b80000ULL)
+							? (0x00b80000u + (u32)pa)
+							: (u32)pa;
+						mdev_bar0_read(m, b0_off, (u8 *)buf + done, 4u);
+					} else if (!write) {
+						memset((u8 *)buf + done, 0, chunk);
+					}
+				} else {
+					mdev_guest_mem_rw(m, pa, is_sys, (u8 *)buf + done, chunk, write);
+				}
+			}
 			break;
 		}
 		done += chunk;

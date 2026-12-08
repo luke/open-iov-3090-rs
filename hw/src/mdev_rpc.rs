@@ -22,13 +22,16 @@
 use vgpu_core::allowlist::{
     Action, PolicyMode, classify_deferred_icmd, classify_internal_ctrl, decide_rpc_fn,
 };
+use vgpu_core::arch::{
+    SupportedProfile, profile_chan_requests_phys_ce, profile_classify_alloc_kind,
+    profile_shadow_chan_child_allowed, profile_va_range_in_domain,
+};
 use vgpu_core::gmmu_ga102::va_overlaps_shadow_hole;
 use vgpu_core::rpc_med::{
-    AllocClassKind, CtrlLocalAction, STATIC_INFO_MIN_LEN, chan_requests_phys_ce,
-    classify_alloc_class, classify_ctrl_local, compute_guest_work_token, enforce_chan_alloc_flags,
-    patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid, remap_chan_upg,
-    shadow_chan_child_allowed, validate_alloc_mem_bounds, validate_guest_root_alloc_handle,
-    validate_promote_bounds, validate_rpc_fb_buf,
+    AllocClassKind, CtrlLocalAction, STATIC_INFO_MIN_LEN,
+    classify_ctrl_local, compute_guest_work_token, enforce_chan_alloc_flags, patch_gsp_static_info,
+    patch_pci_bar1_info, remap_chan_chid, remap_chan_upg, validate_alloc_mem_bounds,
+    validate_guest_root_alloc_handle, validate_promote_bounds, validate_rpc_fb_buf,
 };
 use vgpu_core::types::VramSlice;
 
@@ -56,6 +59,7 @@ pub const RPC_MAX_CHAN_INSTS: usize = 128;
 /// Static per-mdev immutable context passed to [`mdev_handle_rpc_v1`].
 #[derive(Debug, Clone, Copy)]
 pub struct RpcVmCfg {
+    pub profile: SupportedProfile,
     pub vm_id: u32,
     pub handle_prefix: u32,
     pub slice: VramSlice,
@@ -244,7 +248,7 @@ pub trait RpcMedOps {
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit);
 
     /// Commit newly allocated TSG (`0xa06c`).
-    fn alloc_tsg_commit(&mut self, hc: u32, hp: u32, ho: u32);
+    fn alloc_tsg_commit(&mut self, hc: u32, hp: u32, ho: u32, eng_type: u32);
 
     /// Pre-forward hook for engine object allocation (`GR`/`CE`/`NVDEC`/`NVENC`).
     fn alloc_engine_pre(&mut self, hc: u32, hp: u32, ho: u32, hcls: u32) -> EnginePreAction;
@@ -652,7 +656,10 @@ fn handle_rm_alloc<O: RpcMedOps>(
         return;
     };
 
-    let kind = classify_alloc_class(hcls);
+    let Some(kind) = profile_classify_alloc_kind(Some(cfg.profile), hcls) else {
+        post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+        return;
+    };
     if kind == AllocClassKind::DisplaylessReject {
         if tx_slice.len() >= 20 {
             let _ = wr_u32(tx_slice, 16, NV_ERR_NOT_SUPPORTED);
@@ -675,6 +682,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
     let mut saved_ev_src: u32 = 0;
     let mut saved_cflags: u32 = 0;
     let mut saved_eng_type: u32 = 0;
+    let mut saved_tsg_eng_type: u32 = 0;
     let mut saved_gp_offset: u64 = 0;
     let mut saved_gp_entries: u32 = 0;
     let mut saved_huserd0: u32 = 0;
@@ -720,7 +728,9 @@ fn handle_rm_alloc<O: RpcMedOps>(
         // Device / ReturnClient / Channel / Tsg / EngineGr / Other children
         // under a shadowed channel parent can NEVER bypass the guard or reach
         // firmware (Astra PR #4 Round-2 #7).
-        if ops.is_shadowed_chan(hc, hp) && !shadow_chan_child_allowed(hcls) {
+        if ops.is_shadowed_chan(hc, hp)
+            && !profile_shadow_chan_child_allowed(Some(cfg.profile), hcls)
+        {
             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
             return;
         }
@@ -780,6 +790,10 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     let _ = wr_u32(tx_slice, 36, rh);
                 }
             }
+            AllocClassKind::Tsg if tx_slice.len() >= 32 + 16 => {
+                // NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.engineType is at offset +12.
+                saved_tsg_eng_type = rd_u32(tx_slice, 32 + 12).unwrap_or(0);
+            }
             AllocClassKind::Channel => {
                 if tx_slice.len() < 32 + 296 || !ops.alloc_chan_has_slot() {
                     ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req);
@@ -814,7 +828,8 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     return;
                 };
 
-                let wants_phys_ce = chan_requests_phys_ce(saved_cflags, saved_eng_type);
+                let wants_phys_ce =
+                    profile_chan_requests_phys_ce(Some(cfg.profile), saved_cflags, saved_eng_type);
                 let mut prep = ChanShadowPrep::default();
                 if wants_phys_ce {
                     let g_inst_base = saved_descs
@@ -1096,7 +1111,21 @@ fn handle_rm_alloc<O: RpcMedOps>(
             }
         }
         if kind == AllocClassKind::Tsg && alloc_ok {
-            ops.alloc_tsg_commit(hc, hp, ho);
+            let rsp_tsg_eng = if rsp_slice.len() >= 32 + 16 {
+                rd_u32(rsp_slice, 32 + 12).unwrap_or(0)
+            } else {
+                0
+            };
+            ops.alloc_tsg_commit(
+                hc,
+                hp,
+                ho,
+                if rsp_tsg_eng != 0 {
+                    rsp_tsg_eng
+                } else {
+                    saved_tsg_eng_type
+                },
+            );
         }
         if kind == AllocClassKind::Channel {
             if alloc_ok && rsp_slice.len() < 32 + 296 {
@@ -1292,8 +1321,9 @@ fn handle_rm_control<O: RpcMedOps>(
 
     // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
     if cmd == 0x90f1_0106 {
-        const GA102_VA_LIMIT: u64 = 1u64 << 49;
         const HOST_PT_ALLOC_BYTES: u64 = 4096u64;
+        let is_v3 = cfg.profile == SupportedProfile::Gb202Rtx5090;
+        let max_lvls: usize = if is_v3 { 5 } else { 4 };
         let (Some(page_size), Some(va_lo), Some(va_hi), Some(num)) = (
             rd_u64(tx_slice, 24 + 8),
             rd_u64(tx_slice, 24 + 16),
@@ -1303,16 +1333,10 @@ fn handle_rm_control<O: RpcMedOps>(
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         };
-        // OpenRM `gvaspaceCopyServerReservedPdes_IMPL` skips `gvaspaceReservePageTableEntries`
-        // when `virtAddrHi < virtAddrLo` (Windows WDDM 572.83 sends the canonical empty
-        // range `va_lo == 1, va_hi == 0` to update an already-reserved server-RM PDE level).
-        // Still require power-of-two `page_size >= 4096`, and reject any non-empty range that
-        // is out of the 49-bit domain, unaligned, or overlaps the host shadow VA hole
-        // (Astra PR #4 R2/R3/R5).
         let empty_range_update = va_lo == 1u64 && va_hi == 0u64;
         let va_range_ok = if empty_range_update {
             page_size >= 4096u64 && page_size.is_power_of_two()
-        } else if va_lo < GA102_VA_LIMIT && va_hi < GA102_VA_LIMIT && va_hi >= va_lo {
+        } else if profile_va_range_in_domain(Some(cfg.profile), va_lo, va_hi) {
             let va_span = va_hi.saturating_sub(va_lo).saturating_add(1u64);
             let page_mask = page_size.saturating_sub(1u64);
             page_size >= 4096u64
@@ -1330,11 +1354,11 @@ fn handle_rm_control<O: RpcMedOps>(
         let cb_va_lo = if empty_range_update { 0u64 } else { va_lo };
         let num_u = usize::try_from(num).unwrap_or(usize::MAX);
         let need = num_u.saturating_mul(24).saturating_add(64);
-        if num_u == 0 || num_u > 4 || need > tx_slice.len() {
+        if num_u == 0 || num_u > max_lvls || need > tx_slice.len() {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
-        let mut lvls = [VasReserveLevel::default(); 4];
+        let mut lvls = [VasReserveLevel::default(); 5];
         let mut prev_ps: u8 = 0;
         let mut k = 0usize;
         while k < num_u {
@@ -1348,19 +1372,34 @@ fn handle_rm_control<O: RpcMedOps>(
                 post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
                 return;
             };
-            // Validate full-width 32-bit aperture, strictly adjacent GA102 GMMU v2
-            // directory levels (47->38->29->21), non-zero aligned PA, and byte size
-            // bounded by the 4 KiB host mirror node allocation BEFORE calling C
-            // (Astra PR #4 Round-5 #4).
-            let ps_ok = matches!(ps, 47u8 | 38u8 | 29u8 | 21u8);
+            let ps_ok = if is_v3 {
+                matches!(ps, 56u8 | 47u8 | 38u8 | 29u8 | 21u8)
+            } else {
+                matches!(ps, 47u8 | 38u8 | 29u8 | 21u8)
+            };
             let adj_ok = if k == 0 {
                 true
+            } else if is_v3 {
+                matches!(
+                    (prev_ps, ps),
+                    (56u8, 47u8) | (47u8, 38u8) | (38u8, 29u8) | (29u8, 21u8)
+                )
             } else {
                 matches!((prev_ps, ps), (47u8, 38u8) | (38u8, 29u8) | (29u8, 21u8))
             };
             let ap_ok = matches!(ap, 1u32 | 4u32 | 5u32);
-            let align_mask = if ps == 47u8 { 0x1fu64 } else { 0xfffu64 };
-            let sz_ok = (32u64..=HOST_PT_ALLOC_BYTES).contains(&sz) && (sz & 0x1fu64) == 0u64;
+            let align_mask = if is_v3 {
+                if ps == 56u8 { 0xfu64 } else { 0xfffu64 }
+            } else if ps == 47u8 {
+                0x1fu64
+            } else {
+                0xfffu64
+            };
+            let sz_ok = if is_v3 && ps == 56u8 {
+                (16u64..=HOST_PT_ALLOC_BYTES).contains(&sz) && (sz & 0xfu64) == 0u64
+            } else {
+                (32u64..=HOST_PT_ALLOC_BYTES).contains(&sz) && (sz & 0x1fu64) == 0u64
+            };
             // In guest VRAM (`ap == 1`), offset 0 is a valid guest VRAM page (`slice.base + 0`)
             // and must lie strictly inside `[0 .. cfg.slice.size)`. In SYSMEM (`ap == 4 | 5`),
             // reject null GPA 0.
@@ -2432,7 +2471,7 @@ mod tests {
             true
         }
         fn alloc_chan_commit(&mut self, _info: &ChanAllocCommit) {}
-        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32, _eng_type: u32) {}
         fn alloc_engine_pre(&mut self, _hc: u32, _hp: u32, _ho: u32, _hcls: u32) -> EnginePreAction {
             EnginePreAction::Forward
         }
@@ -2496,6 +2535,7 @@ mod tests {
 
     fn test_cfg() -> RpcVmCfg {
         RpcVmCfg {
+            profile: SupportedProfile::Ga102Rtx3090,
             vm_id: 2,
             handle_prefix: 0xc1a2_0000,
             slice: VramSlice {
@@ -2630,7 +2670,7 @@ mod tests {
             true
         }
         fn alloc_chan_commit(&mut self, _info: &ChanAllocCommit) {}
-        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+        fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32, _eng_type: u32) {}
         fn alloc_engine_pre(&mut self, _hc: u32, _hp: u32, _ho: u32, _hcls: u32) -> EnginePreAction {
             EnginePreAction::Forward
         }
@@ -2832,7 +2872,7 @@ mod tests {
                     false
                 }
                 fn alloc_chan_commit(&mut self, _i: &ChanAllocCommit) {}
-                fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32) {}
+                fn alloc_tsg_commit(&mut self, _hc: u32, _hp: u32, _ho: u32, _eng_type: u32) {}
                 fn alloc_engine_pre(
                     &mut self,
                     _hc: u32,
@@ -3059,7 +3099,7 @@ mod tests {
                 fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
                 fn alloc_chan_has_slot(&mut self) -> bool { true }
                 fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) { self.chan_commits += 1; }
-                fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32) {}
+                fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
                 fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
                 fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::FailBusy }
@@ -3146,6 +3186,8 @@ mod tests {
             last_abort_def_rej: bool,
             commits: u32,
             last_commit_shadowed: bool,
+            tsg_eng: u32,
+            tsg_commits: u32,
             raw_mode: u8, // 0=ok, 1=SubmittedUnknown, 2=NeverSubmitted
             inner_st: u32,
             rsp_len: usize,
@@ -3170,6 +3212,8 @@ mod tests {
                     last_abort_def_rej: false,
                     commits: 0,
                     last_commit_shadowed: false,
+                    tsg_eng: 0,
+                    tsg_commits: 0,
                     raw_mode: 0,
                     inner_st: 0,
                     rsp_len: 328,
@@ -3258,7 +3302,10 @@ mod tests {
                 assert_eq!(info.gp_offset, 0x1200_64000);
                 assert_eq!(info.gp_entries, 4096);
             }
-            fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32) {}
+            fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32, eng_type: u32) {
+                self.tsg_eng = eng_type;
+                self.tsg_commits += 1;
+            }
             fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
             fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
             fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::FailBusy }
@@ -3289,6 +3336,7 @@ mod tests {
         }
 
         let cfg = RpcVmCfg {
+            profile: SupportedProfile::Ga102Rtx3090,
             vm_id: 1,
             handle_prefix: 0xc1a1_0000,
             slice: VramSlice { base: 0x1000_0000, size: 0x4000_0000 },
@@ -3501,6 +3549,23 @@ mod tests {
             assert_eq!(rd_u64(&tx, 64), Some(0x9000_0000));
             assert_eq!(rd_u64(&rsp, 64), Some(0x0));
             assert_eq!(rd_u32(&rsp, 64 + 16), Some(1));
+        }
+
+        // 8. KEPLER_CHANNEL_GROUP_A (0xa06c) extracts NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS.engineType (+12)
+        //    so child channels inherit COPY4/COPY5 engine type on GB202 per-runlist ChRAM.
+        {
+            let mut tsg_req = [0u8; 64];
+            let _ = wr_u32(&mut tsg_req, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut tsg_req, 4, 0x0000_000a);
+            let _ = wr_u32(&mut tsg_req, 8, 0x5c00_0039);
+            let _ = wr_u32(&mut tsg_req, 12, 0xa06c); // KEPLER_CHANNEL_GROUP_A
+            let _ = wr_u32(&mut tsg_req, 32 + 12, 0x0d); // NV2080_ENGINE_TYPE_COPY4
+            let mut tops = ShOps { rsp_len: 64, ..ShOps::base() };
+            let mut gb_cfg = cfg;
+            gb_cfg.profile = SupportedProfile::Gb202Rtx5090;
+            mdev_handle_rpc_v1(&gb_cfg, &mut tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 10, &tsg_req, &mut tx, &mut rsp);
+            assert_eq!(tops.tsg_commits, 1);
+            assert_eq!(tops.tsg_eng, 0x0d);
         }
     }
 }

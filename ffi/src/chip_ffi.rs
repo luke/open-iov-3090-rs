@@ -11,7 +11,9 @@
 
 use core::ptr;
 
-use vgpu_core::arch::{VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_NONE, profile_to_id};
+use vgpu_core::arch::{
+    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090, VGPU_PROFILE_NONE, profile_to_id,
+};
 use vgpu_hw::chip::{
     ChipDetectError, ChipProbeInput, RegReadState, detect_chip, firmware_manifest_for_id,
     pci_is_supported_candidate,
@@ -30,11 +32,15 @@ pub const VGPU_REG_STATE_VALID: u32 = 2;
 pub const VGPU_CHIP_PROFILE_NONE: u32 = VGPU_PROFILE_NONE;
 /// Wire/FFI `profile_id` for the validated GA102 RTX 3090 (`570.144`) profile.
 pub const VGPU_CHIP_PROFILE_GA102_RTX3090: u32 = VGPU_PROFILE_GA102_RTX3090;
+/// Wire/FFI `profile_id` for the validated GB202 RTX 5090 (`570.144`) profile.
+pub const VGPU_CHIP_PROFILE_GB202_RTX5090: u32 = VGPU_PROFILE_GB202_RTX5090;
 
 /// Wire/FFI firmware manifest ID: no manifest (unsupported chip).
 pub const VGPU_FW_MANIFEST_NONE: u32 = 0;
 /// Wire/FFI firmware manifest ID: GA102 `570.144`.
 pub const VGPU_FW_MANIFEST_GA102_570_144: u32 = 1;
+/// Wire/FFI firmware manifest ID: GB202 `570.144`.
+pub const VGPU_FW_MANIFEST_GB202_570_144: u32 = 2;
 
 /// Fixed-width probe input passed by C after BAR0 is mapped read-only.
 #[repr(C)]
@@ -105,8 +111,10 @@ pub struct VgpuChipFwPathsV1 {
     pub bootloader: [u8; 64],
     pub booter_load: [u8; 64],
     pub booter_unload: [u8; 64],
+    pub fmc: [u8; 64],
     pub has_booter_load: u32,
     pub has_booter_unload: u32,
+    pub has_fmc: u32,
 }
 
 impl Default for VgpuChipFwPathsV1 {
@@ -116,8 +124,10 @@ impl Default for VgpuChipFwPathsV1 {
             bootloader: [0u8; 64],
             booter_load: [0u8; 64],
             booter_unload: [0u8; 64],
+            fmc: [0u8; 64],
             has_booter_load: 0,
             has_booter_unload: 0,
+            has_fmc: 0,
         }
     }
 }
@@ -284,6 +294,12 @@ pub unsafe extern "C" fn vgpu_chip_fw_paths_v1(
             return VGPU_ERR_INVAL;
         }
         paths.has_booter_unload = 1;
+    }
+    if let Some(fmc) = mf.fmc {
+        if !copy_cstr_64(&mut paths.fmc, fmc) {
+            return VGPU_ERR_INVAL;
+        }
+        paths.has_fmc = 1;
     }
     // SAFETY: `out_paths` validated non-null and aligned above.
     unsafe { ptr::write(out_paths, paths) };

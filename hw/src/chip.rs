@@ -34,6 +34,11 @@ use crate::ga102::{
     REG_PMC_BOOT_42, REG_PRAMIN_BASE, REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI,
     REG_WPR2_ADDR_LO, is_pri_error,
 };
+use crate::gb202::{
+    FW_GB202_BOOTLOADER_PATH, FW_GB202_FMC_PATH, FW_GB202_GSP_PATH, GB202_ARCH_IMPL,
+    GB202_BAR0_SIZE, GB202_PMC_BOOT_0, GB202_PMC_BOOT_42, PCI_DEVICE_GB202,
+    REG_GB202_BAR0_WINDOW, REG_GB202_FUSE_GSP_DEBUG_DIS, REG_GB202_THERM_I2CS_SCRATCH,
+};
 
 // ---------------------------------------------------------------------------
 // Register read state & separate BOOT_0 / BOOT_42 decoders
@@ -268,6 +273,29 @@ pub const GA102_REG_MAP: RegMap = RegMap {
     mmu_inv_trigger_val: MMU_INV_TRIGGER_ALL,
 };
 
+/// Validated GB202 RTX 5090 (`570.144`) register map sourced from [`crate::gb202`].
+pub const GB202_REG_MAP: RegMap = RegMap {
+    pmc_boot_0: REG_PMC_BOOT_0,
+    pmc_boot_42: REG_PMC_BOOT_42,
+    pbus_bar0_window: REG_GB202_BAR0_WINDOW,
+    pramin_base: REG_PRAMIN_BASE,
+    pramin_size: PRAMIN_SIZE,
+    local_memory_range: 0,
+    usable_fb_size_mb: REG_USABLE_FB_SIZE_IN_MB,
+    wpr2_addr_lo: REG_WPR2_ADDR_LO,
+    wpr2_addr_hi: REG_WPR2_ADDR_HI,
+    gfw_boot_progress: REG_GB202_THERM_I2CS_SCRATCH,
+    fuse_gsp_debug_dis: REG_GB202_FUSE_GSP_DEBUG_DIS,
+    gsp_ucode_fuse0: 0,
+    sec2_ucode_fuse0: 0,
+    gsp_riscv_cpuctl: REG_GSP_RISCV_CPUCTL,
+    vf_doorbell: REG_VF_DOORBELL,
+    mmu_inv_lo: REG_MMU_INV_LO,
+    mmu_inv_hi: REG_MMU_INV_HI,
+    mmu_inv_trigger: REG_MMU_INV_TRIGGER,
+    mmu_inv_trigger_val: MMU_INV_TRIGGER_ALL,
+};
+
 /// Fixed firmware manifest identifier passed across the FFI boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -275,12 +303,14 @@ pub enum FirmwareManifestId {
     None = 0,
     /// GA102 `570.144` (GSP ELF + RISC-V FMC bootloader + SEC2 Booter Load/Unload).
     Ga102R570_144 = 1,
+    /// GB202 `570.144` (GSP ELF + RISC-V bootloader + FSP-COT GSP-FMC ELF32).
+    Gb202R570_144 = 2,
 }
 
 /// Fixed firmware blob filenames for a validated [`FirmwareManifestId`].
 ///
-/// `booter_load` and `booter_unload` are `Option` so future FMC-in-ROM
-/// architectures (e.g. Blackwell GB202) do not require legacy SEC2 booters.
+/// `booter_load` and `booter_unload` are `Option` so Blackwell GB202 uses
+/// `fmc` (FSP Chain-of-Trust) instead of legacy SEC2 booters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareManifest {
     pub id: FirmwareManifestId,
@@ -288,6 +318,7 @@ pub struct FirmwareManifest {
     pub bootloader: &'static str,
     pub booter_load: Option<&'static str>,
     pub booter_unload: Option<&'static str>,
+    pub fmc: Option<&'static str>,
 }
 
 /// Validated GA102 `570.144` firmware manifest.
@@ -297,6 +328,17 @@ pub const GA102_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
     bootloader: FW_BOOTLOADER_PATH,
     booter_load: Some(FW_BOOTER_LOAD_PATH),
     booter_unload: Some(FW_BOOTER_UNLOAD_PATH),
+    fmc: None,
+};
+
+/// Validated GB202 `570.144` firmware manifest.
+pub const GB202_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
+    id: FirmwareManifestId::Gb202R570_144,
+    gsp: FW_GB202_GSP_PATH,
+    bootloader: FW_GB202_BOOTLOADER_PATH,
+    booter_load: None,
+    booter_unload: None,
+    fmc: Some(FW_GB202_FMC_PATH),
 };
 
 /// Look up the fixed firmware manifest for a wire `fw_manifest_id`.
@@ -304,6 +346,8 @@ pub const GA102_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
 pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
     if id == FirmwareManifestId::Ga102R570_144 as u32 {
         Some(GA102_FW_MANIFEST)
+    } else if id == FirmwareManifestId::Gb202R570_144 as u32 {
+        Some(GB202_FW_MANIFEST)
     } else {
         None
     }
@@ -333,6 +377,17 @@ pub const GA102_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     pci_rev: PCI_REV_A1,
     bar0_pmc_boot_0: GA102_PMC_BOOT_0,
     bar0_pmc_boot_42: GA102_PMC_BOOT_42,
+};
+
+/// Validated GB202 RTX 5090 guest-visible identity.
+pub const GB202_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_GB202,
+    pci_subsys_vendor: 0x10de,
+    pci_subsys_device: 0x204d,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: GB202_PMC_BOOT_0,
+    bar0_pmc_boot_42: GB202_PMC_BOOT_42,
 };
 
 /// Static compile-time descriptor for a GPU chip.
@@ -372,6 +427,27 @@ pub const GA102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
     guest_id: Some(GA102_GUEST_IDENTITY),
 };
 
+/// Validated static descriptor for GB202 RTX 5090 (`10de:2b85`, `570.144`).
+pub const GB202_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Gb202,
+    series: GpuSeries::Blackwell50,
+    profile: Some(SupportedProfile::Gb202Rtx5090),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::Blackwell50,
+        mmu_format: MmuFormat::GmmuV3,
+        boot_protocol: BootProtocol::BlackwellFmc,
+        rpc_abi: RpcAbiVersion::R570_144,
+        gpu_va_bits: 57,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 52,
+        bar0_min_size: GB202_BAR0_SIZE,
+        supports_rebar_bar1: true,
+    }),
+    fw_manifest: FirmwareManifestId::Gb202R570_144,
+    regs: Some(GB202_REG_MAP),
+    guest_id: Some(GB202_GUEST_IDENTITY),
+};
+
 /// Construct a diagnostic-only (non-executable) descriptor for an unsupported chip.
 #[must_use]
 pub const fn unsupported_chip_descriptor(chip_id: ChipId) -> ChipDescriptor {
@@ -402,10 +478,12 @@ pub struct MeasuredPfResources {
 /// Pure early PCI prefilter called immediately after BDF lookup and BEFORE
 /// power management, driver unbind, BAR1 resize, or MMIO mapping.
 ///
-/// In PR #5, ONLY `10de:2204` (GA102 RTX 3090) advances.
+/// Enables ONLY validated PCI IDs: `10de:2204` (GA102 RTX 3090) and
+/// `10de:2b85` (GB202 RTX 5090).
 #[must_use]
 pub const fn pci_is_supported_candidate(pci_vendor: u16, pci_device: u16) -> bool {
-    pci_vendor == PCI_VENDOR_NVIDIA && pci_device == PCI_DEVICE_GA102
+    pci_vendor == PCI_VENDOR_NVIDIA
+        && (pci_device == PCI_DEVICE_GA102 || pci_device == PCI_DEVICE_GB202)
 }
 
 /// Inputs to silicon identity detection after BAR0 is legally mapped for read.
@@ -489,21 +567,36 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
     }
 
     let chip_id = chip_from_arch_impl(b42.arch_impl_10b);
-    if u32::from(b0.arch_impl_10b) != GA102_ARCH_IMPL || chip_id != ChipId::Ga102 {
-        return Err(ChipDetectError::UnsupportedSilicon(chip_id));
+    let arch_impl = u32::from(b0.arch_impl_10b);
+    match (input.pci_device, chip_id) {
+        (PCI_DEVICE_GA102, ChipId::Ga102) if arch_impl == GA102_ARCH_IMPL => {
+            let profile = SupportedProfile::Ga102Rtx3090;
+            let caps = profile_caps(profile);
+            Ok(DetectedChip {
+                descriptor: GA102_DESCRIPTOR,
+                profile,
+                caps,
+                regs: GA102_REG_MAP,
+                guest_id: GA102_GUEST_IDENTITY,
+                boot0: b0,
+                boot42: b42,
+            })
+        }
+        (PCI_DEVICE_GB202, ChipId::Gb202) if arch_impl == GB202_ARCH_IMPL => {
+            let profile = SupportedProfile::Gb202Rtx5090;
+            let caps = profile_caps(profile);
+            Ok(DetectedChip {
+                descriptor: GB202_DESCRIPTOR,
+                profile,
+                caps,
+                regs: GB202_REG_MAP,
+                guest_id: GB202_GUEST_IDENTITY,
+                boot0: b0,
+                boot42: b42,
+            })
+        }
+        _ => Err(ChipDetectError::UnsupportedSilicon(chip_id)),
     }
-
-    let profile = SupportedProfile::Ga102Rtx3090;
-    let caps = profile_caps(profile);
-    Ok(DetectedChip {
-        descriptor: GA102_DESCRIPTOR,
-        profile,
-        caps,
-        regs: GA102_REG_MAP,
-        guest_id: GA102_GUEST_IDENTITY,
-        boot0: b0,
-        boot42: b42,
-    })
 }
 
 #[cfg(test)]
@@ -590,6 +683,11 @@ mod tests {
         }
         if let Some(unload) = fw.booter_unload {
             if !ops.request_firmware(unload) {
+                return Err(ChipDetectError::InvalidRegisterRead);
+            }
+        }
+        if let Some(fmc) = fw.fmc {
+            if !ops.request_firmware(fmc) {
                 return Err(ChipDetectError::InvalidRegisterRead);
             }
         }
@@ -807,14 +905,14 @@ mod tests {
             }
         }
 
-        // 1. Known unsupported PCI IDs across 20xx, 30xx sibling, 40xx, 50xx, and non-NVIDIA
+        // 1. Known unsupported PCI IDs across 20xx, 30xx sibling, 40xx, 50xx sibling, and non-NVIDIA
         //    MUST trigger ZERO power locks, ZERO unbinds, ZERO resizes, ZERO MMIO ops, ZERO FW loads!
         for &(ven, dev) in &[
             (0x10deu16, 0x1e04u16), // RTX 2080 Ti (TU102)
             (0x10deu16, 0x2206u16), // RTX 3080 (GA102 different SKU)
             (0x10deu16, 0x2484u16), // RTX 3070 (GA104)
             (0x10deu16, 0x2684u16), // RTX 4090 (AD102)
-            (0x10deu16, 0x2b85u16), // RTX 5090 (GB202)
+            (0x10deu16, 0x2c02u16), // RTX 5080 (GB203)
             (0x8086u16, 0x2204u16), // non-NVIDIA vendor with matching device ID
         ] {
             let mut p = FakeProbe::new(
@@ -902,5 +1000,33 @@ mod tests {
         assert_eq!(ok_p.bus_master_enables, 1);
         assert_eq!(ok_p.fw_requests, 4);
         assert_eq!(&ok_p.seq[..ok_p.seq_len], &[1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9]);
+
+        // 5. Valid GB202 RTX 5090 (10de:2b85 + 0x1b2) loads 3 FW blobs (gsp, bootloader, fmc).
+        let mut ok_gb = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            PCI_DEVICE_GB202,
+            RegReadState::Valid(GB202_PMC_BOOT_0),
+            RegReadState::Valid(GB202_PMC_BOOT_42),
+        );
+        let det_gb = run_probe_admission(&mut ok_gb).unwrap();
+        assert_eq!(det_gb.profile, SupportedProfile::Gb202Rtx5090);
+        assert_eq!(det_gb.regs, GB202_REG_MAP);
+        assert_eq!(det_gb.guest_id, GB202_GUEST_IDENTITY);
+        assert_eq!(ok_gb.fw_requests, 3);
+
+        // Cross-pair (10de:2b85 with GA102 silicon) MUST fail closed!
+        let mut cross_p = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            PCI_DEVICE_GB202,
+            RegReadState::Valid(GA102_PMC_BOOT_0),
+            RegReadState::Valid(GA102_PMC_BOOT_42),
+        );
+        assert_eq!(
+            run_probe_admission(&mut cross_p),
+            Err(ChipDetectError::UnsupportedSilicon(ChipId::Ga102))
+        );
+        assert_eq!(cross_p.resizes, 0);
+        assert_eq!(cross_p.bus_master_enables, 0);
+        assert_eq!(cross_p.fw_requests, 0);
     }
 }

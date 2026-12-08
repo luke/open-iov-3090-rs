@@ -31,7 +31,11 @@
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
 #include <linux/unaligned.h>
+#else
+#include <asm/unaligned.h>
+#endif
 #include "vgpu_rs_kmod.h"
 #include "vgpu_rs_fault_test.h"
 
@@ -459,18 +463,20 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 	d->stat_rp = new_rp;
 	publish_status_read_ptr(d, new_rp);
 
-	/* Log GSP async error events (skip noisy fn=4128 NOCAT telemetry) */
+	/* Log GSP async events (including fn=4128 NOCAT during pre-INIT_DONE bring-up) */
 	if (elem_count >= 1u) {
 		u32 ev_fn = le32_to_cpu(*(const __le32 *)(out + 0x3c));
 		u32 ev_len = le32_to_cpu(*(const __le32 *)(out + 0x40));
-		if (ev_fn >= 4096u && ev_fn != 4128u) {
+		u32 ev_res = le32_to_cpu(*(const __le32 *)(out + 0x44));
+		bool in_boot = vgpu_boot_state(&d->boot) < VGPU_BOOT_STATE_RM_INIT_DONE;
+		if ((ev_fn >= 4096u && ev_fn != 4128u) || in_boot) {
 			u32 w0 = le32_to_cpu(*(const __le32 *)(out + 0x50));
 			u32 w1 = le32_to_cpu(*(const __le32 *)(out + 0x54));
 			u32 w2 = le32_to_cpu(*(const __le32 *)(out + 0x58));
 			u32 w3 = le32_to_cpu(*(const __le32 *)(out + 0x5c));
-			char sbuf[180];
+			char sbuf[220];
 			size_t slen = 0, off;
-			for (off = 0x50; off < (size_t)elem_count * VGPU_PAGE_SIZE && off < 0x1a0 && slen < sizeof(sbuf) - 1; off++) {
+			for (off = 0x50; off < (size_t)elem_count * VGPU_PAGE_SIZE && off < 0x300 && slen < sizeof(sbuf) - 1; off++) {
 				u8 c = out[off];
 				if (c >= 0x20 && c < 0x7f)
 					sbuf[slen++] = (char)c;
@@ -478,8 +484,8 @@ static ptrdiff_t kmod_queue_poll_status(void *ctx, uint8_t *out, size_t cap)
 					sbuf[slen++] = ' ';
 			}
 			sbuf[slen] = '\0';
-			pr_warn("vgpu_rs: GSP_EVENT fn=%u(0x%x) len=%u w=[0x%x,0x%x,0x%x,0x%x] txt='%s'\n",
-				ev_fn, ev_fn, ev_len, w0, w1, w2, w3, sbuf);
+			pr_warn("vgpu_rs: GSP_EVENT fn=%u(0x%x) res=0x%x len=%u w=[0x%x,0x%x,0x%x,0x%x] txt='%s'\n",
+				ev_fn, ev_fn, ev_res, ev_len, w0, w1, w2, w3, sbuf);
 		}
 	}
 
@@ -730,9 +736,16 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	}
 	radix3_free(d->pdev, &d->radix3);
 	chunk_free(d->pdev, &d->queue);
+	chunk_free(d->pdev, &d->notify_op_surf);
+	chunk_free(d->pdev, &d->logkrnl);
+	chunk_free(d->pdev, &d->logmnoc);
 	chunk_free(d->pdev, &d->logrm);
+	chunk_free(d->pdev, &d->logintr);
 	chunk_free(d->pdev, &d->login);
 	chunk_free(d->pdev, &d->signature);
+	chunk_free(d->pdev, &d->frts_sysmem);
+	chunk_free(d->pdev, &d->fmc_boot_params);
+	chunk_free(d->pdev, &d->fmc_image);
 	chunk_free(d->pdev, &d->fmc);
 	chunk_free(d->pdev, &d->gsp_args);
 	chunk_free(d->pdev, &d->libos_args);
@@ -1126,8 +1139,39 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		d->host_subdevice = 0;
 	}
 
-	pr_info("vgpu_rs: M3.1 teardown starting (state=%u)...\n",
-		vgpu_boot_state(&d->boot));
+	pr_info("vgpu_rs: M3.1 teardown starting (proto=%u state=%u)...\n",
+		d->chip.boot_protocol, vgpu_boot_state(&d->boot));
+	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
+		u8 *td_rx = d->rpc_rx_buf;
+		u8 *tmp_rx = NULL;
+
+		if (!td_rx) {
+			tmp_rx = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+			td_rx = tmp_rx;
+		}
+		if (!td_rx) {
+			rc = -ENOMEM;
+		} else {
+			rc = vgpu_boot_teardown_gb202(&d->boot, &mmio, &clk, &qops,
+						      td_rx, VGPU_RX_BUF_SIZE);
+		}
+		kvfree(tmp_rx);
+		wpr2_hi = kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi);
+		rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
+		if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 ||
+		    (rv & BIT(7))) {
+			pr_err("vgpu_rs: M3.1 GB202 teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
+			       rc, wpr2_hi, rv);
+			pci_clear_master(d->pdev);
+			d->boot_leaked = true;
+			return rc ? rc : -EIO;
+		}
+		pr_info("vgpu_rs: M3.1 GB202 teardown CLEAN (WPR2_HI=0x%08x RISCV_CPUCTL=0x%08x state=%u)\n",
+			wpr2_hi, rv, vgpu_boot_state(&d->boot));
+		d->gsp_booted = false;
+		return 0;
+	}
+
 	rc = vgpu_boot_teardown_dma(&d->boot, &mmio, &clk, &qops,
 				    d->fwsec_sb_dma, d->fwsec_sb_size,
 				    &d->fwsec_sb_brom,
@@ -1147,6 +1191,578 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		wpr2_hi, rv, vgpu_boot_state(&d->boot));
 	d->gsp_booted = false;
 	return 0;
+}
+
+static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
+			    u64 wpr_nonwpr_hint)
+{
+	struct vgpu_mmio_ops mmio = {
+		.ctx = d,
+		.read32 = kmod_mmio_read32,
+		.write32 = kmod_mmio_write32,
+	};
+	struct vgpu_clock_ops clk = {
+		.ctx = d,
+		.wall_time_ns = kmod_wall_time_ns,
+		.mono_us = kmod_mono_us,
+		.delay_us = kmod_delay_us,
+	};
+	struct vgpu_queue_ops qops = {
+		.ctx = d,
+		.submit = kmod_queue_submit,
+		.poll_status = kmod_queue_poll_status,
+	};
+	u64 wpr_nonwpr_start;
+	u64 wpr_top;
+	u64 usable_base = 0;
+	u64 usable_size = 0;
+	u32 r;
+	struct vgpu_scrub_ticket t0;
+	uint64_t f0 = 0;
+	int32_t rc;
+
+	d->rpc_tx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	d->rpc_rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (!d->rpc_tx_buf || !d->rpc_rx_buf)
+		return -ENOMEM;
+
+	rc = vgpu_rm_probe_static_info(&d->boot, &mmio, &clk, &qops,
+				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				       &d->static_info);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: M4 vgpu_rm_probe_static_info FAILED rc=%d\n", rc);
+		return rc;
+	}
+	pr_info("vgpu_rs: M4 static info: gpu='%s' fb=%llu MiB bus=%ub l2=%u KiB bar1_pde=0x%llx bar2_pde=0x%llx rsvd=0x%llx int=0x%x/0x%x/0x%x\n",
+		d->static_info.gpu_name, d->static_info.fb_length >> 20,
+		d->static_info.fb_bus_width, d->static_info.l2_cache_size >> 10,
+		d->static_info.bar1_pde_base, d->static_info.bar2_pde_base,
+		d->static_info.fw_wpr_nonwpr_start,
+		d->static_info.h_internal_client,
+		d->static_info.h_internal_device,
+		d->static_info.h_internal_subdevice);
+
+	/* Cache raw fn 65 GspStaticConfigInfo reply for guest GET_GSP_STATIC_INFO patching */
+	d->static_info_raw = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (d->static_info_raw) {
+		u32 rres = 0;
+		size_t rlen = 0;
+		u8 *zreq = kvzalloc(4096, GFP_KERNEL);
+
+		if (zreq) {
+			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, 1656u, &rres,
+						 d->static_info_raw, VGPU_RX_BUF_SIZE - 0x100u,
+						 &rlen) == VGPU_OK && rres == 0) {
+				d->static_info_raw_len = rlen;
+				pr_info("vgpu_rs: M6 cached raw GspStaticConfigInfo (%zu B)\n", rlen);
+			}
+			kvfree(zreq);
+		}
+	}
+
+	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
+				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				       0xc1d00001u, 0x00800001u, 0x20800001u);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: M4 vgpu_rm_alloc_host_client FAILED rc=%d\n", rc);
+		return rc;
+	}
+	d->host_client = 0xc1d00001u;
+	d->host_device = 0x00800001u;
+	d->host_subdevice = 0x20800001u;
+
+	rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
+				    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+				    d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+				    d->host_client, d->host_subdevice,
+				    &d->fb_regions);
+	if (rc != VGPU_OK && d->static_info.h_internal_client &&
+	    d->static_info.h_internal_subdevice) {
+		pr_info("vgpu_rs: M4 FB_GET_FB_REGION_INFO on host client rc=%d, retrying on internal client 0x%x/0x%x\n",
+			rc, d->static_info.h_internal_client,
+			d->static_info.h_internal_subdevice);
+		rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
+					    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
+					    d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
+					    d->static_info.h_internal_client,
+					    d->static_info.h_internal_subdevice,
+					    &d->fb_regions);
+	}
+	if (rc != VGPU_OK || d->fb_regions.num_regions == 0) {
+		memset(&d->fb_regions, 0, sizeof(d->fb_regions));
+		if (d->static_info_raw && d->static_info_raw_len >= 344u + 776u) {
+			u32 num = get_unaligned_le32(d->static_info_raw + 344u);
+
+			if (num > 16u)
+				num = 16u;
+			d->fb_regions.num_regions = num;
+			for (r = 0; r < num; r++) {
+				const u8 *e = d->static_info_raw + 344u + 8u + (size_t)r * 48u;
+				d->fb_regions.regions[r].base = get_unaligned_le64(e + 0);
+				d->fb_regions.regions[r].limit = get_unaligned_le64(e + 8);
+				d->fb_regions.regions[r].reserved = get_unaligned_le64(e + 16);
+				d->fb_regions.regions[r].support_compressed = e[28];
+				d->fb_regions.regions[r].support_iso = e[29];
+				d->fb_regions.regions[r].is_protected = e[30];
+			}
+		}
+	}
+	if (d->fb_regions.num_regions == 0) {
+		pr_err("vgpu_rs: M4 FB region discovery returned 0 regions — refusing unsafe VRAM admission\n");
+		return -EIO;
+	}
+
+	wpr_nonwpr_start = wpr_nonwpr_hint ? wpr_nonwpr_hint : d->static_info.fw_wpr_nonwpr_start;
+	if (!wpr_nonwpr_start && d->wpr_meta.va)
+		wpr_nonwpr_start = get_unaligned_le64((const u8 *)d->wpr_meta.va + 0x60u);
+	if (!wpr_nonwpr_start || wpr_nonwpr_start >= fb_bytes) {
+		pr_err("vgpu_rs: M4 invalid wpr_nonwpr_start=0x%llx (fb=0x%llx)\n",
+		       wpr_nonwpr_start, fb_bytes);
+		return -EIO;
+	}
+	wpr_top = wpr_nonwpr_start & ~((2ULL << 20) - 1ULL);
+
+	pr_info("vgpu_rs: M4 FB regions (%u entries, wpr_nonwpr_start=0x%llx):\n",
+		d->fb_regions.num_regions, wpr_nonwpr_start);
+	for (r = 0; r < d->fb_regions.num_regions; r++) {
+		const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
+		u64 reg_end = (reg->limit < U64_MAX) ? reg->limit + 1ULL : reg->limit;
+
+		pr_info("vgpu_rs:   region[%u]: [0x%llx..0x%llx] rsvd=0x%llx prot=%u comp=%u\n",
+			r, reg->base, reg->limit, reg->reserved,
+			reg->is_protected, reg->support_compressed);
+
+		if (!reg->is_protected && reg_end > reg->base) {
+			u64 cand_base = max_t(u64, reg->base, 2ULL << 20);
+			u64 cand_end = min_t(u64, reg_end, wpr_top);
+
+			cand_base = ALIGN(cand_base, 2ULL << 20);
+			cand_end &= ~((2ULL << 20) - 1ULL);
+			if (cand_end > cand_base && (cand_end - cand_base) > usable_size) {
+				usable_base = cand_base;
+				usable_size = cand_end - cand_base;
+			}
+		}
+	}
+	if (usable_size == 0) {
+		pr_err("vgpu_rs: M4 no usable non-protected FB region below WPR 0x%llx\n",
+		       wpr_top);
+		return -ENOMEM;
+	}
+
+	d->fb_bytes = fb_bytes;
+	d->usable_base = usable_base;
+	d->usable_size = usable_size;
+
+	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
+	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
+	d->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
+	if (!d->fbheap || !d->hmap || !d->tmap)
+		return -ENOMEM;
+
+	rc = vgpu_fbheap_init(d->fbheap);
+	if (rc == VGPU_OK)
+		rc = vgpu_handlemap_init(d->hmap);
+	if (rc == VGPU_OK)
+		rc = vgpu_tokenmap_init(d->tmap);
+	if (rc != VGPU_OK)
+		return rc;
+
+	rc = vgpu_fbheap_note_rm_alloc(d->fbheap, wpr_nonwpr_start,
+				       fb_bytes - wpr_nonwpr_start);
+	if (rc != VGPU_OK)
+		return rc;
+	for (r = 0; r < d->fb_regions.num_regions; r++) {
+		const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
+		u64 reg_end = (reg->limit < U64_MAX) ? reg->limit + 1ULL : reg->limit;
+
+		if (reg->is_protected && reg_end > reg->base && reg->base < fb_bytes) {
+			u64 rlen = min_t(u64, reg_end, fb_bytes) - reg->base;
+
+			if (rlen > 0) {
+				rc = vgpu_fbheap_note_rm_alloc(d->fbheap, reg->base, rlen);
+				if (rc != VGPU_OK)
+					return rc;
+			}
+		}
+	}
+	{
+		u64 want_pool = (pci_resource_len(d->pdev, 1) >= (4ULL << 30) &&
+				 usable_size >= (32ULL << 20))
+				? (16ULL << 20)
+				: (2ULL << 20);
+		if (usable_size >= want_pool + (2ULL << 20)) {
+			d->bar1_vram_pt_pool = usable_base + usable_size - want_pool;
+			d->bar1_vram_pt_pool_size = want_pool;
+			usable_size -= want_pool;
+			rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->bar1_vram_pt_pool, want_pool);
+			if (rc != VGPU_OK)
+				return rc;
+			if (vgpu_rs_phys_vram_zero(d, d->bar1_vram_pt_pool, want_pool) != 0) {
+				pr_err("vgpu_rs: BAR1 VRAM PT pool (%llu MiB) scrub FAILED\n",
+				       want_pool >> 20);
+				return -EIO;
+			}
+		}
+		if (usable_size >= (8ULL << 20)) {
+			u64 gpool = 6ULL << 20;
+
+			d->golden_vram_pa = usable_base + usable_size - gpool;
+			d->golden_vram_size = gpool;
+			usable_size -= gpool;
+			rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->golden_vram_pa, gpool);
+			if (rc != VGPU_OK)
+				return rc;
+			if (vgpu_rs_phys_vram_zero(d, d->golden_vram_pa, gpool) != 0) {
+				pr_err("vgpu_rs: PF golden VRAM pool scrub FAILED\n");
+				return -EIO;
+			}
+		}
+	}
+	d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096, &d->rusd_dma, GFP_KERNEL);
+	if (!d->rusd_va)
+		return -ENOMEM;
+	memset(d->rusd_va, 0, 4096);
+	rc = vgpu_fbheap_build(d->fbheap, d->static_info.fb_length,
+			       usable_base, usable_size);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: M4 vgpu_fbheap_build FAILED rc=%d\n", rc);
+		return rc;
+	}
+	{
+		u32 first = (u32)(usable_base >> 21);
+		u32 rem = (u32)(usable_size >> 21);
+		u32 scrubbed = 0;
+		ktime_t t_start = ktime_get();
+
+		while (rem > 0) {
+			u32 batch = min_t(u32, rem, 2048u);
+			u64 phys_off = (u64)first << 21;
+			u64 byte_len = (u64)batch << 21;
+			int zrc;
+
+			rc = vgpu_fbheap_scrub_begin(d->fbheap, first, batch, &t0);
+			if (rc == VGPU_OK)
+				rc = vgpu_fbheap_scrub_submit(d->fbheap, &t0, &f0);
+			if (rc != VGPU_OK) {
+				pr_err("vgpu_rs: M4 FbHeap scrub begin/submit first=%u cnt=%u FAILED rc=%d\n",
+				       first, batch, rc);
+				return rc;
+			}
+			zrc = vgpu_rs_phys_vram_zero(d, phys_off, byte_len);
+			rc = vgpu_fbheap_scrub_done(d->fbheap, &t0, f0,
+						    zrc == 0 ? 1 : 0,
+						    zrc == 0 ? 1 : 0);
+			if (zrc != 0 || rc != VGPU_OK) {
+				pr_err("vgpu_rs: M4 FbHeap physical scrub chunk first=%u cnt=%u FAILED zrc=%d rc=%d\n",
+				       first, batch, zrc, rc);
+				return zrc ? zrc : rc;
+			}
+			first += batch;
+			rem -= batch;
+			scrubbed += batch;
+		}
+		pr_info("vgpu_rs: M4 VERUS FbHeap READY: usable=%llu MiB (%u physically-zeroed 2 MiB blocks in %lld ms)\n",
+			usable_size >> 20, scrubbed,
+			ktime_ms_delta(ktime_get(), t_start));
+	}
+
+	if (d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
+	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
+		rc = vgpu_rs_mdev_init(d);
+		if (rc)
+			return rc;
+	} else {
+		pr_info("vgpu_rs: host GSP-RM + Verus FbHeap READY on %s (unsupported mdev profile=%u)\n",
+			pci_name(d->pdev), d->chip.profile_id);
+	}
+	return 0;
+}
+
+static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
+			       const struct firmware *fw_gsp,
+			       const struct firmware *fw_bl,
+			       const struct firmware *fw_fmc,
+			       u64 fb_bytes)
+{
+	struct vgpu_mmio_ops mmio = {
+		.ctx = d,
+		.read32 = kmod_mmio_read32,
+		.write32 = kmod_mmio_write32,
+	};
+	struct vgpu_clock_ops clk = {
+		.ctx = d,
+		.wall_time_ns = kmod_wall_time_ns,
+		.mono_us = kmod_mono_us,
+		.delay_us = kmod_delay_us,
+	};
+	struct vgpu_queue_ops qops = {
+		.ctx = d,
+		.submit = kmod_queue_submit,
+		.poll_status = kmod_queue_poll_status,
+	};
+	struct vgpu_elf_sections elf;
+	struct vgpu_riscv_boot_desc bl_desc;
+	struct vgpu_fmc_elf_sections fmc_sec;
+	struct vgpu_system_info_params sys_params;
+	u8 *rx_buf = NULL, *sys_info_buf = NULL, *reg_buf = NULL;
+	size_t sys_info_len = 0, reg_len = 0;
+	u64 gsp_fw_heap_size = 135ULL << 20; /* 135 MiB for 32 GiB GB202 */
+	u32 frts_sysmem_size = 0x100000u;    /* 1 MiB contiguous sysmem FRTS */
+	int32_t rc;
+
+	/* 1. Parse GSP ELF (.fwsignature_gb20x), RISC-V bootloader, and ELF32 GSP-FMC. */
+	rc = vgpu_fw_parse_elf_profile(d->chip.profile_id, fw_gsp->data, fw_gsp->size, &elf);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB202 vgpu_fw_parse_elf_profile failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = vgpu_fw_parse_bootloader(fw_bl->data, fw_bl->size, &bl_desc);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB202 vgpu_fw_parse_bootloader failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = vgpu_fw_parse_fmc_elf(fw_fmc->data, fw_fmc->size, &fmc_sec);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB202 vgpu_fw_parse_fmc_elf failed rc=%d\n", rc);
+		return rc;
+	}
+	pr_info("vgpu_rs: GB202 M1 ELF .fwimage=0x%llx sig=0x%llx | BL v%u size=0x%x appVer=%u | FMC img=0x%x hash=%u pk=%u sig=%u\n",
+		elf.fwimage_size, elf.sig_size, bl_desc.version, bl_desc.image_size,
+		bl_desc.app_version, fmc_sec.image_size, fmc_sec.hash_size,
+		fmc_sec.pubkey_size, fmc_sec.sig_size);
+
+	/* 2. Allocate contiguous DMA buffers: wpr_meta, fmc_boot_params, libos_args,
+	 *    gsp_args, bootloader, fmc_image, frts_sysmem, signature, radix3, logs, queue. */
+	rc = chunk_alloc(d->pdev, &d->wpr_meta, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->fmc_boot_params, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->libos_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->gsp_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->fmc,
+			 DIV_ROUND_UP(bl_desc.image_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->fmc.va, fw_bl->data + bl_desc.image_off, bl_desc.image_size);
+
+	rc = chunk_alloc(d->pdev, &d->fmc_image,
+			 DIV_ROUND_UP(fmc_sec.image_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->fmc_image.va, fw_fmc->data + fmc_sec.image_off, fmc_sec.image_size);
+
+	rc = chunk_alloc(d->pdev, &d->frts_sysmem,
+			 DIV_ROUND_UP(frts_sysmem_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+
+	rc = chunk_alloc(d->pdev, &d->signature, 1, true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->signature.va, fw_gsp->data + elf.sig_off, (size_t)elf.sig_size);
+
+	rc = radix3_build(d->pdev, &d->radix3, fw_gsp->data + elf.fwimage_off,
+			  elf.fwimage_size);
+	if (rc)
+		goto out_tmp;
+
+	rc = chunk_alloc(d->pdev, &d->login, VGPU_LOG_PAGES, true);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->login);
+
+	rc = chunk_alloc(d->pdev, &d->logintr, VGPU_LOG_PAGES, true);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->logintr);
+
+	rc = chunk_alloc(d->pdev, &d->logrm, VGPU_LOG_PAGES, true);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->logrm);
+
+	rc = chunk_alloc(d->pdev, &d->logmnoc, VGPU_LOG_PAGES, true);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->logmnoc);
+
+	rc = chunk_alloc(d->pdev, &d->logkrnl, VGPU_LOG_PAGES, true);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->logkrnl);
+
+	rc = chunk_alloc(d->pdev, &d->notify_op_surf, 1, true);
+	if (rc)
+		goto out_tmp;
+
+	rc = queue_init(d->pdev, &d->queue);
+	if (rc)
+		goto out_tmp;
+
+	/* 3. Encode LibosArgs (all 5 LibOS3 log regions + RMARGS), GspArgs, GB202 WprMeta, FMC BootParams. */
+	rc = vgpu_wpr_encode_libos_args_v3(chunk_page_dma(&d->login, 0),
+					   chunk_page_dma(&d->logintr, 0),
+					   chunk_page_dma(&d->logrm, 0),
+					   chunk_page_dma(&d->logmnoc, 0),
+					   chunk_page_dma(&d->logkrnl, 0),
+					   d->gsp_args.dma,
+					   d->libos_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_wpr_encode_gsp_args(chunk_page_dma(&d->queue, 0),
+				      d->gsp_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_gb202_encode_wpr_meta(chunk_page_dma(&d->radix3.table, 0),
+					elf.fwimage_size,
+					d->fmc.dma, bl_desc.image_size,
+					d->signature.dma, elf.sig_size,
+					bl_desc.monitor_code_off,
+					bl_desc.monitor_data_off,
+					bl_desc.manifest_off,
+					gsp_fw_heap_size,
+					d->frts_sysmem.dma, VGPU_PAGE_SIZE,
+					d->wpr_meta.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_gb202_encode_fmc_boot_params(d->wpr_meta.dma,
+					      d->libos_args.dma,
+					      d->fmc_boot_params.va,
+					      VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+
+	/* 4. Pre-boot RPCs: fn 72 (GB202 NV_EP_PCFGM = 0x92000 + NotifyOpSurf + SCI timer) + fn 73. */
+	sys_info_buf = kzalloc(1024, GFP_KERNEL);
+	reg_buf = kzalloc(2048, GFP_KERNEL);
+	if (!sys_info_buf || !reg_buf) {
+		rc = -ENOMEM;
+		goto out_tmp;
+	}
+	fill_system_info_params(&sys_params, d->pdev);
+	{
+		struct vgpu_gb202_system_info_ext ext;
+		u32 s_hi = kmod_mmio_read32(d, 0x00118f58u);
+		u32 s_lo = kmod_mmio_read32(d, 0x00118f54u);
+		u64 sec_ns = ((u64)s_hi << 32) | s_lo;
+		u64 wall_ns = kmod_wall_time_ns(d);
+		u64 tmr_off = (wall_ns > sec_ns) ? (wall_ns - sec_ns) : 0ULL;
+		u32 devcap2 = 0;
+
+		memset(&ext, 0, sizeof(ext));
+		ext.notify_op_surf_dma = d->notify_op_surf.dma;
+		if (!pcie_capability_read_dword(d->pdev, PCI_EXP_DEVCAP2, &devcap2)) {
+			if (devcap2 & PCI_EXP_DEVCAP2_ATOMIC_COMP32)
+				ext.pcie_atomics_cpl_cap_mask |= 0x03u;
+			if (devcap2 & PCI_EXP_DEVCAP2_ATOMIC_COMP64)
+				ext.pcie_atomics_cpl_cap_mask |= 0x0cu;
+			if (devcap2 & PCI_EXP_DEVCAP2_ATOMIC_COMP128)
+				ext.pcie_atomics_cpl_cap_mask |= 0x30u;
+		}
+		if (boot_cpu_has(X86_FEATURE_HYPERVISOR)) {
+			ext.hypervisor_type = 3u; /* OS_HYPERVISOR_KVM */
+			ext.b_is_passthru = 1u;
+		}
+		ext.b_clock_boost_supported = 0u;
+		rc = vgpu_wpr_encode_gb202_system_info(&sys_params, tmr_off, &ext,
+						       sys_info_buf, 1024, &sys_info_len);
+		if (rc != VGPU_OK)
+			goto err_hw;
+	}
+	rc = vgpu_wpr_encode_gb202_registry(reg_buf, 2048, &reg_len);
+	if (rc != VGPU_OK)
+		goto err_hw;
+
+	rc = vgpu_boot_preboot_rpcs(&d->boot, &mmio, &clk, &qops,
+				    sys_info_buf, sys_info_len,
+				    reg_buf, reg_len);
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	sys_info_buf = NULL;
+	reg_buf = NULL;
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB202 preboot RPCs FAILED rc=%d\n", rc);
+		goto out_tmp;
+	}
+	pr_info("vgpu_rs: GB202 preboot SCI timer + fn72 (%zu B, pcfgm=0x92000) + fn73 (%zu B) queued\n",
+		sys_info_len, reg_len);
+
+	/* 5. Stage 3d: FSP Chain-of-Trust -> GSP-FMC boot!
+	 * Linux OpenRM sets PDB_PROP_KFSP_DISABLE_FRTS_SYSMEM = NV_TRUE (vidmem FRTS only). */
+	d->gsp_booted = true;
+	dma_wmb();
+	rc = vgpu_boot_gb202_fsp_cot(&d->boot, &mmio, &clk,
+				     d->fmc_image.dma,
+				     0ULL, 0u,
+				     d->fmc_boot_params.dma,
+				     bl_desc.app_version,
+				     fw_fmc->data + fmc_sec.hash_off, fmc_sec.hash_size,
+				     fw_fmc->data + fmc_sec.pubkey_off, fmc_sec.pubkey_size,
+				     fw_fmc->data + fmc_sec.sig_off, fmc_sec.sig_size);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB202 FSP-COT boot FAILED rc=%d MB0=0x%08x HWCFG2=0x%08x RISCV=0x%08x WPR2_LO=0x%08x WPR2_HI=0x%08x\n",
+		       rc, kmod_mmio_read32(d, 0x110040u),
+		       kmod_mmio_read32(d, 0x1100f4u),
+		       kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl),
+		       kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		       kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: GB202 FSP-COT PASS! RISCV_CPUCTL=0x%08x WPR2_LO=0x%08x WPR2_HI=0x%08x\n",
+		kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
+
+	/* Ring GSP command queue doorbell now that PRIV target mask is unlocked
+	 * so GSP-RM drains the pre-queued fn72 + fn73 messages. */
+	kmod_mmio_write32(d, 0x00110c00u, 0u);
+
+	/* 6. Stage 3e: Wait for GSP-RM EV_INIT_DONE! */
+	rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (!rx_buf) {
+		rc = -ENOMEM;
+		goto err_hw;
+	}
+	rc = vgpu_boot_wait_init_done(&d->boot, &mmio, &clk, &qops,
+				      bl_desc.app_version, d->libos_args.dma,
+				      rx_buf, VGPU_RX_BUF_SIZE);
+	kvfree(rx_buf);
+	rx_buf = NULL;
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB202 Stage 3e INIT_DONE FAILED rc=%d state=%u RISCV=0x%08x MB0=0x%08x\n",
+		       rc, vgpu_boot_state(&d->boot),
+		       kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl),
+		       kmod_mmio_read32(d, 0x110040u));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: M1 GB202 570.144 GSP-RM INIT_DONE PASS on %s (state=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+		pci_name(d->pdev), vgpu_boot_state(&d->boot),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
+
+	/* 7. M4: Static info, host client, FB regions, Verus FbHeap! */
+	rc = run_m4_post_init(d, fb_bytes, 0ULL);
+	if (rc)
+		goto err_hw;
+	return 0;
+
+err_hw:
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	kvfree(rx_buf);
+	run_teardown_if_needed(d);
+out_tmp:
+	free_boot_staging(d);
+	return rc;
 }
 
 static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
@@ -1421,269 +2037,9 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
 
 	/* 11. M4: Live host RM probe + root client + FB region discovery + Verus FbHeap. */
-	d->rpc_tx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
-	d->rpc_rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
-	if (!d->rpc_tx_buf || !d->rpc_rx_buf) {
-		rc = -ENOMEM;
+	rc = run_m4_post_init(d, fb_bytes, wpr.non_wpr_heap_offset);
+	if (rc)
 		goto err_hw;
-	}
-
-	rc = vgpu_rm_probe_static_info(&d->boot, &mmio, &clk, &qops,
-				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
-				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
-				       &d->static_info);
-	if (rc != VGPU_OK) {
-		pr_err("vgpu_rs: M4 vgpu_rm_probe_static_info FAILED rc=%d\n", rc);
-		goto err_hw;
-	}
-	pr_info("vgpu_rs: M4 static info: gpu='%s' fb=%llu MiB bus=%ub l2=%u KiB bar1_pde=0x%llx bar2_pde=0x%llx rsvd=0x%llx int=0x%x/0x%x/0x%x\n",
-		d->static_info.gpu_name, d->static_info.fb_length >> 20,
-		d->static_info.fb_bus_width, d->static_info.l2_cache_size >> 10,
-		d->static_info.bar1_pde_base, d->static_info.bar2_pde_base,
-		d->static_info.fw_wpr_nonwpr_start,
-		d->static_info.h_internal_client,
-		d->static_info.h_internal_device,
-		d->static_info.h_internal_subdevice);
-
-	/* Cache raw fn 65 GspStaticConfigInfo reply for guest GET_GSP_STATIC_INFO patching */
-	d->static_info_raw = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
-	if (d->static_info_raw) {
-		u32 rres = 0;
-		size_t rlen = 0;
-		u8 *zreq = kvzalloc(4096, GFP_KERNEL);
-		if (zreq) {
-			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, 1656u, &rres,
-						 d->static_info_raw, VGPU_RX_BUF_SIZE - 0x100u,
-						 &rlen) == VGPU_OK && rres == 0) {
-				d->static_info_raw_len = rlen;
-				pr_info("vgpu_rs: M6 cached raw GspStaticConfigInfo (%zu B)\n", rlen);
-			}
-			kvfree(zreq);
-		}
-	}
-
-	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
-				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
-				       d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
-				       0xc1d00001u, 0x00800001u, 0x20800001u);
-	if (rc != VGPU_OK) {
-		pr_err("vgpu_rs: M4 vgpu_rm_alloc_host_client FAILED rc=%d\n", rc);
-		goto err_hw;
-	}
-	d->host_client = 0xc1d00001u;
-	d->host_device = 0x00800001u;
-	d->host_subdevice = 0x20800001u;
-
-	rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
-				    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
-				    d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
-				    d->host_client, d->host_subdevice,
-				    &d->fb_regions);
-	if (rc != VGPU_OK && d->static_info.h_internal_client &&
-	    d->static_info.h_internal_subdevice) {
-		pr_info("vgpu_rs: M4 FB_GET_FB_REGION_INFO on host client rc=%d, retrying on internal client 0x%x/0x%x\n",
-			rc, d->static_info.h_internal_client,
-			d->static_info.h_internal_subdevice);
-		rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
-					    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
-					    d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
-					    d->static_info.h_internal_client,
-					    d->static_info.h_internal_subdevice,
-					    &d->fb_regions);
-	}
-	if (rc != VGPU_OK || d->fb_regions.num_regions == 0) {
-		/* Parse fbRegionInfoParams directly from validated fn=65 GspStaticConfigInfo
-		 * snapshot (offset 344: u32 numFBRegions + pad + up to 16 * 48B entries). */
-		memset(&d->fb_regions, 0, sizeof(d->fb_regions));
-		if (d->static_info_raw && d->static_info_raw_len >= 344u + 776u) {
-			u32 num = get_unaligned_le32(d->static_info_raw + 344u);
-			u32 r;
-			if (num > 16u)
-				num = 16u;
-			d->fb_regions.num_regions = num;
-			for (r = 0; r < num; r++) {
-				const u8 *e = d->static_info_raw + 344u + 8u + (size_t)r * 48u;
-				d->fb_regions.regions[r].base = get_unaligned_le64(e + 0);
-				d->fb_regions.regions[r].limit = get_unaligned_le64(e + 8);
-				d->fb_regions.regions[r].reserved = get_unaligned_le64(e + 16);
-				d->fb_regions.regions[r].support_compressed = e[28];
-				d->fb_regions.regions[r].support_iso = e[29];
-				d->fb_regions.regions[r].is_protected = e[30];
-			}
-		}
-	}
-	if (d->fb_regions.num_regions == 0) {
-		pr_err("vgpu_rs: M4 FB region discovery returned 0 regions — refusing unsafe VRAM admission\n");
-		rc = -EIO;
-		goto err_hw;
-	}
-	pr_info("vgpu_rs: M4 FB regions (%u entries):\n", d->fb_regions.num_regions);
-	{
-		u32 r;
-		u64 wpr_top = wpr.non_wpr_heap_offset & ~((2ULL << 20) - 1ULL);
-		u64 usable_base = 0;
-		u64 usable_size = 0;
-		struct vgpu_scrub_ticket t0;
-		uint64_t f0 = 0;
-
-		for (r = 0; r < d->fb_regions.num_regions; r++) {
-			const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
-			u64 reg_end = (reg->limit < U64_MAX) ? reg->limit + 1ULL : reg->limit;
-
-			pr_info("vgpu_rs:   region[%u]: [0x%llx..0x%llx] rsvd=0x%llx prot=%u comp=%u\n",
-				r, reg->base, reg->limit, reg->reserved,
-				reg->is_protected, reg->support_compressed);
-
-			/* Pick the largest positively discovered non-protected usable region below WPR */
-			if (!reg->is_protected && reg_end > reg->base) {
-				u64 cand_base = max_t(u64, reg->base, 2ULL << 20);
-				u64 cand_end = min_t(u64, reg_end, wpr_top);
-				cand_base = ALIGN(cand_base, 2ULL << 20);
-				cand_end &= ~((2ULL << 20) - 1ULL);
-				if (cand_end > cand_base && (cand_end - cand_base) > usable_size) {
-					usable_base = cand_base;
-					usable_size = cand_end - cand_base;
-				}
-			}
-		}
-		if (usable_size == 0) {
-			pr_err("vgpu_rs: M4 no usable non-protected FB region below WPR 0x%llx\n",
-			       wpr_top);
-			rc = -ENOMEM;
-			goto err_hw;
-		}
-
-		d->fb_bytes = fb_bytes;
-		d->usable_base = usable_base;
-		d->usable_size = usable_size;
-
-		d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
-		d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
-		d->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
-		if (!d->fbheap || !d->hmap || !d->tmap) {
-			rc = -ENOMEM;
-			goto err_hw;
-		}
-		rc = vgpu_fbheap_init(d->fbheap);
-		if (rc == VGPU_OK)
-			rc = vgpu_handlemap_init(d->hmap);
-		if (rc == VGPU_OK)
-			rc = vgpu_tokenmap_init(d->tmap);
-		if (rc != VGPU_OK)
-			goto err_hw;
-		/* Record top WPR/non-WPR carveout AND every protected/reserved FB region as RM reserved (Astra #15). */
-		rc = vgpu_fbheap_note_rm_alloc(d->fbheap, wpr.non_wpr_heap_offset,
-					       fb_bytes - wpr.non_wpr_heap_offset);
-		if (rc != VGPU_OK)
-			goto err_hw;
-		for (r = 0; r < d->fb_regions.num_regions; r++) {
-			const struct vgpu_fb_region *reg = &d->fb_regions.regions[r];
-			u64 reg_end = (reg->limit < U64_MAX) ? reg->limit + 1ULL : reg->limit;
-			if (reg->is_protected && reg_end > reg->base && reg->base < fb_bytes) {
-				u64 rlen = min_t(u64, reg_end, fb_bytes) - reg->base;
-				if (rlen > 0) {
-					rc = vgpu_fbheap_note_rm_alloc(d->fbheap, reg->base, rlen);
-					if (rc != VGPU_OK)
-						goto err_hw;
-				}
-			}
-		}
-		/* Reserve host-only VRAM pool for Phase C physical BAR1 PD0/PT_SMALL/PT_BIG
-		 * BEFORE vgpu_fbheap_build so Verus FbHeap guarantees zero guest slice overlap.
-		 * Use 16 MiB when PF BAR1 >= 4 GiB (Native ReBAR: 12 PD0 pages + 24 x 544 KiB PT
-		 * tables + 2 MiB self-test scratch), else 2 MiB for legacy 3 x 64 MiB fallback. */
-		{
-			u64 want_pool = (pci_resource_len(d->pdev, 1) >= (4ULL << 30) &&
-					 usable_size >= (32ULL << 20))
-					? (16ULL << 20)
-					: (2ULL << 20);
-			if (usable_size >= want_pool + (2ULL << 20)) {
-				d->bar1_vram_pt_pool = usable_base + usable_size - want_pool;
-				d->bar1_vram_pt_pool_size = want_pool;
-				usable_size -= want_pool;
-				rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->bar1_vram_pt_pool, want_pool);
-				if (rc != VGPU_OK)
-					goto err_hw;
-				if (vgpu_rs_phys_vram_zero(d, d->bar1_vram_pt_pool, want_pool) != 0) {
-					pr_err("vgpu_rs: BAR1 VRAM PT pool (%llu MiB) scrub FAILED\n",
-					       want_pool >> 20);
-					rc = -EIO;
-					goto err_hw;
-				}
-			}
-			/* Reserve 6 MiB PF-only VRAM (3 x 2 MiB) for zero-guest-provenance
-			 * golden context capture OUTSIDE FbHeap (Astra Round-2 #11). */
-			if (usable_size >= (8ULL << 20)) {
-				u64 gpool = 6ULL << 20;
-				d->golden_vram_pa = usable_base + usable_size - gpool;
-				d->golden_vram_size = gpool;
-				usable_size -= gpool;
-				rc = vgpu_fbheap_note_rm_alloc(d->fbheap, d->golden_vram_pa, gpool);
-				if (rc != VGPU_OK)
-					goto err_hw;
-				if (vgpu_rs_phys_vram_zero(d, d->golden_vram_pa, gpool) != 0) {
-					pr_err("vgpu_rs: PF golden VRAM pool scrub FAILED\n");
-					rc = -EIO;
-					goto err_hw;
-				}
-			}
-		}
-		d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096, &d->rusd_dma, GFP_KERNEL);
-		if (!d->rusd_va) {
-			rc = -ENOMEM;
-			goto err_hw;
-		}
-		memset(d->rusd_va, 0, 4096);
-		rc = vgpu_fbheap_build(d->fbheap, d->static_info.fb_length,
-				       usable_base, usable_size);
-		if (rc != VGPU_OK) {
-			pr_err("vgpu_rs: M4 vgpu_fbheap_build FAILED rc=%d\n", rc);
-			goto err_hw;
-		}
-		/* Physically zero-fill and verify all usable VRAM blocks before marking FreeClean (Astra #1). */
-		{
-			u32 first = (u32)(usable_base >> 21);
-			u32 rem = (u32)(usable_size >> 21);
-			u32 scrubbed = 0;
-			ktime_t t_start = ktime_get();
-
-			while (rem > 0) {
-				u32 batch = min_t(u32, rem, 2048u);
-				u64 phys_off = (u64)first << 21;
-				u64 byte_len = (u64)batch << 21;
-				int zrc;
-
-				rc = vgpu_fbheap_scrub_begin(d->fbheap, first, batch, &t0);
-				if (rc == VGPU_OK)
-					rc = vgpu_fbheap_scrub_submit(d->fbheap, &t0, &f0);
-				if (rc != VGPU_OK) {
-					pr_err("vgpu_rs: M4 FbHeap scrub begin/submit first=%u cnt=%u FAILED rc=%d\n",
-					       first, batch, rc);
-					goto err_hw;
-				}
-				zrc = vgpu_rs_phys_vram_zero(d, phys_off, byte_len);
-				rc = vgpu_fbheap_scrub_done(d->fbheap, &t0, f0,
-							    zrc == 0 ? 1 : 0,
-							    zrc == 0 ? 1 : 0);
-				if (zrc != 0 || rc != VGPU_OK) {
-					pr_err("vgpu_rs: M4 FbHeap physical scrub chunk first=%u cnt=%u FAILED zrc=%d rc=%d\n",
-					       first, batch, zrc, rc);
-					rc = zrc ? zrc : rc;
-					goto err_hw;
-				}
-				first += batch;
-				rem -= batch;
-				scrubbed += batch;
-			}
-			pr_info("vgpu_rs: M4 VERUS FbHeap READY: usable=%llu MiB (%u physically-zeroed 2 MiB blocks in %lld ms)\n",
-				usable_size >> 20, scrubbed,
-				ktime_ms_delta(ktime_get(), t_start));
-		}
-		/* Register M6 VFIO-mdev parent on 0000:81:00.0 */
-		rc = vgpu_rs_mdev_init(d);
-		if (rc)
-			goto err_hw;
-	}
 	return 0;
 
 err_hw:
@@ -1809,7 +2165,7 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		.write32 = kmod_mmio_write32,
 	};
 	const struct firmware *fw_gsp = NULL, *fw_bl = NULL;
-	const struct firmware *fw_load = NULL, *fw_unload = NULL;
+	const struct firmware *fw_load = NULL, *fw_unload = NULL, *fw_fmc = NULL;
 	struct vgpu_chip_probe_v1 cprobe;
 	struct vgpu_chip_info_v1 cinfo;
 	struct vgpu_chip_fw_paths_v1 fw_paths;
@@ -1931,7 +2287,7 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		return rc;
 
 	/* Rule #2: check clean board via Rust FSM BEFORE pci_set_master(). */
-	rc = vgpu_boot_init(&d->boot);
+	rc = vgpu_boot_init_profile(&d->boot, d->chip.profile_id);
 	if (rc != VGPU_OK)
 		return rc;
 	rc = vgpu_boot_check_clean(&d->boot, &mmio, &boot0);
@@ -1943,12 +2299,12 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	/* Rule #5: restore bus mastering after clean-board check. */
 	pci_set_master(d->pdev);
 
-	lmr = kmod_mmio_read32(d, d->chip.reg_local_memory_range);
+	lmr = d->chip.reg_local_memory_range ? kmod_mmio_read32(d, d->chip.reg_local_memory_range) : 0;
 	fb_mb = kmod_mmio_read32(d, d->chip.reg_usable_fb_size_mb);
 	gfw = kmod_mmio_read32(d, d->chip.reg_gfw_boot_progress);
 	dbg = kmod_mmio_read32(d, d->chip.reg_fuse_gsp_debug_dis);
-	gsp_fuse = kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0);
-	sec2_fuse = kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0);
+	gsp_fuse = d->chip.reg_gsp_ucode_fuse0 ? kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0) : 0;
+	sec2_fuse = d->chip.reg_sec2_ucode_fuse0 ? kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0) : 0;
 	fb_bytes = (uint64_t)fb_mb << 20;
 
 	pr_info("vgpu_rs: %s CLEAN chip=0x%x series=%u profile=%u boot0=0x%08x boot42=0x%08x fb=%u MiB (lmr=0x%08x) gfw=0x%08x dbg_fuse=0x%x gsp_fuse=0x%x sec2_fuse=0x%x\n",
@@ -1971,6 +2327,11 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		if (rc)
 			goto out_fw;
 	}
+	if (fw_paths.has_fmc) {
+		rc = request_firmware(&fw_fmc, fw_paths.fmc, &d->pdev->dev);
+		if (rc)
+			goto out_fw;
+	}
 
 	rc = run_verified_core_selftest();
 	if (rc) {
@@ -1979,12 +2340,20 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	}
 
 	if (boot_gsp) {
-		if (!fw_load || !fw_unload) {
-			rc = -EOPNOTSUPP;
-			goto out_fw;
+		if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
+			if (!fw_fmc) {
+				rc = -EOPNOTSUPP;
+				goto out_fw;
+			}
+			rc = run_m3_1_gb202_boot(d, fw_gsp, fw_bl, fw_fmc, fb_bytes);
+		} else {
+			if (!fw_load || !fw_unload) {
+				rc = -EOPNOTSUPP;
+				goto out_fw;
+			}
+			rc = run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
+						fb_bytes);
 		}
-		rc = run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
-					fb_bytes);
 	} else {
 		rc = vgpu_boot_wpr_layout(&d->boot, fb_bytes, fw_bl->size,
 					  fw_gsp->size, &wpr);
@@ -1995,6 +2364,7 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	}
 
 out_fw:
+	release_firmware(fw_fmc);
 	release_firmware(fw_unload);
 	release_firmware(fw_load);
 	release_firmware(fw_bl);

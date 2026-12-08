@@ -178,6 +178,16 @@ pub struct GspElfSections {
 /// Parses an ELF64 RISC-V `gsp-570.144.bin` image and locates `.fwimage` and
 /// `.fwsignature_ga10x`.
 pub fn parse_elf_gsp_sections(elf: &[u8]) -> Result<GspElfSections, HwError> {
+    parse_elf_gsp_sections_for_sig(elf, b".fwsignature_ga10x")
+}
+
+/// Parses an ELF64 RISC-V `gsp-570.144.bin` image and locates `.fwimage` and
+/// the architecture-specific signature section (`sig_section_name`, e.g.
+/// `b".fwsignature_ga10x"` or `b".fwsignature_gb20x"`).
+pub fn parse_elf_gsp_sections_for_sig(
+    elf: &[u8],
+    sig_section_name: &[u8],
+) -> Result<GspElfSections, HwError> {
     if elf.len() < 64 {
         return Err(HwError::BadProtocol);
     }
@@ -243,7 +253,7 @@ pub fn parse_elf_gsp_sections(elf: &[u8]) -> Result<GspElfSections, HwError> {
         };
         if name == b".fwimage" {
             fwimage = Some((sec_off, sec_size));
-        } else if name == b".fwsignature_ga10x" {
+        } else if name == sig_section_name {
             sig = Some((sec_off, sec_size));
         }
     }

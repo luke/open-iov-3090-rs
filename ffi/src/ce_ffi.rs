@@ -9,6 +9,7 @@ use core::mem::{align_of, size_of};
 use core::ptr;
 use core::slice;
 
+use vgpu_core::arch::{VGPU_PROFILE_GA102_RTX3090, profile_from_id};
 use vgpu_core::ce_precopy::{
     ce_plan_phys_vid, is_ce_class, precopy_entries_all_valid, precopy_monotonic_valid,
     precopy_remap_fill_kind,
@@ -18,8 +19,8 @@ use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
     CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
     CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
-    ce_build_completion_pb, ce_build_sem_restore_pb,
-    ce_scan_pb_v1, ce_validate_and_rebuild_gpe_reserved,
+    ce_build_completion_pb, ce_build_completion_pb_slot, ce_build_sem_restore_pb,
+    ce_scan_pb_v1, ce_validate_and_rebuild_gpe_reserved, ce_validate_and_rebuild_gpe_reserved_slot,
 };
 
 use crate::{VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -454,6 +455,7 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
         r.line_cnt = 1;
     }
     st.regs = r;
+    st.profile_id = VGPU_PROFILE_GA102_RTX3090;
     st.is_ce_chan = (is_ce_chan & 1u32) != 0;
     st.is_shadowed = (is_ce_chan & 2u32) != 0;
     st.fence_pending = fence_pending != 0;
@@ -474,6 +476,29 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
         }
     }
     st.fail_reason = CeFailReason::None;
+    VGPU_OK
+}
+
+/// Set the validated GPU profile on an initialized `CeBatchState` (fail-closed on unknown ID).
+///
+/// # Safety
+/// `storage` must be initialized by `vgpu_ce_batch_init_v1`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_batch_set_profile_v1(
+    storage: *mut c_void,
+    profile_id: u32,
+) -> i32 {
+    let st_ptr = storage.cast::<CeBatchState>();
+    if st_ptr.is_null() || !st_ptr.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    if profile_from_id(profile_id).is_none() {
+        return VGPU_ERR_DENIED;
+    }
+    // SAFETY: `st_ptr` is non-null, aligned, and caller-initialized.
+    unsafe {
+        (*st_ptr).profile_id = profile_id;
+    }
     VGPU_OK
 }
 
@@ -1009,6 +1034,47 @@ pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
     VGPU_OK
 }
 
+/// Slot-aware reservation-bound GPFIFO entry rebuild (`slot < 256` inside `SHADOW_VA_HOLE`).
+///
+/// # Safety
+/// `storage` must point to an initialized `CeShadowRing` and `out_gpe0`/`out_gpe1` must be valid,
+/// aligned writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_slot_v1(
+    storage: *const c_void,
+    res_id: u64,
+    slot: u32,
+    guest_gpe0: u32,
+    guest_gpe1: u32,
+    rel_off_dw: u32,
+    host_dw: u32,
+    out_gpe0: *mut u32,
+    out_gpe1: *mut u32,
+) -> i32 {
+    let ptr = storage.cast::<CeShadowRing>();
+    if ptr.is_null()
+        || !ptr.is_aligned()
+        || out_gpe0.is_null()
+        || !out_gpe0.is_aligned()
+        || out_gpe1.is_null()
+        || !out_gpe1.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `storage` points to an initialized `CeShadowRing`.
+    let ring = unsafe { &*ptr };
+    let Some((g0, g1)) = ce_validate_and_rebuild_gpe_reserved_slot(
+        ring, res_id, slot, guest_gpe0, guest_gpe1, rel_off_dw, host_dw,
+    ) else {
+        return VGPU_ERR_DENIED;
+    };
+    // SAFETY: `out_gpe0` validated non-null and aligned.
+    unsafe { ptr::write(out_gpe0, g0) };
+    // SAFETY: `out_gpe1` validated non-null and aligned.
+    unsafe { ptr::write(out_gpe1, g1) };
+    VGPU_OK
+}
+
 /// Emit the 9-dword host-generated `NVC56F` completion trailer (`SYS_MEMBAR` +
 /// 64-bit WFI semaphore release to canonical `SHADOW_COMP_VA`) into `out_pb`.
 /// `SEM_EXECUTE` is strictly the final word with zero trailing commands so
@@ -1037,6 +1103,42 @@ pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
     // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
     let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
     let Some(n) = ce_build_completion_pb(buf, submit_seq) else {
+        return VGPU_ERR_DENIED;
+    };
+    let Ok(n_u32) = u32::try_from(n) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_written_dw` validated non-null and aligned.
+    unsafe { ptr::write(out_written_dw, n_u32) };
+    VGPU_OK
+}
+
+/// Slot-aware 9-dword host completion trailer (`slot < 256` inside `SHADOW_VA_HOLE`).
+///
+/// # Safety
+/// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_slot_v1(
+    out_pb: *mut u32,
+    out_cap_dw: u32,
+    submit_seq: u64,
+    slot: u32,
+    out_written_dw: *mut u32,
+) -> i32 {
+    let Ok(cap) = usize::try_from(out_cap_dw) else {
+        return VGPU_ERR_INVAL;
+    };
+    if out_pb.is_null()
+        || !out_pb.is_aligned()
+        || out_written_dw.is_null()
+        || !out_written_dw.is_aligned()
+        || cap < CE_COMPLETION_PB_DW
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
+    let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
+    let Some(n) = ce_build_completion_pb_slot(buf, submit_seq, slot) else {
         return VGPU_ERR_DENIED;
     };
     let Ok(n_u32) = u32::try_from(n) else {

@@ -6,6 +6,7 @@
 use core::mem::{align_of, size_of};
 use core::ptr;
 
+use vgpu_core::arch::{SupportedProfile, profile_from_id};
 use vgpu_core::handles::{HandleMap, MapError, TokenMap};
 use vgpu_core::types::{Generation, OwnerKey, VmId};
 use vgpu_hw::guest_boot::{GuestBar0Model, GuestBootState, GuestTrapAction};
@@ -54,6 +55,8 @@ pub const VGPU_TRAP_BOOTER_LOADED: u32 = 4;
 pub const VGPU_TRAP_BOOTER_UNLOADED: u32 = 5;
 /// Guest kicked GSP command queue head (`arg_u32 = head`).
 pub const VGPU_TRAP_GSP_QUEUE_KICK: u32 = 6;
+/// Blackwell GB202 guest sent FSP COT (`arg_u64 = fmc_boot_params_gpa`).
+pub const VGPU_TRAP_GB202_COT_BOOT: u32 = 7;
 
 /// C ABI representation of [`GuestTrapAction`].
 #[repr(C)]
@@ -104,6 +107,13 @@ impl VgpuGuestTrapAction {
                 kind: VGPU_TRAP_GSP_QUEUE_KICK,
                 arg_u32: head,
                 arg_u64: 0,
+            },
+            GuestTrapAction::Gb202CotBoot {
+                fmc_boot_params_gpa,
+            } => Self {
+                kind: VGPU_TRAP_GB202_COT_BOOT,
+                arg_u32: 0,
+                arg_u64: fmc_boot_params_gpa,
             },
         }
     }
@@ -166,6 +176,53 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init(storage: *mut VgpuGuestBar0, fb_by
     unsafe {
         ptr::write(storage, val);
     }
+    VGPU_OK
+}
+
+/// Initializes a caller-allocated [`VgpuGuestBar0`] for a VM with `fb_bytes` VRAM
+/// using the validated `profile_id` (`VGPU_PROFILE_GA102_RTX3090` or `VGPU_PROFILE_GB202_RTX5090`).
+///
+/// # Safety
+/// `storage` must point to at least [`vgpu_guest_bar0_storage_size`] aligned writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_bar0_init_profile(
+    storage: *mut VgpuGuestBar0,
+    fb_bytes: u64,
+    profile_id: u32,
+) -> i32 {
+    if storage.is_null() || !storage.is_aligned() || fb_bytes == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    let model = match profile_from_id(profile_id) {
+        Some(SupportedProfile::Ga102Rtx3090) => GuestBar0Model::new(fb_bytes),
+        Some(SupportedProfile::Gb202Rtx5090) => GuestBar0Model::new_gb202(fb_bytes),
+        None => return VGPU_ERR_INVAL,
+    };
+    let val = VgpuGuestBar0 {
+        magic: VGPU_GUEST_BAR0_MAGIC,
+        model,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable aligned storage for `VgpuGuestBar0`.
+    unsafe {
+        ptr::write(storage, val);
+    }
+    VGPU_OK
+}
+
+/// Mark Blackwell GB202 guest GSP halted & WPR2 down after guest unload RPC.
+///
+/// # Safety
+/// `g` must be initialized by [`vgpu_guest_bar0_init`] or [`vgpu_guest_bar0_init_profile`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_bar0_mark_gb202_halted(g: *mut VgpuGuestBar0) -> i32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `bar0_mut` validates null, alignment, and magic.
+    let s = match unsafe { bar0_mut(g) } {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    s.model.mark_gb202_halted();
     VGPU_OK
 }
 

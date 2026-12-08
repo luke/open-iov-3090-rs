@@ -13,6 +13,7 @@ pub mod backends;
 pub mod chip;
 pub mod fw;
 pub mod ga102;
+pub mod gb202;
 pub mod gtrace;
 pub mod guest_boot;
 pub mod host_boot;

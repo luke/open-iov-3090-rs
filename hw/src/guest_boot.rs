@@ -16,9 +16,20 @@
 //!   GSP RISC-V engine reset and keeping WPR2 active during `Unloading` until
 //!   the SEC2 Booter Unload kick.
 
+use core::cell::Cell;
+
 use vgpu_core::types::WIN_2M;
 
-use crate::chip::{GA102_GUEST_IDENTITY, GuestIdentityProfile};
+use crate::chip::{GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GuestIdentityProfile};
+use crate::gb202::{
+    GB202_FSP_BOOT_COMPLETE_OK, MCTP_HDR_SINGLE_PACKET, MCTP_MSG_TYPE_VENDOR_PCI,
+    MCTP_VENDOR_ID_NV, NVDM_TYPE_COT, NVDM_TYPE_FSP_RESPONSE, PGC6_SCI_SYS_TIMER_OFFSET_0_TRIGGER,
+    REG_GB202_BAR0_WINDOW, REG_GB202_THERM_I2CS_SCRATCH, REG_PBUS_FRTS_INSECURE_CFG,
+    REG_PBUS_FRTS_INSECURE_HI, REG_PBUS_FRTS_INSECURE_LO, REG_PFSP_EMEMC_0, REG_PFSP_EMEMD_0,
+    REG_PFSP_MSGQ_HEAD_0, REG_PFSP_MSGQ_TAIL_0, REG_PFSP_QUEUE_HEAD_0, REG_PFSP_QUEUE_TAIL_0,
+    REG_PGC6_SCI_SEC_TIMER_TIME_0, REG_PGC6_SCI_SEC_TIMER_TIME_1,
+    REG_PGC6_SCI_SYS_TIMER_OFFSET_0, REG_PGC6_SCI_SYS_TIMER_OFFSET_1, RISCV_CPUCTL_HALTED_BIT,
+};
 
 /// `NV_PMC_BOOT_0` register offset.
 pub const REG_PMC_BOOT_0: u32 = 0x0000_0000;
@@ -107,6 +118,11 @@ pub const REG_WPR2_ADDR_LO: u32 = 0x001f_a824;
 /// `NV_PFB_PRI_MMU_WPR2_ADDR_HI`.
 pub const REG_WPR2_ADDR_HI: u32 = 0x001f_a828;
 
+/// GB202 `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_LO` (virtualized zero so host PA is never exposed).
+pub const REG_GB202_FBHUB_PCIE_FLUSH_LO: u32 = 0x008a_1d58;
+/// GB202 `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI` (virtualized zero so host PA is never exposed).
+pub const REG_GB202_FBHUB_PCIE_FLUSH_HI: u32 = 0x008a_1d5c;
+
 /// Usermode channel doorbell (`0x810090`).
 pub const REG_USERMODE_DOORBELL: u32 = 0x0081_0090;
 
@@ -165,6 +181,15 @@ pub const REG_MMU_INVALIDATE_UPPER_PDB: u32 = 0x00b8_30a4;
 pub const REG_MMU_INVALIDATE: u32 = 0x00b8_30b0;
 /// GA10x `MMU_ACCESS_CNTR_SIZE`.
 pub const REG_MMU_ACCESS_CNTR_SIZE: u32 = 0x00b8_3110;
+
+/// Hopper/Blackwell `NV_VIRTUAL_FUNCTION_PRIV_BUS_BAR1_BLOCK_LOW_ADDR`.
+pub const REG_VF_BAR1_BLOCK_LO: u32 = 0x00b8_0f60;
+/// Hopper/Blackwell `NV_VIRTUAL_FUNCTION_PRIV_BUS_BAR1_BLOCK_HIGH_ADDR`.
+pub const REG_VF_BAR1_BLOCK_HI: u32 = 0x00b8_0f64;
+/// Hopper/Blackwell `NV_VIRTUAL_FUNCTION_PRIV_BUS_BAR2_BLOCK_LOW_ADDR`.
+pub const REG_VF_BAR2_BLOCK_LO: u32 = 0x00b8_0f70;
+/// Hopper/Blackwell `NV_VIRTUAL_FUNCTION_PRIV_BUS_BAR2_BLOCK_HIGH_ADDR`.
+pub const REG_VF_BAR2_BLOCK_HI: u32 = 0x00b8_0f74;
 
 /// GA10x VF channel doorbell (`0xBB0090`).
 pub const REG_VF_DOORBELL: u32 = 0x00bb_0090;
@@ -251,6 +276,13 @@ pub enum GuestTrapAction {
         /// Queue head index written by the guest.
         head: u32,
     },
+    /// Blackwell GB202 guest sent FSP Chain-of-Trust (`NVDM_TYPE_COT`, `0x14`);
+    /// host should read guest `GSP_FMC_BOOT_PARAMS` at `fmc_boot_params_gpa` to
+    /// locate `wpr_meta` and `libos_args` and start the GSP RPC proxy.
+    Gb202CotBoot {
+        /// 64-bit guest physical address of `GSP_FMC_BOOT_PARAMS`.
+        fmc_boot_params_gpa: u64,
+    },
 }
 
 /// Emulated GA102 BAR0 register model and GSP boot FSM for a single guest VM.
@@ -292,6 +324,26 @@ pub struct GuestBar0Model {
     mmu_invalidate_pdb: u32,
     mmu_invalidate_upper_pdb: u32,
     mmu_invalidate_val: u32,
+
+    // Blackwell GB202 virtual FSP EMEM ch0 & Hopper/Blackwell BAR0 state
+    fsp_emem_off: Cell<u32>,
+    fsp_emem_aincw: bool,
+    fsp_emem_aincr: bool,
+    fsp_queue_head: u32,
+    fsp_queue_tail: u32,
+    fsp_msgq_head: u32,
+    fsp_msgq_tail: u32,
+    fsp_emem_tx: [u32; 256],
+    fsp_emem_rx: [u32; 8],
+    frts_insecure_lo: u32,
+    frts_insecure_hi: u32,
+    frts_insecure_cfg: u32,
+    sci_timer_off_0: u32,
+    sci_timer_off_1: u32,
+    vf_bar1_block_lo: u32,
+    vf_bar1_block_hi: u32,
+    vf_bar2_block_lo: u32,
+    vf_bar2_block_hi: u32,
 }
 
 impl GuestBar0Model {
@@ -299,6 +351,12 @@ impl GuestBar0Model {
     #[must_use]
     pub fn new(fb_bytes: u64) -> Self {
         Self::new_with_identity(fb_bytes, GA102_GUEST_IDENTITY)
+    }
+
+    /// Create a new GB202 RTX 5090 BAR0 model seeded for a guest with `fb_bytes` of VRAM.
+    #[must_use]
+    pub fn new_gb202(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, GB202_GUEST_IDENTITY)
     }
 
     /// Create a new BAR0 model with an explicit guest-visible identity profile
@@ -345,6 +403,25 @@ impl GuestBar0Model {
             mmu_invalidate_pdb: 0,
             mmu_invalidate_upper_pdb: 0,
             mmu_invalidate_val: 0,
+
+            fsp_emem_off: Cell::new(0),
+            fsp_emem_aincw: false,
+            fsp_emem_aincr: false,
+            fsp_queue_head: 0,
+            fsp_queue_tail: 0,
+            fsp_msgq_head: 0,
+            fsp_msgq_tail: 0,
+            fsp_emem_tx: [0; 256],
+            fsp_emem_rx: [0; 8],
+            frts_insecure_lo: 0,
+            frts_insecure_hi: 0,
+            frts_insecure_cfg: 0,
+            sci_timer_off_0: 0,
+            sci_timer_off_1: 0,
+            vf_bar1_block_lo: 0,
+            vf_bar1_block_hi: 0,
+            vf_bar2_block_lo: 0,
+            vf_bar2_block_hi: 0,
         }
     }
 
@@ -384,6 +461,16 @@ impl GuestBar0Model {
         if self.state == GuestBootState::BooterDone {
             self.state = GuestBootState::QueueReady;
         }
+    }
+
+    /// Mark Blackwell GB202 guest GSP cleanly halted & WPR2 torn down after
+    /// `UNLOADING_GUEST_DRIVER` (`fn 47`), so guest unload polling sees
+    /// `RISCV_CPUCTL_HALTED` (bit 4) and `WPR2_ADDR_HI == 0`.
+    pub fn mark_gb202_halted(&mut self) {
+        self.wpr2_lo = 0;
+        self.wpr2_hi = 0;
+        self.gsp_riscv_cpuctl = RISCV_CPUCTL_HALTED_BIT;
+        self.state = GuestBootState::Idle;
     }
 
     /// Raise a GSP event / reply interrupt (vector 155) for the guest.
@@ -426,14 +513,51 @@ impl GuestBar0Model {
         }
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
-            REG_PMC_BOOT_1 => Some(0),
+            REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
             REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
-            REG_PBUS_BAR0_WINDOW => Some(self.bar0_window),
+            REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
 
-            REG_PTIMER_TIME_0 => Some(lo32(now_ns)),
-            REG_PTIMER_TIME_1 => Some(hi32(now_ns)),
+            REG_PTIMER_TIME_0 | REG_PGC6_SCI_SEC_TIMER_TIME_0 => Some(lo32(now_ns)),
+            REG_PTIMER_TIME_1 | REG_PGC6_SCI_SEC_TIMER_TIME_1 => Some(hi32(now_ns)),
             REG_PTIMER_PLM => Some(0x10),
+            REG_PGC6_SCI_SYS_TIMER_OFFSET_0 => Some(self.sci_timer_off_0),
+            REG_PGC6_SCI_SYS_TIMER_OFFSET_1 => Some(self.sci_timer_off_1),
+
+            REG_PBUS_FRTS_INSECURE_LO => Some(self.frts_insecure_lo),
+            REG_PBUS_FRTS_INSECURE_HI => Some(self.frts_insecure_hi),
+            REG_PBUS_FRTS_INSECURE_CFG => Some(self.frts_insecure_cfg),
+            REG_GB202_THERM_I2CS_SCRATCH => Some(GB202_FSP_BOOT_COMPLETE_OK),
+
+            REG_PFSP_EMEMC_0 => {
+                let off = self.fsp_emem_off.get();
+                let mut reg = ((off & 0x3f) << 2) | (((off >> 6) & 0xff) << 8);
+                if self.fsp_emem_aincw {
+                    reg |= 1u32 << 24;
+                }
+                if self.fsp_emem_aincr {
+                    reg |= 1u32 << 25;
+                }
+                Some(reg)
+            }
+            REG_PFSP_EMEMD_0 => {
+                let off = self.fsp_emem_off.get();
+                let idx = usize::try_from(off).unwrap_or(self.fsp_emem_rx.len());
+                let val = self.fsp_emem_rx.get(idx).copied().unwrap_or(0);
+                if self.fsp_emem_aincr {
+                    self.fsp_emem_off.set(off.wrapping_add(1) & 0x3fff);
+                }
+                Some(val)
+            }
+            REG_PFSP_QUEUE_HEAD_0 => Some(self.fsp_queue_head),
+            REG_PFSP_QUEUE_TAIL_0 => Some(self.fsp_queue_tail),
+            REG_PFSP_MSGQ_HEAD_0 => Some(self.fsp_msgq_head),
+            REG_PFSP_MSGQ_TAIL_0 => Some(self.fsp_msgq_tail),
+
+            REG_VF_BAR1_BLOCK_LO => Some(self.vf_bar1_block_lo),
+            REG_VF_BAR1_BLOCK_HI => Some(self.vf_bar1_block_hi),
+            REG_VF_BAR2_BLOCK_LO => Some(self.vf_bar2_block_lo),
+            REG_VF_BAR2_BLOCK_HI => Some(self.vf_bar2_block_hi),
 
             REG_PCIE_LINK_CAP => Some(0x103),
             REG_PCIE_LINK_CTRL => Some(0x0103_0000),
@@ -487,13 +611,82 @@ impl GuestBar0Model {
     /// Write a 32-bit BAR0 register at byte offset `off`, returning any host
     /// trap side effect produced by the write.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn mmio_write32(&mut self, off: u32, val: u32) -> GuestTrapAction {
         if let Some(action) = self.write_cpu_intr(off, val) {
             return action;
         }
         match off {
-            REG_PBUS_BAR0_WINDOW => {
+            REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => {
                 self.bar0_window = val;
+                GuestTrapAction::None
+            }
+            REG_PGC6_SCI_SYS_TIMER_OFFSET_0 => {
+                self.sci_timer_off_0 = val & !PGC6_SCI_SYS_TIMER_OFFSET_0_TRIGGER;
+                GuestTrapAction::None
+            }
+            REG_PGC6_SCI_SYS_TIMER_OFFSET_1 => {
+                self.sci_timer_off_1 = val;
+                GuestTrapAction::None
+            }
+            REG_PBUS_FRTS_INSECURE_LO => {
+                self.frts_insecure_lo = val;
+                GuestTrapAction::None
+            }
+            REG_PBUS_FRTS_INSECURE_HI => {
+                self.frts_insecure_hi = val;
+                GuestTrapAction::None
+            }
+            REG_PBUS_FRTS_INSECURE_CFG => {
+                self.frts_insecure_cfg = val;
+                GuestTrapAction::None
+            }
+            REG_VF_BAR1_BLOCK_LO => {
+                self.vf_bar1_block_lo = val & !3u32;
+                GuestTrapAction::None
+            }
+            REG_VF_BAR1_BLOCK_HI => {
+                self.vf_bar1_block_hi = val;
+                GuestTrapAction::None
+            }
+            REG_VF_BAR2_BLOCK_LO => {
+                self.vf_bar2_block_lo = val & !3u32;
+                GuestTrapAction::None
+            }
+            REG_VF_BAR2_BLOCK_HI => {
+                self.vf_bar2_block_hi = val;
+                GuestTrapAction::None
+            }
+            REG_PFSP_EMEMC_0 => {
+                let off = ((val >> 2) & 0x3f) | (((val >> 8) & 0xff) << 6);
+                self.fsp_emem_off.set(off);
+                self.fsp_emem_aincw = (val & (1u32 << 24)) != 0;
+                self.fsp_emem_aincr = (val & (1u32 << 25)) != 0;
+                GuestTrapAction::None
+            }
+            REG_PFSP_EMEMD_0 => {
+                let off = self.fsp_emem_off.get();
+                if let Ok(idx) = usize::try_from(off)
+                    && let Some(slot) = self.fsp_emem_tx.get_mut(idx)
+                {
+                    *slot = val;
+                }
+                if self.fsp_emem_aincw {
+                    self.fsp_emem_off.set(off.wrapping_add(1) & 0x3fff);
+                }
+                GuestTrapAction::None
+            }
+            REG_PFSP_QUEUE_TAIL_0 => {
+                self.fsp_queue_tail = val;
+                GuestTrapAction::None
+            }
+            REG_PFSP_QUEUE_HEAD_0 => self.handle_fsp_queue_head_write(val),
+            REG_PFSP_MSGQ_HEAD_0 => {
+                self.fsp_msgq_head = val;
+                GuestTrapAction::None
+            }
+            REG_PFSP_MSGQ_TAIL_0 => {
+                self.fsp_msgq_tail = val;
                 GuestTrapAction::None
             }
             REG_USERMODE_DOORBELL | REG_VF_DOORBELL => GuestTrapAction::Doorbell { token: val },
@@ -574,6 +767,44 @@ impl GuestBar0Model {
 
             _ => GuestTrapAction::None,
         }
+    }
+
+    fn handle_fsp_queue_head_write(&mut self, val: u32) -> GuestTrapAction {
+        self.fsp_queue_head = val;
+        // Guest writes TAIL=last_off then HEAD=0 to submit a single-packet FSP command.
+        if self.fsp_queue_tail < val || self.fsp_emem_tx[0] == 0 {
+            return GuestTrapAction::None;
+        }
+        // Immediately mark command queue consumed (HEAD == TAIL) and emit 20-byte FSP_OK response.
+        self.fsp_queue_tail = val;
+        let req_nvdm = (self.fsp_emem_tx[1] >> 24) & 0xff;
+        self.fsp_emem_tx[0] = 0;
+        self.fsp_emem_rx = [0; 8];
+        self.fsp_emem_rx[0] = MCTP_HDR_SINGLE_PACKET;
+        self.fsp_emem_rx[1] = (u32::from(NVDM_TYPE_FSP_RESPONSE) << 24)
+            | (u32::from(MCTP_VENDOR_ID_NV) << 8)
+            | u32::from(MCTP_MSG_TYPE_VENDOR_PCI);
+        self.fsp_emem_rx[2] = 0; // taskId
+        self.fsp_emem_rx[3] = req_nvdm; // commandNvdmType
+        self.fsp_emem_rx[4] = 0; // errorCode = FSP_OK
+        self.fsp_msgq_head = 0;
+        self.fsp_msgq_tail = 16; // 5 dwords = 20 bytes -> last dword offset = 16
+
+        if req_nvdm == NVDM_TYPE_COT {
+            // NVDM_PAYLOAD_COT starts at byte 8 (emem[2]); boot_args_gpa is at +0x354 -> emem[215..216].
+            let fmc_boot_params_gpa = join_u64(self.fsp_emem_tx[216], self.fsp_emem_tx[215]);
+            let (lo, hi) = compute_wpr2_bounds(self.fb_bytes);
+            self.wpr2_lo = lo;
+            self.wpr2_hi = hi;
+            self.gsp_mailbox0 = 0;
+            self.gsp_mailbox1 = 0;
+            self.gsp_riscv_cpuctl = GA10X_RISCV_ACTIVE_BIT;
+            self.state = GuestBootState::BooterDone;
+            return GuestTrapAction::Gb202CotBoot {
+                fmc_boot_params_gpa,
+            };
+        }
+        GuestTrapAction::None
     }
 
     fn handle_gsp_cpuctl_write(&mut self, val: u32) -> GuestTrapAction {
@@ -790,4 +1021,88 @@ const fn hi32(v: u64) -> u32 {
 
 fn join_u64(hi: u32, lo: u32) -> u64 {
     u64::from(hi).wrapping_shl(32) | u64::from(lo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gb202::{
+        GB202_FMC_HASH_SIZE, GB202_FMC_PUBKEY_SIZE, GB202_FMC_SIG_SIZE, fsp_boot_gsp_fmc,
+    };
+    use crate::traits::{Clock, Mmio};
+
+    struct Bar0MockMmio {
+        model: GuestBar0Model,
+        cot_gpa: Option<u64>,
+    }
+
+    impl Mmio for Bar0MockMmio {
+        fn read32(&self, off: u32) -> u32 {
+            self.model.mmio_read32(off, 123_456_789)
+        }
+        fn write32(&mut self, off: u32, val: u32) {
+            if let GuestTrapAction::Gb202CotBoot {
+                fmc_boot_params_gpa,
+            } = self.model.mmio_write32(off, val)
+            {
+                self.cot_gpa = Some(fmc_boot_params_gpa);
+            }
+        }
+    }
+
+    struct DummyClk(u64);
+    impl Clock for DummyClk {
+        fn mono_us(&self) -> u64 {
+            self.0
+        }
+        fn delay_us(&mut self, us: u64) {
+            self.0 = self.0.saturating_add(us);
+        }
+        fn wall_time_ns(&self) -> u64 {
+            self.0.saturating_mul(1_000)
+        }
+    }
+
+    #[test]
+    fn gb202_virtual_fsp_emem_handles_full_cot_boot_and_teardown() {
+        let mut mmio = Bar0MockMmio {
+            model: GuestBar0Model::new_gb202(4u64 << 30),
+            cot_gpa: None,
+        };
+        let mut clk = DummyClk(0);
+        let boot_args_gpa = 0x0000_0001_2345_6000u64;
+        let hash = [0x11u8; GB202_FMC_HASH_SIZE];
+        let pubkey = [0x22u8; GB202_FMC_PUBKEY_SIZE];
+        let sig = [0x33u8; GB202_FMC_SIG_SIZE];
+
+        assert!(fsp_boot_gsp_fmc(
+            &mut mmio,
+            &mut clk,
+            0x0000_0001_0000_0000,
+            0x0000_0001_0020_0000,
+            0x0010_0000,
+            boot_args_gpa,
+            0x2000_0000,
+            &hash,
+            &pubkey,
+            &sig,
+        )
+        .is_ok());
+
+        assert_eq!(mmio.cot_gpa, Some(boot_args_gpa));
+        assert_eq!(mmio.model.state(), GuestBootState::BooterDone);
+        assert_ne!(mmio.model.mmio_read32(REG_WPR2_ADDR_HI, 0), 0);
+        assert_ne!(
+            mmio.model.mmio_read32(REG_GSP_RISCV_CPUCTL, 0) & GA10X_RISCV_ACTIVE_BIT,
+            0
+        );
+
+        mmio.model.mark_gb202_halted();
+        assert_eq!(mmio.model.state(), GuestBootState::Idle);
+        assert_eq!(mmio.model.mmio_read32(REG_WPR2_ADDR_HI, 0), 0);
+        assert_ne!(
+            mmio.model.mmio_read32(REG_GSP_RISCV_CPUCTL, 0) & RISCV_CPUCTL_HALTED_BIT,
+            0
+        );
+    }
 }

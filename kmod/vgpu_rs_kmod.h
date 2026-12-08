@@ -87,9 +87,16 @@ struct vgpu_rs_dev {
 	struct dma_chunk libos_args;
 	struct dma_chunk gsp_args;
 	struct dma_chunk fmc;
+	struct dma_chunk fmc_image;
+	struct dma_chunk fmc_boot_params;
+	struct dma_chunk frts_sysmem;
 	struct dma_chunk signature;
 	struct dma_chunk login;
+	struct dma_chunk logintr;
 	struct dma_chunk logrm;
+	struct dma_chunk logmnoc;
+	struct dma_chunk logkrnl;
+	struct dma_chunk notify_op_surf;
 	struct dma_chunk queue;
 	struct radix3_buf radix3;
 

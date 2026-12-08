@@ -27,23 +27,33 @@ use vgpu_core::gmmu_ga102::{
     encode_vram_pde4k, fnv1a_u64s, ga102_va_indices, overlaps_any_inst, translate_bar1_vid_leaf,
     translate_vas_vid_leaf,
 };
+use vgpu_core::gmmu_v3::{
+    V3_CANONICAL_SPARSE_PDE, V3_CANONICAL_SPARSE_PTE, V3_SYS_ADDR_MASK, V3LeafTarget,
+    V3Pd0BigEntry, V3PdeTarget, decode_v3_leaf, decode_v3_pd0_big, decode_v3_pde,
+    v3_build_sys_leaf_sanitized, v3_encode_sys_pde_big, v3_encode_sys_pde4k,
+    v3_encode_vram_pde_big, v3_encode_vram_pde4k, v3_pte_ap, v3_pte_is_sparse,
+    v3_synth_4k_from_large, v3_translate_bar1_vid_leaf, v3_translate_vas_vid_leaf, v3_va_indices,
+};
 use vgpu_core::leaf::build_sys_leaf_sanitized;
 use vgpu_core::types::{PAGE_4K, PAGE_64K, VramSlice, WIN_2M};
 
 // ---------------------------------------------------------------------------
-// 1. GA102 5-level GMMU V2 Walker (replaces mdev_gmmu_v2_walk & mark_va_path)
+// 1. GA102 5-level GMMU V2 & GB202 6-level GMMU V3 Walkers
 // ---------------------------------------------------------------------------
 
-/// Maximum number of VID PT page addresses recorded along a single 5-level walk.
-pub const MAX_WALK_VID_PTS: usize = 6;
+/// Maximum number of VID PT page addresses recorded along a single 5- or 6-level walk
+/// (6-level `dirty_path_only` visits PD4 + PD3 + PD2 + PD1 + PD0 + PT_BIG + PT_SMALL = 7).
+pub const MAX_WALK_VID_PTS: usize = 8;
 
-/// Root specification for a GA102 GMMU walk.
+/// Root specification for a GMMU walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalkRoot {
-    /// Single pre-fetched PD3 entry (BAR1 / BAR2 aperture or cached channel PD3E).
+    /// Single pre-fetched PD3 entry (GA102 BAR1 / BAR2 aperture or cached channel PD3E).
     SinglePd3e { pd3e: u64 },
-    /// Full 5-level walk starting from channel PDB (`inst+0x200`).
+    /// Full 5-level (GA102) or 6-level (GB202) walk starting from channel PDB (`inst+0x200`).
     ChanPdb { pdb_pa: u64, pdb_sys: bool },
+    /// Single pre-fetched PD4 entry (GB202 GMMU V3 BAR1 / BAR2 aperture root).
+    SinglePd4e { pd4e: u64 },
 }
 
 /// Output of [`gmmu_walk_v1`].
@@ -55,6 +65,8 @@ pub struct WalkResult {
     pub pa_pg: u64,
     /// True if resolved leaf targets guest SYSMEM (`SYS_COH`/`SYS_NCOH`).
     pub is_sys: bool,
+    /// True if resolved V3 SYS leaf uses `NV_MMU_PTE_KIND_SMSKED_MESSAGE` (`0x0f`, Hopper/Blackwell `pBar1VF` doorbell page).
+    pub is_msg_kind: bool,
     /// True iff every traversed page-table level (including leaf PT) was VID_MEM.
     pub all_pt_vid: bool,
     /// Guest VID page-table 4 KiB page addresses visited during this walk.
@@ -70,6 +82,7 @@ impl WalkResult {
             found: false,
             pa_pg: 0,
             is_sys: false,
+            is_msg_kind: false,
             all_pt_vid: false,
             vid_pt_pages: [0; MAX_WALK_VID_PTS],
             vid_pt_cnt: 0,
@@ -163,6 +176,7 @@ pub fn gmmu_walk_v1<R: GuestMemReader>(
             }
             e
         },
+        WalkRoot::SinglePd4e { .. } => return res,
     };
 
     // PD3 -> PD2
@@ -842,8 +856,9 @@ pub trait VasMirrorOps {
     fn cond_resched(&mut self);
 }
 
-/// Caller-owned per-VM heap scratch buffers for VAS mirroring (~16.5 KiB, zero stack).
+/// Caller-owned per-VM heap scratch buffers for VAS mirroring (~20.5 KiB, zero stack).
 pub struct VasMirrorScratch {
+    pub g_pd3: [u64; 512],
     pub g_pd2: [u64; 512],
     pub g_pd1: [u64; 512],
     pub g_pd0: [u64; 512],
@@ -1530,6 +1545,1383 @@ pub fn vas_mirror_pd3_v1<O: VasMirrorOps>(
     res
 }
 
+// ---------------------------------------------------------------------------
+// 4. GB202 6-Level 57-bit GMMU V3 Walker, BAR1 Mirror, & Channel VAS Mirror
+// ---------------------------------------------------------------------------
+
+/// Walk a GB202 6-level 57-bit GMMU V3 page table (`PD4[1b] -> PD3[9b] -> PD2[9b]
+/// -> PD1[9b] -> PD0[8b] -> PT_BIG[5b] | PT_SMALL[9b]`) using Verus-proved
+/// `v3_va_indices`, `decode_v3_pde`, and `decode_v3_leaf`.
+pub fn gmmu_walk_v3<R: GuestMemReader>(
+    rdr: &mut R,
+    root: WalkRoot,
+    va: u64,
+    dirty_path_only: bool,
+) -> WalkResult {
+    let mut res = WalkResult::empty();
+    let idx = v3_va_indices(va);
+
+    let pd4e = match root {
+        WalkRoot::SinglePd4e { pd4e } => {
+            if pd4e == 0 || (va >> 56) != 0 {
+                return res;
+            }
+            pd4e
+        },
+        WalkRoot::SinglePd3e { .. } => return res,
+        WalkRoot::ChanPdb { pdb_pa, pdb_sys } => {
+            if pdb_pa == 0 || (va >> 57) != 0 {
+                return res;
+            }
+            if !pdb_sys {
+                res.note_vid_pt(pdb_pa);
+            }
+            let off = u64::from(idx.pd4).wrapping_mul(8);
+            let Some(addr) = pdb_pa.checked_add(off) else {
+                return res;
+            };
+            let Some(e) = read_u64(rdr, addr, pdb_sys) else {
+                return res;
+            };
+            if e == 0 {
+                return res;
+            }
+            e
+        },
+    };
+
+    // PD4 -> PD3
+    let (pd3_pa, pd3_sys) = match decode_v3_pde(pd4e, false) {
+        V3PdeTarget::Vid(pa) => {
+            res.note_vid_pt(pa);
+            (pa, false)
+        },
+        V3PdeTarget::Sys(pa) => (pa, true),
+        V3PdeTarget::Invalid | V3PdeTarget::Sparse => return res,
+    };
+
+    // PD3 -> PD2
+    let Some(pd3_ent_pa) = pd3_pa.checked_add(u64::from(idx.pd3).wrapping_mul(8)) else {
+        return res;
+    };
+    let Some(e3) = read_u64(rdr, pd3_ent_pa, pd3_sys) else {
+        return res;
+    };
+    let (pd2_pa, pd2_sys) = match decode_v3_pde(e3, false) {
+        V3PdeTarget::Vid(pa) => {
+            res.note_vid_pt(pa);
+            (pa, false)
+        },
+        V3PdeTarget::Sys(pa) => (pa, true),
+        V3PdeTarget::Invalid | V3PdeTarget::Sparse => return res,
+    };
+
+    // PD2 -> PD1
+    let Some(pd2_ent_pa) = pd2_pa.checked_add(u64::from(idx.pd2).wrapping_mul(8)) else {
+        return res;
+    };
+    let Some(e2) = read_u64(rdr, pd2_ent_pa, pd2_sys) else {
+        return res;
+    };
+    let (pd1_pa, pd1_sys) = match decode_v3_pde(e2, false) {
+        V3PdeTarget::Vid(pa) => {
+            res.note_vid_pt(pa);
+            (pa, false)
+        },
+        V3PdeTarget::Sys(pa) => (pa, true),
+        V3PdeTarget::Invalid | V3PdeTarget::Sparse => return res,
+    };
+
+    // PD1 -> PD0
+    let Some(pd1_ent_pa) = pd1_pa.checked_add(u64::from(idx.pd1).wrapping_mul(8)) else {
+        return res;
+    };
+    let Some(e1) = read_u64(rdr, pd1_ent_pa, pd1_sys) else {
+        return res;
+    };
+    let (pd0_pa, pd0_sys) = match decode_v3_pde(e1, false) {
+        V3PdeTarget::Vid(pa) => {
+            res.note_vid_pt(pa);
+            (pa, false)
+        },
+        V3PdeTarget::Sys(pa) => (pa, true),
+        V3PdeTarget::Invalid | V3PdeTarget::Sparse => return res,
+    };
+
+    // PD0 dual PDE (8-bit index < 256, 16 B stride)
+    let Some(pd0_ent_pa) = pd0_pa.checked_add(u64::from(idx.pd0).wrapping_mul(16)) else {
+        return res;
+    };
+    let Some((big, small)) = read_u64_pair(rdr, pd0_ent_pa, pd0_sys) else {
+        return res;
+    };
+
+    if dirty_path_only {
+        if let V3PdeTarget::Vid(b_pa) = decode_v3_pde(big, true) {
+            res.note_vid_pt(b_pa);
+        }
+        if let V3PdeTarget::Vid(s_pa) = decode_v3_pde(small, false) {
+            res.note_vid_pt(s_pa);
+        }
+        return res;
+    }
+
+    let mut upper_all_vid = !pd3_sys && !pd2_sys && !pd1_sys && !pd0_sys;
+    let va_pg = va & !0xfffu64;
+
+    // 1. 4 KiB PT_SMALL takes precedence
+    match decode_v3_pde(small, false) {
+        V3PdeTarget::Vid(pt) if pt != 0 => {
+            res.note_vid_pt(pt);
+            if let Some(ent_pa) = pt.checked_add(u64::from(idx.pt_small).wrapping_mul(8))
+                && let Some(pte) = read_u64(rdr, ent_pa, false)
+            {
+                match decode_v3_leaf(pte) {
+                    V3LeafTarget::Vid(pa) => {
+                        res.found = true;
+                        res.pa_pg = pa;
+                        res.is_sys = false;
+                        res.all_pt_vid = upper_all_vid;
+                        return res;
+                    },
+                    V3LeafTarget::Sys(pa) => {
+                        res.found = true;
+                        res.pa_pg = pa;
+                        res.is_sys = true;
+                        res.is_msg_kind = ((pte >> 8) & 0x0fu64) == 0x0fu64;
+                        res.all_pt_vid = upper_all_vid;
+                        return res;
+                    },
+                    V3LeafTarget::Invalid | V3LeafTarget::Sparse => {},
+                }
+            }
+        },
+        V3PdeTarget::Sys(pt) if pt != 0 => {
+            upper_all_vid = false;
+            if let Some(ent_pa) = pt.checked_add(u64::from(idx.pt_small).wrapping_mul(8))
+                && let Some(pte) = read_u64(rdr, ent_pa, true)
+            {
+                match decode_v3_leaf(pte) {
+                    V3LeafTarget::Vid(pa) => {
+                        res.found = true;
+                        res.pa_pg = pa;
+                        res.is_sys = false;
+                        res.all_pt_vid = false;
+                        return res;
+                    },
+                    V3LeafTarget::Sys(pa) => {
+                        res.found = true;
+                        res.pa_pg = pa;
+                        res.is_sys = true;
+                        res.is_msg_kind = ((pte >> 8) & 0x0fu64) == 0x0fu64;
+                        res.all_pt_vid = false;
+                        return res;
+                    },
+                    V3LeafTarget::Invalid | V3LeafTarget::Sparse => {},
+                }
+            }
+        },
+        _ => {},
+    }
+
+    // 2. 2 MiB leaf in big half
+    match decode_v3_leaf(big) {
+        V3LeafTarget::Vid(pa) => {
+            if let Some(full_pa) = pa.checked_add(va_pg & 0x1f_f000u64) {
+                res.found = true;
+                res.pa_pg = full_pa;
+                res.is_sys = false;
+                res.all_pt_vid = upper_all_vid;
+                return res;
+            }
+        },
+        V3LeafTarget::Sys(pa) => {
+            if let Some(full_pa) = pa.checked_add(va_pg & 0x1f_f000u64) {
+                res.found = true;
+                res.pa_pg = full_pa;
+                res.is_sys = true;
+                res.is_msg_kind = ((big >> 8) & 0x0fu64) == 0x0fu64;
+                res.all_pt_vid = upper_all_vid;
+                return res;
+            }
+        },
+        V3LeafTarget::Invalid | V3LeafTarget::Sparse => {},
+    }
+
+    // 3. 64 KiB PT_BIG
+    match decode_v3_pde(big, true) {
+        V3PdeTarget::Vid(pt) if pt != 0 => {
+            res.note_vid_pt(pt);
+            if let Some(ent_pa) = pt.checked_add(u64::from(idx.pt_big).wrapping_mul(8))
+                && let Some(pte) = read_u64(rdr, ent_pa, false)
+            {
+                match decode_v3_leaf(pte) {
+                    V3LeafTarget::Vid(pa) => {
+                        if let Some(full_pa) = pa.checked_add(va_pg & 0xf000u64) {
+                            res.found = true;
+                            res.pa_pg = full_pa;
+                            res.is_sys = false;
+                            res.all_pt_vid = upper_all_vid;
+                            return res;
+                        }
+                    },
+                    V3LeafTarget::Sys(pa) => {
+                        if let Some(full_pa) = pa.checked_add(va_pg & 0xf000u64) {
+                            res.found = true;
+                            res.pa_pg = full_pa;
+                            res.is_sys = true;
+                            res.is_msg_kind = ((pte >> 8) & 0x0fu64) == 0x0fu64;
+                            res.all_pt_vid = upper_all_vid;
+                            return res;
+                        }
+                    },
+                    V3LeafTarget::Invalid | V3LeafTarget::Sparse => {},
+                }
+            }
+        },
+        V3PdeTarget::Sys(pt) if pt != 0 => {
+            if let Some(ent_pa) = pt.checked_add(u64::from(idx.pt_big).wrapping_mul(8))
+                && let Some(pte) = read_u64(rdr, ent_pa, true)
+            {
+                match decode_v3_leaf(pte) {
+                    V3LeafTarget::Vid(pa) => {
+                        if let Some(full_pa) = pa.checked_add(va_pg & 0xf000u64) {
+                            res.found = true;
+                            res.pa_pg = full_pa;
+                            res.is_sys = false;
+                            res.all_pt_vid = false;
+                            return res;
+                        }
+                    },
+                    V3LeafTarget::Sys(pa) => {
+                        if let Some(full_pa) = pa.checked_add(va_pg & 0xf000u64) {
+                            res.found = true;
+                            res.pa_pg = full_pa;
+                            res.is_sys = true;
+                            res.is_msg_kind = ((pte >> 8) & 0x0fu64) == 0x0fu64;
+                            res.all_pt_vid = false;
+                            return res;
+                        }
+                    },
+                    V3LeafTarget::Invalid | V3LeafTarget::Sparse => {},
+                }
+            }
+        },
+        _ => {},
+    }
+
+    res
+}
+
+/// Mirror `pd0_slots` GMMU V3 dual-PDE entries for one VM's physical BAR1 slot with
+/// Verus-proved Astra C1 `inst_base` exclusion (`v3_translate_bar1_vid_leaf`).
+#[allow(clippy::too_many_arguments)]
+pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    g_pd0: &[u64],
+    pd0_slots: u32,
+    pt_small_base: u64,
+    pt_big_base: u64,
+    pt_big_stride: u64,
+    insts: &[u64],
+    pd0_cache: &mut [u64],
+    pt_hash: &mut [u64],
+    scratch: &mut Bar1MirrorScratch,
+) -> Bar1MirrorStats {
+    let mut stats = Bar1MirrorStats {
+        ok: true,
+        changed: false,
+        has_mapped_vram: false,
+        vid_cnt: 0,
+        sys_cnt: 0,
+    };
+    let inst_cnt = insts.len();
+    let slots = usize::try_from(pd0_slots).unwrap_or(0);
+
+    let mut i: usize = 0;
+    while i < slots {
+        let Some(idx_big) = i.checked_mul(2) else {
+            break;
+        };
+        let Some(idx_sml) = idx_big.checked_add(1) else {
+            break;
+        };
+        let (Some(&g_big), Some(&g_sml)) = (g_pd0.get(idx_big), g_pd0.get(idx_sml)) else {
+            break;
+        };
+        let Some(vram_sml_pa) = u64::try_from(i)
+            .ok()
+            .and_then(|v| v.checked_mul(PAGE_4K))
+            .and_then(|off| pt_small_base.checked_add(off))
+        else {
+            break;
+        };
+
+        let mut h_big: u64 = 0;
+        let mut g_sml_present = false;
+        let mut g_sml_sparse = false;
+        let mut split_2m = false;
+        let mut split_big_mask: u32 = 0;
+        let mut g_sml_hash: u64 = 0;
+        let mut big_pt_hash: u64 = 0;
+
+        // 1. Read guest 4 KiB PT_SMALL
+        match decode_v3_pde(g_sml, false) {
+            V3PdeTarget::Sparse => {
+                g_sml_sparse = true;
+                g_sml_hash = 0x5a5a_0009u64;
+            },
+            V3PdeTarget::Vid(s_pa) => {
+                ops.note_pt_bloom(s_pa);
+                if ops.read_guest_u64s(s_pa, false, &mut scratch.tmp_sml) {
+                    g_sml_present = true;
+                    g_sml_hash = fnv1a_u64s(&scratch.tmp_sml) ^ 0x5a5a_0001u64;
+                } else {
+                    stats.ok = false;
+                }
+            },
+            V3PdeTarget::Sys(s_pa) => {
+                if ops.read_guest_u64s(s_pa, true, &mut scratch.tmp_sml) {
+                    g_sml_present = true;
+                    g_sml_hash = fnv1a_u64s(&scratch.tmp_sml) ^ 0x5a5a_0001u64;
+                } else {
+                    stats.ok = false;
+                }
+            },
+            V3PdeTarget::Invalid => {},
+        }
+
+        // 2. 2 MiB leaf OR 64 KiB PT_BIG (VID_MEM only; split any leaf overlapping inst_base).
+        match decode_v3_pd0_big(g_big) {
+            V3Pd0BigEntry::LeafVid(gpa) => {
+                if overlaps_any_inst(gpa, WIN_2M, insts, inst_cnt) {
+                    split_2m = true;
+                } else {
+                    let nv = v3_translate_bar1_vid_leaf(sl, g_big, WIN_2M, insts, inst_cnt);
+                    if nv != 0 {
+                        ops.note_mapped_2m(gpa);
+                        stats.has_mapped_vram = true;
+                        stats.vid_cnt = stats.vid_cnt.saturating_add(1);
+                        h_big = nv;
+                    }
+                }
+            },
+            V3Pd0BigEntry::LeafSys(_) => {
+                stats.sys_cnt = stats.sys_cnt.saturating_add(1);
+            },
+            V3Pd0BigEntry::Sparse => {
+                h_big = V3_CANONICAL_SPARSE_PDE;
+            },
+            V3Pd0BigEntry::DirVid(b_pa) | V3Pd0BigEntry::DirSys(b_pa) => {
+                let b_sys = matches!(decode_v3_pd0_big(g_big), V3Pd0BigEntry::DirSys(_));
+                if !b_sys {
+                    ops.note_pt_bloom(b_pa);
+                }
+                if !ops.read_guest_u64s(b_pa, b_sys, &mut scratch.tmp_pt) {
+                    stats.ok = false;
+                } else if let Some(vram_pt_pa) = u64::try_from(i)
+                    .ok()
+                    .and_then(|v| v.checked_mul(pt_big_stride))
+                    .and_then(|off| pt_big_base.checked_add(off))
+                {
+                    let mut j: usize = 0;
+                    while j < 32 {
+                        if let Some(&gp) = scratch.tmp_pt.get(j)
+                            && let V3LeafTarget::Vid(gpa) = decode_v3_leaf(gp)
+                            && overlaps_any_inst(gpa, PAGE_64K, insts, inst_cnt)
+                            && let Ok(shift) = u32::try_from(j)
+                        {
+                            split_big_mask |= 1u32.wrapping_shl(shift);
+                        }
+                        j = j.saturating_add(1);
+                    }
+                    big_pt_hash = fnv1a_u64s(&scratch.tmp_pt)
+                        ^ 0xa5a5_0002u64
+                        ^ (u64::from(split_big_mask) << 32);
+                    let cached_hash = pt_hash.get(idx_big).copied().unwrap_or(0);
+                    let mut big_write_ok = true;
+                    if cached_hash != big_pt_hash {
+                        j = 0;
+                        while j < 32 {
+                            let gp = scratch.tmp_pt.get(j).copied().unwrap_or(0);
+                            let split_bit = u32::try_from(j)
+                                .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
+                            let nv = if split_bit == 0 {
+                                let r = v3_translate_bar1_vid_leaf(
+                                    sl, gp, PAGE_64K, insts, inst_cnt,
+                                );
+                                if r != 0 {
+                                    stats.vid_cnt = stats.vid_cnt.saturating_add(1);
+                                }
+                                r
+                            } else {
+                                0
+                            };
+                            if let Some(dst) = scratch.h_pt.get_mut(j) {
+                                *dst = nv;
+                            }
+                            j = j.saturating_add(1);
+                        }
+                        big_write_ok = scratch
+                            .h_pt
+                            .get(..32)
+                            .is_some_and(|sub| ops.write_vram_u64s(vram_pt_pa, sub));
+                        if big_write_ok {
+                            if let Some(hslot) = pt_hash.get_mut(idx_big) {
+                                *hslot = big_pt_hash;
+                            }
+                            stats.changed = true;
+                        } else {
+                            stats.ok = false;
+                        }
+                    }
+                    if big_write_ok {
+                        j = 0;
+                        while j < 32 {
+                            let split_bit = u32::try_from(j)
+                                .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
+                            if split_bit == 0
+                                && let Some(&gp) = scratch.tmp_pt.get(j)
+                                && let V3LeafTarget::Vid(gpa) = decode_v3_leaf(gp)
+                                && gpa.checked_add(PAGE_64K).is_some_and(|e| e <= sl.size)
+                            {
+                                let mut p: u64 = 0;
+                                while p < 16 {
+                                    if let Some(pg) = gpa.checked_add(p.wrapping_mul(PAGE_4K)) {
+                                        ops.note_mapped_4k(pg);
+                                    }
+                                    p = p.saturating_add(1);
+                                }
+                                stats.has_mapped_vram = true;
+                            }
+                            j = j.saturating_add(1);
+                        }
+                        h_big = v3_encode_vram_pde_big(vram_pt_pa);
+                    }
+                } else {
+                    stats.ok = false;
+                }
+            },
+            V3Pd0BigEntry::Invalid => {},
+        }
+
+        // 3. Materialize PT_SMALL (native 4K leaves + any split 64K/2M windows excluding inst_base).
+        let h_sml: u64;
+        if g_sml_present || split_2m || split_big_mask != 0 {
+            let mut sml_key = g_sml_hash;
+            if split_2m {
+                sml_key ^= g_big ^ 0x2000_0001u64;
+            }
+            if split_big_mask != 0 {
+                sml_key ^= big_pt_hash ^ 0x6400_0001u64;
+            }
+            let cached_sml = pt_hash.get(idx_sml).copied().unwrap_or(0);
+            if cached_sml != sml_key {
+                if g_sml_present {
+                    let mut j: usize = 0;
+                    while j < 512 {
+                        let gp = scratch.tmp_sml.get(j).copied().unwrap_or(0);
+                        let nv = match decode_v3_leaf(gp) {
+                            V3LeafTarget::Vid(_) => {
+                                let r =
+                                    v3_translate_bar1_vid_leaf(sl, gp, PAGE_4K, insts, inst_cnt);
+                                if r != 0 {
+                                    stats.vid_cnt = stats.vid_cnt.saturating_add(1);
+                                }
+                                r
+                            },
+                            V3LeafTarget::Sys(_) => {
+                                stats.sys_cnt = stats.sys_cnt.saturating_add(1);
+                                0
+                            },
+                            V3LeafTarget::Invalid | V3LeafTarget::Sparse => 0,
+                        };
+                        if let Some(dst) = scratch.h_pt.get_mut(j) {
+                            *dst = nv;
+                        }
+                        j = j.saturating_add(1);
+                    }
+                } else if g_sml_sparse {
+                    for dst in &mut scratch.h_pt {
+                        *dst = V3_CANONICAL_SPARSE_PTE;
+                    }
+                } else {
+                    for dst in &mut scratch.h_pt {
+                        *dst = 0u64;
+                    }
+                }
+
+                if split_2m {
+                    let mut j: usize = 0;
+                    while j < 512 {
+                        let nv = u64::try_from(j)
+                            .ok()
+                            .and_then(|sub| v3_synth_4k_from_large(g_big, sub))
+                            .map_or(0, |sub_gp| {
+                                let r = v3_translate_bar1_vid_leaf(
+                                    sl, sub_gp, PAGE_4K, insts, inst_cnt,
+                                );
+                                if r != 0 {
+                                    stats.vid_cnt = stats.vid_cnt.saturating_add(1);
+                                }
+                                r
+                            });
+                        if let Some(dst) = scratch.h_pt.get_mut(j) {
+                            *dst = nv;
+                        }
+                        j = j.saturating_add(1);
+                    }
+                } else if split_big_mask != 0 {
+                    let mut j: usize = 0;
+                    while j < 32 {
+                        let split_bit = u32::try_from(j)
+                            .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
+                        if split_bit != 0
+                            && let Some(&gp) = scratch.tmp_pt.get(j)
+                        {
+                            let mut k: usize = 0;
+                            while k < 16 {
+                                let nv = u64::try_from(k)
+                                    .ok()
+                                    .and_then(|sub| v3_synth_4k_from_large(gp, sub))
+                                    .map_or(0, |sub_gp| {
+                                        let r = v3_translate_bar1_vid_leaf(
+                                            sl, sub_gp, PAGE_4K, insts, inst_cnt,
+                                        );
+                                        if r != 0 {
+                                            stats.vid_cnt = stats.vid_cnt.saturating_add(1);
+                                        }
+                                        r
+                                    });
+                                if let Some(slot_idx) =
+                                    j.checked_mul(16).and_then(|b| b.checked_add(k))
+                                    && let Some(dst) = scratch.h_pt.get_mut(slot_idx)
+                                {
+                                    *dst = nv;
+                                }
+                                k = k.saturating_add(1);
+                            }
+                        }
+                        j = j.saturating_add(1);
+                    }
+                }
+
+                let sml_write_ok = ops.write_vram_u64s(vram_sml_pa, &scratch.h_pt);
+                if sml_write_ok {
+                    if let Some(hslot) = pt_hash.get_mut(idx_sml) {
+                        *hslot = sml_key;
+                    }
+                    stats.changed = true;
+                } else {
+                    stats.ok = false;
+                }
+            }
+
+            if stats.ok {
+                if g_sml_present {
+                    let mut j: usize = 0;
+                    while j < 512 {
+                        if let Some(&gp) = scratch.tmp_sml.get(j)
+                            && let V3LeafTarget::Vid(gpa) = decode_v3_leaf(gp)
+                            && gpa.checked_add(PAGE_4K).is_some_and(|e| e <= sl.size)
+                            && !overlaps_any_inst(gpa, PAGE_4K, insts, inst_cnt)
+                        {
+                            ops.note_mapped_4k(gpa);
+                            stats.has_mapped_vram = true;
+                        }
+                        j = j.saturating_add(1);
+                    }
+                }
+                if split_2m {
+                    if let V3LeafTarget::Vid(base_gpa) = decode_v3_leaf(g_big) {
+                        let mut j: u64 = 0;
+                        while j < 512 {
+                            if let Some(sub_gpa) = base_gpa.checked_add(j.wrapping_mul(PAGE_4K))
+                                && sub_gpa.checked_add(PAGE_4K).is_some_and(|e| e <= sl.size)
+                                && !overlaps_any_inst(sub_gpa, PAGE_4K, insts, inst_cnt)
+                            {
+                                ops.note_mapped_4k(sub_gpa);
+                                stats.has_mapped_vram = true;
+                            }
+                            j = j.saturating_add(1);
+                        }
+                    }
+                } else if split_big_mask != 0 {
+                    let mut j: usize = 0;
+                    while j < 32 {
+                        let split_bit = u32::try_from(j)
+                            .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
+                        if split_bit != 0
+                            && let Some(&gp) = scratch.tmp_pt.get(j)
+                            && let V3LeafTarget::Vid(base_gpa) = decode_v3_leaf(gp)
+                        {
+                            let mut k: u64 = 0;
+                            while k < 16 {
+                                if let Some(sub_gpa) = base_gpa.checked_add(k.wrapping_mul(PAGE_4K))
+                                    && sub_gpa.checked_add(PAGE_4K).is_some_and(|e| e <= sl.size)
+                                    && !overlaps_any_inst(sub_gpa, PAGE_4K, insts, inst_cnt)
+                                {
+                                    ops.note_mapped_4k(sub_gpa);
+                                    stats.has_mapped_vram = true;
+                                }
+                                k = k.saturating_add(1);
+                            }
+                        }
+                        j = j.saturating_add(1);
+                    }
+                }
+                h_sml = v3_encode_vram_pde4k(vram_sml_pa);
+            } else {
+                h_sml = 0;
+            }
+        } else {
+            h_sml = if g_sml_sparse { V3_CANONICAL_SPARSE_PDE } else { 0 };
+            if let Some(hslot) = pt_hash.get_mut(idx_sml) {
+                *hslot = 0;
+            }
+        }
+
+        if let Some(slot) = pd0_cache.get_mut(idx_big)
+            && *slot != h_big
+        {
+            *slot = h_big;
+            stats.changed = true;
+        }
+        if let Some(slot) = pd0_cache.get_mut(idx_sml)
+            && *slot != h_sml
+        {
+            *slot = h_sml;
+            stats.changed = true;
+        }
+
+        i = i.saturating_add(1);
+    }
+
+    stats
+}
+
+/// Canonical VA-prefix-to-mirror-node-level key helper for 57-bit 6-level GMMU V3.
+/// Canonical host-only shadow VA hole is `PD4[0] -> PD3[0] -> PD2[3] -> PD1[511]`.
+#[must_use]
+pub const fn vas_mirror_node_level_for_va_v3(va: u64, geom_level: u8) -> u8 {
+    let pd4_idx = (va >> 56) & 1u64;
+    let pd3_idx = (va >> 47) & 0x1ffu64;
+    let pd2_idx = (va >> 38) & 0x1ffu64;
+    if geom_level == 3u8 && pd4_idx == 0u64 {
+        3u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else if geom_level == 2u8 && pd4_idx == 0u64 && pd3_idx == 0u64 {
+        2u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else if geom_level == 1u8 && pd4_idx == 0u64 && pd3_idx == 0u64 && pd2_idx == 3u64 {
+        1u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else {
+        geom_level
+    }
+}
+
+fn mirror_vas_leaf_v3<O: VasMirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    gpte: u64,
+    leaf_bytes: u64,
+    insts: &[u64],
+    vid_cnt: &mut u32,
+    sys_cnt: &mut u32,
+) -> (u64, bool) {
+    match decode_v3_leaf(gpte) {
+        V3LeafTarget::Sparse => (V3_CANONICAL_SPARSE_PTE, false),
+        V3LeafTarget::Invalid => (0, false),
+        V3LeafTarget::Vid(_) => {
+            let nv = v3_translate_vas_vid_leaf(sl, gpte, leaf_bytes, insts, insts.len());
+            if nv != 0 {
+                *vid_cnt = vid_cnt.saturating_add(1);
+            }
+            (nv, false)
+        },
+        V3LeafTarget::Sys(g_gpa) => {
+            let Some((dma0, in_2m)) = ops.pin_gpa(g_gpa) else {
+                return (0, false);
+            };
+            if leaf_bytes > PAGE_4K {
+                let align_mask = leaf_bytes.saturating_sub(1);
+                if (dma0 & align_mask) != 0 {
+                    return (0, true);
+                }
+                if !in_2m || (g_gpa & align_mask) != 0 {
+                    let mut off = PAGE_4K;
+                    while off < leaf_bytes {
+                        let Some(page_gpa) = g_gpa.checked_add(off) else {
+                            return (0, true);
+                        };
+                        let Some((dma, _)) = ops.pin_gpa(page_gpa) else {
+                            return (0, false);
+                        };
+                        if (dma & 0xfffu64) != 0
+                            || dma > V3_SYS_ADDR_MASK
+                            || dma0.checked_add(off) != Some(dma)
+                        {
+                            return (0, true);
+                        }
+                        off = off.saturating_add(PAGE_4K);
+                    }
+                }
+            }
+            match v3_build_sys_leaf_sanitized(gpte, dma0, leaf_bytes) {
+                Some(hpte) => {
+                    *sys_cnt = sys_cnt.saturating_add(1);
+                    (hpte, false)
+                },
+                None => (0, false),
+            }
+        },
+    }
+}
+
+fn mirror_pd0_v3<O: VasMirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    parent_hdl: u64,
+    pd0_pa: u64,
+    pd0_sys: bool,
+    insts: &[u64],
+    scratch: &mut VasMirrorScratch,
+    vid_cnt: &mut u32,
+    sys_cnt: &mut u32,
+) -> Option<(u64, bool)> {
+    let node = ops.pt_acquire(pd0_pa, pd0_sys, 0, parent_hdl)?;
+    if !pd0_sys && node.gcopy_valid && !node.dirty && !node.child_dirty && !node.has_sys_desc {
+        return Some((node.host_dma, node.has_sys_desc));
+    }
+    let pd0_was_dirty = pd0_sys || !node.gcopy_valid || node.dirty;
+    if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd0) {
+        return None;
+    }
+    let mut node_has_sys_desc = false;
+
+    let mut i: usize = 0;
+    while i < 256 {
+        let Some(idx_big) = i.checked_mul(2) else {
+            break;
+        };
+        let Some(idx_sml) = idx_big.checked_add(1) else {
+            break;
+        };
+        let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
+        let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
+        let mut h_big: u64 = 0;
+        let mut h_sml: u64 = 0;
+        let mut sml_hdl: u64 = 0;
+
+        // 1. 4 KiB PT_SMALL
+        match decode_v3_pde(g_sml, false) {
+            V3PdeTarget::Sparse => {
+                h_sml = V3_CANONICAL_SPARSE_PDE;
+            },
+            V3PdeTarget::Vid(s_pa) | V3PdeTarget::Sys(s_pa) => {
+                let s_sys = matches!(decode_v3_pde(g_sml, false), V3PdeTarget::Sys(_));
+                let snode = ops.pt_acquire(s_pa, s_sys, 4, node.hdl)?;
+                if s_sys {
+                    node_has_sys_desc = true;
+                }
+                sml_hdl = snode.hdl;
+                if !s_sys && snode.gcopy_valid && !snode.dirty && snode.hash_valid {
+                    h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                } else {
+                    if !ops.pt_read_guest(snode.hdl, &mut scratch.g_sml) {
+                        return None;
+                    }
+                    let h = fnv1a_u64s(&scratch.g_sml);
+                    if !snode.hash_valid || snode.last_hash != h {
+                        let mut j: usize = 0;
+                        while j < 512 {
+                            let gp = scratch.g_sml.get(j).copied().unwrap_or(0);
+                            let (nv, _) = mirror_vas_leaf_v3(
+                                ops, sl, gp, PAGE_4K, insts, vid_cnt, sys_cnt,
+                            );
+                            ops.pt_write_host(snode.hdl, j, nv);
+                            j = j.saturating_add(1);
+                        }
+                        ops.pt_finish(
+                            snode.hdl, node.hdl, s_sys, false, true, h, true, false, true,
+                        );
+                    }
+                    h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                }
+            },
+            V3PdeTarget::Invalid => {},
+        }
+
+        // 2. 2 MiB leaf OR 64 KiB PT_BIG
+        if (g_big & 1u64) != 0 {
+            let prev_big = ops.pt_read_host(node.hdl, idx_big);
+            let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
+            if !pd0_was_dirty && (prev_big != 0 || prev_sml != 0) {
+                h_big = prev_big;
+                h_sml = prev_sml;
+            } else {
+                let (nv_big, spl) =
+                    mirror_vas_leaf_v3(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
+                if spl {
+                    let synth_key = u64::try_from(i)
+                        .ok()
+                        .and_then(|v| v.checked_mul(16))
+                        .and_then(|off| pd0_pa.checked_add(off))
+                        .and_then(|v| v.checked_add(1));
+                    if sml_hdl == 0
+                        && let Some(sk) = synth_key
+                        && let Some(snode) = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)
+                    {
+                        sml_hdl = snode.hdl;
+                        h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                    }
+                    if sml_hdl != 0
+                        && let V3LeafTarget::Sys(base_gpa) = decode_v3_leaf(g_big)
+                    {
+                        let mut j: usize = 0;
+                        while j < 512 {
+                            let nv = u64::try_from(j)
+                                .ok()
+                                .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
+                                .and_then(|gpa| ops.pin_gpa(gpa))
+                                .and_then(|(hdma, _)| {
+                                    v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
+                                })
+                                .map_or(0, |hpte| {
+                                    *sys_cnt = sys_cnt.saturating_add(1);
+                                    hpte
+                                });
+                            ops.pt_write_host(sml_hdl, j, nv);
+                            j = j.saturating_add(1);
+                        }
+                        ops.pt_finish(sml_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true);
+                    }
+                    h_big = 0;
+                } else {
+                    h_big = nv_big;
+                }
+            }
+        } else {
+            match decode_v3_pde(g_big, true) {
+                V3PdeTarget::Sparse => {
+                    h_big = V3_CANONICAL_SPARSE_PDE;
+                },
+                V3PdeTarget::Vid(b_pa) | V3PdeTarget::Sys(b_pa) => {
+                    let b_sys = matches!(decode_v3_pde(g_big, true), V3PdeTarget::Sys(_));
+                    let bnode = ops.pt_acquire(b_pa, b_sys, 5, node.hdl)?;
+                    if b_sys {
+                        node_has_sys_desc = true;
+                    }
+                    if !b_sys && bnode.gcopy_valid && !bnode.dirty && bnode.hash_valid {
+                        h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                    } else {
+                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
+                            return None;
+                        }
+                        let mut any_split = false;
+                        let mut j: usize = 0;
+                        while j < 32 {
+                            let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                            let (nv, spl) = mirror_vas_leaf_v3(
+                                ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
+                            );
+                            if let Some(dst) = scratch.tmp_big.get_mut(j) {
+                                *dst = nv;
+                            }
+                            if spl {
+                                any_split = true;
+                            }
+                            j = j.saturating_add(1);
+                        }
+                        if !any_split {
+                            j = 0;
+                            while j < 32 {
+                                let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
+                                ops.pt_write_host(bnode.hdl, j, nv);
+                                j = j.saturating_add(1);
+                            }
+                            ops.pt_finish(
+                                bnode.hdl, node.hdl, b_sys, false, true, 0, true, false, true,
+                            );
+                            h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                        } else {
+                            ops.pt_finish(
+                                bnode.hdl, node.hdl, b_sys, false, true, 0, false, false, false,
+                            );
+                            let had_g_sml = sml_hdl != 0;
+                            let synth_key = u64::try_from(i)
+                                .ok()
+                                .and_then(|v| v.checked_mul(16))
+                                .and_then(|off| pd0_pa.checked_add(off))
+                                .and_then(|v| v.checked_add(1));
+                            if sml_hdl == 0 {
+                                let sk = synth_key?;
+                                let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
+                                sml_hdl = snode.hdl;
+                                h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                            }
+                            if sml_hdl != 0 {
+                                j = 0;
+                                while j < 32 {
+                                    let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                                    if (gp & 1u64) == 0 {
+                                        if v3_pte_is_sparse(gp) {
+                                            let mut s: usize = 0;
+                                            while s < 16 {
+                                                if let Some(idx) =
+                                                    j.checked_mul(16).and_then(|b| b.checked_add(s))
+                                                    && ops.pt_read_host(sml_hdl, idx) == 0
+                                                {
+                                                    ops.pt_write_host(
+                                                        sml_hdl,
+                                                        idx,
+                                                        V3_CANONICAL_SPARSE_PTE,
+                                                    );
+                                                }
+                                                s = s.saturating_add(1);
+                                            }
+                                        } else if !had_g_sml {
+                                            let mut s: usize = 0;
+                                            while s < 16 {
+                                                if let Some(idx) =
+                                                    j.checked_mul(16).and_then(|b| b.checked_add(s))
+                                                {
+                                                    ops.pt_write_host(sml_hdl, idx, 0);
+                                                }
+                                                s = s.saturating_add(1);
+                                            }
+                                        }
+                                    } else {
+                                        match v3_pte_ap(gp) {
+                                            Some(Ap::Sys) => {
+                                                if let V3LeafTarget::Sys(bg) = decode_v3_leaf(gp) {
+                                                    let mut s: usize = 0;
+                                                    while s < 16 {
+                                                        if let Some(idx) = j
+                                                            .checked_mul(16)
+                                                            .and_then(|b| b.checked_add(s))
+                                                        {
+                                                            let nv = u64::try_from(s)
+                                                                .ok()
+                                                                .and_then(|v| {
+                                                                    bg.checked_add(
+                                                                        v.wrapping_mul(PAGE_4K),
+                                                                    )
+                                                                })
+                                                                .and_then(|gpa| ops.pin_gpa(gpa))
+                                                                .and_then(|(hdma, _)| {
+                                                                    v3_build_sys_leaf_sanitized(
+                                                                        gp, hdma, PAGE_4K,
+                                                                    )
+                                                                })
+                                                                .map_or(0, |hpte| {
+                                                                    *sys_cnt =
+                                                                        sys_cnt.saturating_add(1);
+                                                                    hpte
+                                                                });
+                                                            ops.pt_write_host(sml_hdl, idx, nv);
+                                                        }
+                                                        s = s.saturating_add(1);
+                                                    }
+                                                }
+                                            },
+                                            Some(Ap::Fb) => {
+                                                let mut s: usize = 0;
+                                                while s < 16 {
+                                                    if let Some(idx) = j
+                                                        .checked_mul(16)
+                                                        .and_then(|b| b.checked_add(s))
+                                                    {
+                                                        let nv = u64::try_from(s)
+                                                            .ok()
+                                                            .and_then(|sub| {
+                                                                v3_synth_4k_from_large(gp, sub)
+                                                            })
+                                                            .map_or(0, |sub_gp| {
+                                                                let r = v3_translate_vas_vid_leaf(
+                                                                    sl,
+                                                                    sub_gp,
+                                                                    PAGE_4K,
+                                                                    insts,
+                                                                    insts.len(),
+                                                                );
+                                                                if r != 0 {
+                                                                    *vid_cnt =
+                                                                        vid_cnt.saturating_add(1);
+                                                                }
+                                                                r
+                                                            });
+                                                        ops.pt_write_host(sml_hdl, idx, nv);
+                                                    }
+                                                    s = s.saturating_add(1);
+                                                }
+                                            },
+                                            None => {},
+                                        }
+                                    }
+                                    j = j.saturating_add(1);
+                                }
+                                ops.pt_finish(
+                                    sml_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
+                                );
+                            }
+                            h_big = 0;
+                        }
+                    }
+                },
+                V3PdeTarget::Invalid => {},
+            }
+        }
+
+        ops.pt_write_host(node.hdl, idx_big, h_big);
+        ops.pt_write_host(node.hdl, idx_sml, h_sml);
+        i = i.saturating_add(1);
+    }
+
+    ops.pt_finish(
+        node.hdl,
+        parent_hdl,
+        pd0_sys,
+        node_has_sys_desc,
+        false,
+        0,
+        false,
+        true,
+        false,
+    );
+    Some((node.host_dma, pd0_sys || node_has_sys_desc))
+}
+
+fn mirror_pd1_v3<O: VasMirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    parent_hdl: u64,
+    pd1_pa: u64,
+    pd1_sys: bool,
+    strip_shadow_hole: bool,
+    insts: &[u64],
+    scratch: &mut VasMirrorScratch,
+    vid_cnt: &mut u32,
+    sys_cnt: &mut u32,
+) -> Option<(u64, bool)> {
+    let level = if strip_shadow_hole {
+        1u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else {
+        1u8
+    };
+    let node = ops.pt_acquire(pd1_pa, pd1_sys, level, parent_hdl)?;
+    let hole_needs_strip =
+        strip_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD1) != 0;
+    if !pd1_sys
+        && node.gcopy_valid
+        && !node.dirty
+        && !node.child_dirty
+        && !node.has_sys_desc
+        && !hole_needs_strip
+    {
+        return Some((node.host_dma, node.has_sys_desc));
+    }
+    if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd1) {
+        return None;
+    }
+    let mut node_has_sys_desc = false;
+
+    let mut i: usize = 0;
+    while i < 512 {
+        if (i & 31) == 0 {
+            ops.cond_resched();
+        }
+        if strip_shadow_hole && i == SHADOW_VA_HOLE_PD1 {
+            ops.pt_write_host(node.hdl, i, 0);
+            i = i.saturating_add(1);
+            continue;
+        }
+        let e = scratch.g_pd1.get(i).copied().unwrap_or(0);
+        let prev_h = ops.pt_read_host(node.hdl, i);
+        if i32::try_from(i).ok() == Some(node.reserved_slot)
+            && prev_h != 0
+            && (e == 0 || (prev_h & 6u64) == 2u64)
+        {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let h_new = match decode_v3_pde(e, false) {
+            V3PdeTarget::Sparse => V3_CANONICAL_SPARSE_PDE,
+            V3PdeTarget::Vid(c_pa) => {
+                let (cdma, c_has_sys) = mirror_pd0_v3(
+                    ops, sl, node.hdl, c_pa, false, insts, scratch, vid_cnt, sys_cnt,
+                )?;
+                if c_has_sys {
+                    node_has_sys_desc = true;
+                }
+                v3_encode_sys_pde4k(cdma)
+            },
+            V3PdeTarget::Sys(c_pa) => {
+                node_has_sys_desc = true;
+                let (cdma, _) = mirror_pd0_v3(
+                    ops, sl, node.hdl, c_pa, true, insts, scratch, vid_cnt, sys_cnt,
+                )?;
+                v3_encode_sys_pde4k(cdma)
+            },
+            V3PdeTarget::Invalid => 0,
+        };
+        ops.pt_write_host(node.hdl, i, h_new);
+        i = i.saturating_add(1);
+    }
+
+    ops.pt_finish(
+        node.hdl,
+        parent_hdl,
+        pd1_sys,
+        node_has_sys_desc,
+        false,
+        0,
+        false,
+        true,
+        false,
+    );
+    Some((node.host_dma, pd1_sys || node_has_sys_desc))
+}
+
+fn mirror_pd2_v3<O: VasMirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    parent_hdl: u64,
+    pd2_pa: u64,
+    pd2_sys: bool,
+    pd3_is_shadow_hole: bool,
+    insts: &[u64],
+    scratch: &mut VasMirrorScratch,
+    vid_cnt: &mut u32,
+    sys_cnt: &mut u32,
+) -> Option<(u64, bool)> {
+    let level = if pd3_is_shadow_hole {
+        2u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else {
+        2u8
+    };
+    let node = ops.pt_acquire(pd2_pa, pd2_sys, level, parent_hdl)?;
+    let hole_needs_check =
+        pd3_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD2) != 0;
+    if !pd2_sys
+        && node.gcopy_valid
+        && !node.dirty
+        && !node.child_dirty
+        && !node.has_sys_desc
+        && !hole_needs_check
+    {
+        return Some((node.host_dma, node.has_sys_desc));
+    }
+    if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd2) {
+        return None;
+    }
+    let mut node_has_sys_desc = false;
+
+    let mut i: usize = 0;
+    while i < 512 {
+        let e = scratch.g_pd2.get(i).copied().unwrap_or(0);
+        let strip_hole = pd3_is_shadow_hole && i == SHADOW_VA_HOLE_PD2;
+        let h_new = match decode_v3_pde(e, false) {
+            V3PdeTarget::Sparse => V3_CANONICAL_SPARSE_PDE,
+            V3PdeTarget::Vid(c_pa) => {
+                let (cdma, c_has_sys) = mirror_pd1_v3(
+                    ops, sl, node.hdl, c_pa, false, strip_hole, insts, scratch, vid_cnt, sys_cnt,
+                )?;
+                if c_has_sys {
+                    node_has_sys_desc = true;
+                }
+                v3_encode_sys_pde4k(cdma)
+            },
+            V3PdeTarget::Sys(c_pa) => {
+                node_has_sys_desc = true;
+                let (cdma, _) = mirror_pd1_v3(
+                    ops, sl, node.hdl, c_pa, true, strip_hole, insts, scratch, vid_cnt, sys_cnt,
+                )?;
+                v3_encode_sys_pde4k(cdma)
+            },
+            V3PdeTarget::Invalid => 0,
+        };
+        ops.pt_write_host(node.hdl, i, h_new);
+        i = i.saturating_add(1);
+    }
+
+    ops.pt_finish(
+        node.hdl,
+        parent_hdl,
+        pd2_sys,
+        node_has_sys_desc,
+        false,
+        0,
+        false,
+        true,
+        false,
+    );
+    Some((node.host_dma, pd2_sys || node_has_sys_desc))
+}
+
+fn mirror_pd3_v3<O: VasMirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    parent_hdl: u64,
+    pd3_pa: u64,
+    pd3_sys: bool,
+    pd4_is_shadow_hole: bool,
+    insts: &[u64],
+    scratch: &mut VasMirrorScratch,
+    vid_cnt: &mut u32,
+    sys_cnt: &mut u32,
+) -> Option<(u64, bool)> {
+    let level = if pd4_is_shadow_hole {
+        3u8 | PT_LEVEL_SHADOW_HOLE_BIT
+    } else {
+        3u8
+    };
+    let node = ops.pt_acquire(pd3_pa, pd3_sys, level, parent_hdl)?;
+    let hole_needs_check =
+        pd4_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD3) != 0;
+    if !pd3_sys
+        && node.gcopy_valid
+        && !node.dirty
+        && !node.child_dirty
+        && !node.has_sys_desc
+        && !hole_needs_check
+    {
+        return Some((node.host_dma, node.has_sys_desc));
+    }
+    if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd3) {
+        return None;
+    }
+    let mut node_has_sys_desc = false;
+
+    let mut i: usize = 0;
+    while i < 512 {
+        let e = scratch.g_pd3.get(i).copied().unwrap_or(0);
+        let pd3_is_hole = pd4_is_shadow_hole && i == SHADOW_VA_HOLE_PD3;
+        let h_new = match decode_v3_pde(e, false) {
+            V3PdeTarget::Sparse => V3_CANONICAL_SPARSE_PDE,
+            V3PdeTarget::Vid(c_pa) => {
+                let (cdma, c_has_sys) = mirror_pd2_v3(
+                    ops, sl, node.hdl, c_pa, false, pd3_is_hole, insts, scratch, vid_cnt, sys_cnt,
+                )?;
+                if c_has_sys {
+                    node_has_sys_desc = true;
+                }
+                v3_encode_sys_pde4k(cdma)
+            },
+            V3PdeTarget::Sys(c_pa) => {
+                node_has_sys_desc = true;
+                let (cdma, _) = mirror_pd2_v3(
+                    ops, sl, node.hdl, c_pa, true, pd3_is_hole, insts, scratch, vid_cnt, sys_cnt,
+                )?;
+                v3_encode_sys_pde4k(cdma)
+            },
+            V3PdeTarget::Invalid => 0,
+        };
+        ops.pt_write_host(node.hdl, i, h_new);
+        i = i.saturating_add(1);
+    }
+
+    ops.pt_finish(
+        node.hdl,
+        parent_hdl,
+        pd3_sys,
+        node_has_sys_desc,
+        false,
+        0,
+        false,
+        true,
+        false,
+    );
+    Some((node.host_dma, pd3_sys || node_has_sys_desc))
+}
+
+/// Mirror a full 2-entry GB202 57-bit PD4 VAS root (`g_pd4[0..2]`) down through
+/// `PD3 -> PD2 -> PD1 -> PD0 -> PT_BIG/PT_SMALL` into host SYS_COH mirror tables.
+pub fn vas_mirror_pd4_v3<O: VasMirrorOps>(
+    ops: &mut O,
+    sl: VramSlice,
+    pdb_pa: u64,
+    pdb_sys: bool,
+    g_pd4: &[u64; 2],
+    insts: &[u64],
+    scratch: &mut VasMirrorScratch,
+) -> VasMirrorResult {
+    let mut res = VasMirrorResult {
+        ok: false,
+        pd3_dma: 0,
+        vid_cnt: 0,
+        sys_cnt: 0,
+    };
+    let Some(pd4_node) = ops.pt_acquire(pdb_pa, pdb_sys, 6, 0) else {
+        return res;
+    };
+    let mut pd4_has_sys_desc = false;
+
+    let mut i: usize = 0;
+    while i < 2 {
+        let e = g_pd4.get(i).copied().unwrap_or(0);
+        let pd4_is_hole = i == 0;
+        let h_new = match decode_v3_pde(e, false) {
+            V3PdeTarget::Sparse => V3_CANONICAL_SPARSE_PDE,
+            V3PdeTarget::Vid(c_pa) => match mirror_pd3_v3(
+                ops,
+                sl,
+                pd4_node.hdl,
+                c_pa,
+                false,
+                pd4_is_hole,
+                insts,
+                scratch,
+                &mut res.vid_cnt,
+                &mut res.sys_cnt,
+            ) {
+                Some((cdma, c_has_sys)) => {
+                    if c_has_sys {
+                        pd4_has_sys_desc = true;
+                    }
+                    v3_encode_sys_pde4k(cdma)
+                },
+                None => return res,
+            },
+            V3PdeTarget::Sys(c_pa) => {
+                pd4_has_sys_desc = true;
+                match mirror_pd3_v3(
+                    ops,
+                    sl,
+                    pd4_node.hdl,
+                    c_pa,
+                    true,
+                    pd4_is_hole,
+                    insts,
+                    scratch,
+                    &mut res.vid_cnt,
+                    &mut res.sys_cnt,
+                ) {
+                    Some((cdma, _)) => v3_encode_sys_pde4k(cdma),
+                    None => return res,
+                }
+            },
+            V3PdeTarget::Invalid => 0,
+        };
+        ops.pt_write_host(pd4_node.hdl, i, h_new);
+        i = i.saturating_add(1);
+    }
+
+    ops.pt_finish(
+        pd4_node.hdl,
+        0,
+        pdb_sys,
+        pd4_has_sys_desc,
+        false,
+        0,
+        false,
+        true,
+        true,
+    );
+    res.ok = true;
+    res.pd3_dma = pd4_node.host_dma;
+    res
+}
+
 #[cfg(test)]
 #[allow(
     clippy::indexing_slicing,
@@ -1842,6 +3234,7 @@ mod tests {
 
         let g_pd3 = [pde_vid(0x2000), pde_vid(0x3000), 0, 0];
         let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
             g_pd2: [0; 512],
             g_pd1: [0; 512],
             g_pd0: [0; 512],
@@ -1947,6 +3340,7 @@ mod tests {
 
         let g_pd3 = [pde_vid(0x2000), 0, 0, 0];
         let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
             g_pd2: [0; 512],
             g_pd1: [0; 512],
             g_pd0: [0; 512],
@@ -1995,6 +3389,7 @@ mod tests {
 
         let g_pd3 = [pde_vid(0x2000), 0, 0, 0];
         let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
             g_pd2: [0; 512],
             g_pd1: [0; 512],
             g_pd0: [0; 512],
@@ -2028,5 +3423,183 @@ mod tests {
         assert!(r2.ok);
         assert_eq!(backend.pool[rst_idx].host_entries[510], resv_entry, "reserved PDE on restricted branch must survive refresh");
         assert_eq!(backend.pool[rst_idx].host_entries[511], 0, "shadow hole PD1[511] must remain 0");
+    }
+
+    #[test]
+    fn gmmu_v3_vas_mirror_6level_relocates_vid_strips_sys_priv_and_blocks_shadow_hole() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x2000_0000, // 512 MiB
+        };
+        let inst_base = 0x0020_0000u64;
+        let insts = [inst_base];
+        let mut backend = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+
+        // 6-level V3 hierarchy: PD4[0] -> PD3[0] -> PD2[3] -> PD1[510]=PD0, PD1[511]=shadow hole (MUST be 0!)
+        let mut pd3 = alloc::vec![0u64; 512];
+        pd3[0] = v3_encode_vram_pde4k(0x2000);
+        let mut pd2 = alloc::vec![0u64; 512];
+        pd2[3] = v3_encode_vram_pde4k(0x3000);
+        let mut pd1 = alloc::vec![0u64; 512];
+        pd1[510] = v3_encode_vram_pde4k(0x4000);
+        pd1[511] = v3_encode_vram_pde4k(0x9000); // shadow VA hole — MUST be stripped!
+        let mut pd0 = alloc::vec![0u64; 512];
+        pd0[1] = v3_encode_vram_pde4k(0x5000); // PD0[0].small -> PT_SMALL at 0x5000
+        let mut pt_sml = alloc::vec![0u64; 512];
+        // Leaf 0: VID overlapping inst_base -> MUST get V3 RO bit (0x20) + relocated to sl.base + inst_base
+        pt_sml[0] = 0x1u64 | inst_base | (0x8u64 << 8); // compressible kind 0x8 -> stripped!
+        // Leaf 1: SYS_COH with PRIV bit 4 (0x10) set -> PRIV MUST be cleared!
+        pt_sml[1] = 0x1u64 | (2u64 << 1) | 0x10u64 | 0x0010_0000u64;
+        // Leaf 2: PEER (ap=1) -> MUST be refused (0)!
+        pt_sml[2] = 0x1u64 | (1u64 << 1) | 0x0030_0000u64;
+
+        backend.guest_pages.insert((0x1000, false), pd3);
+        backend.guest_pages.insert((0x2000, false), pd2);
+        backend.guest_pages.insert((0x3000, false), pd1);
+        backend.guest_pages.insert((0x4000, false), pd0);
+        backend.guest_pages.insert((0x5000, false), pt_sml);
+        backend.guest_pages.insert((0x9000, false), alloc::vec![0u64; 512]);
+
+        let g_pd4 = [v3_encode_vram_pde4k(0x1000), 0];
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let r = vas_mirror_pd4_v3(&mut backend, sl, 0x0800, false, &g_pd4, &insts, &mut scratch);
+        assert!(r.ok);
+        assert_eq!(r.vid_cnt, 1);
+        assert_eq!(r.sys_cnt, 1);
+
+        // Verify shadow VA hole stripped on restricted PD1 node
+        let pd1_idx = backend.nodes[&(0x3000, false, 1 | PT_LEVEL_SHADOW_HOLE_BIT)];
+        assert_ne!(backend.pool[pd1_idx].host_entries[510], 0);
+        assert_eq!(backend.pool[pd1_idx].host_entries[511], 0);
+
+        // Verify PT_SMALL leaves
+        let pt_idx = backend.nodes[&(0x5000, false, 4)];
+        let h_vid = backend.pool[pt_idx].host_entries[0];
+        assert_eq!(h_vid & 0x0000_00ff_ffff_f000u64, sl.base + inst_base);
+        assert_ne!(h_vid & 0x20u64, 0, "Astra C1: V3 VAS VID leaf overlapping inst_base MUST set RO bit 5");
+        assert_eq!((h_vid >> 8) & 0x0fu64, 0x6u64, "compressible kind 0x8 must sanitize to 0x6");
+
+        let h_sys = backend.pool[pt_idx].host_entries[1];
+        assert_eq!(h_sys & 0x10u64, 0, "V3 SYS leaf MUST clear PRIV bit 4");
+        assert_eq!(h_sys & 0x000f_ffff_ffff_f000u64, 0x8_0000_0000u64 + 0x0010_0000u64);
+
+        assert_eq!(backend.pool[pt_idx].host_entries[2], 0, "PEER leaf MUST be refused");
+    }
+
+    #[test]
+    fn gmmu_v3_bar1_mirror_splits_64k_overlapping_inst_base() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let inst_base = 0x0020_0000u64;
+        let insts = [inst_base];
+        let mut backend = RecBar1Backend {
+            guest_mem: BTreeMap::new(),
+            vram_writes: Vec::new(),
+            fail_write: false,
+        };
+        let mut pt_big = alloc::vec![0u64; 32];
+        pt_big[0] = 0x1u64 | inst_base; // 64K leaf overlapping inst_base -> must split!
+        pt_big[1] = 0x1u64 | (inst_base + PAGE_64K); // clean 64K leaf
+        backend.guest_mem.insert((0x40_0000, false), pt_big);
+
+        let g_pd0 = [v3_encode_vram_pde_big(0x40_0000), 0u64];
+        let mut pd0_cache = [0u64; 2];
+        let mut pt_hash = [0u64; 2];
+        let mut scratch = Bar1MirrorScratch {
+            tmp_sml: [0; 512],
+            tmp_pt: [0; 32],
+            h_pt: [0; 512],
+        };
+        let st = bar1_mirror_pd0_v3(
+            &mut backend,
+            sl,
+            &g_pd0,
+            1,
+            0x2_0000_0000,
+            0x2_0100_0000,
+            0x100,
+            &insts,
+            &mut pd0_cache,
+            &mut pt_hash,
+            &mut scratch,
+        );
+        assert!(st.ok);
+        assert!(st.has_mapped_vram);
+        assert_eq!(backend.vram_writes.len(), 2);
+        // Big PT slot 0 cleared because split; slot 1 relocated
+        assert_eq!(backend.vram_writes[0].1[0], 0);
+        assert_eq!(backend.vram_writes[0].1[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_64K);
+        // Small PT page 0 (inst_base) MUST be 0; page 1 (inst_base + 4K) MUST be relocated!
+        assert_eq!(backend.vram_writes[1].1[0], 0);
+        assert_eq!(backend.vram_writes[1].1[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_4K);
+    }
+
+    #[test]
+    fn gmmu_walk_v3_detects_smsked_message_kind() {
+        struct LocalMapReader(BTreeMap<(u64, bool), u64>);
+        impl GuestMemReader for LocalMapReader {
+            fn read_guest(&mut self, pa: u64, is_sys: bool, dst: &mut [u8]) -> bool {
+                if dst.len() % 8 != 0 {
+                    return false;
+                }
+                for (i, ch) in dst.chunks_exact_mut(8).enumerate() {
+                    let Some(&v) = self.0.get(&(pa + (i as u64) * 8, is_sys)) else {
+                        return false;
+                    };
+                    ch.copy_from_slice(&v.to_le_bytes());
+                }
+                true
+            }
+        }
+        let mut reader = LocalMapReader(BTreeMap::new());
+        let pd4_pa = 0x10_0000u64;
+        let pd3_pa = 0x11_0000u64;
+        let pd2_pa = 0x12_0000u64;
+        let pd1_pa = 0x13_0000u64;
+        let pd0_pa = 0x14_0000u64;
+        let pt_pa = 0x15_0000u64;
+
+        reader.0.insert((pd4_pa, false), v3_encode_vram_pde4k(pd3_pa));
+        reader.0.insert((pd3_pa, false), v3_encode_vram_pde4k(pd2_pa));
+        reader.0.insert((pd2_pa, false), v3_encode_vram_pde4k(pd1_pa));
+        reader.0.insert((pd1_pa, false), v3_encode_vram_pde4k(pd0_pa));
+        reader.0.insert((pd0_pa, false), 0u64);
+        reader.0.insert((pd0_pa + 8, false), v3_encode_vram_pde4k(pt_pa));
+        // PTE 0: BLACKWELL_USERMODE_A SMSKED_MESSAGE (SYS_COH ap=2, KIND=0xF at bits [11:8], VALID=1)
+        reader.0.insert((pt_pa, false), 0x5u64 | (0xfu64 << 8) | 0x0000_0000_00bb_0000u64);
+        // PTE 1: Ordinary VRAM leaf (VID ap=0, KIND=0)
+        reader.0.insert((pt_pa + 8, false), 0x1u64 | 0x0000_0000_0030_0000u64);
+
+        let w0 = gmmu_walk_v3(
+            &mut reader,
+            WalkRoot::SinglePd4e { pd4e: v3_encode_vram_pde4k(pd3_pa) },
+            0x0090,
+            false,
+        );
+        assert!(w0.found && w0.is_msg_kind && w0.is_sys);
+        assert_eq!(w0.pa_pg, 0x00bb_0000);
+
+        let w1 = gmmu_walk_v3(
+            &mut reader,
+            WalkRoot::SinglePd4e { pd4e: v3_encode_vram_pde4k(pd3_pa) },
+            0x1000,
+            false,
+        );
+        assert!(w1.found && !w1.is_msg_kind && !w1.is_sys);
+        assert_eq!(w1.pa_pg, 0x0030_0000);
     }
 }

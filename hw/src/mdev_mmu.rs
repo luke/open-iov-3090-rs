@@ -1429,14 +1429,11 @@ fn mirror_pd2<O: VasMirrorOps>(
         2u8
     };
     let node = ops.pt_acquire(pd2_pa, pd2_sys, level, parent_hdl)?;
-    let hole_needs_check =
-        pd3_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD2) != 0;
     if !pd2_sys
         && node.gcopy_valid
         && !node.dirty
         && !node.child_dirty
         && !node.has_sys_desc
-        && !hole_needs_check
     {
         return Some((node.host_dma, node.has_sys_desc));
     }
@@ -2506,12 +2503,14 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         let mut native_sml_hdl: u64 = 0;
         let mut g_sml_sparse = false;
         let mut g_sml_loaded = false;
+        let mut native_sml_hash: u64 = 0x51a7_0003u64;
 
         // 1. 4 KiB PT_SMALL (always kept pure/unmutated so shared native PT_SMALL
         //    tables never pick up slot-specific large-page fallback PTEs).
         match decode_v3_pde(g_sml, false) {
             V3PdeTarget::Sparse => {
                 g_sml_sparse = true;
+                native_sml_hash = 0x51a7_0002u64;
                 h_sml = V3_CANONICAL_SPARSE_PDE;
             },
             V3PdeTarget::Vid(s_pa) | V3PdeTarget::Sys(s_pa) => {
@@ -2522,6 +2521,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                 }
                 native_sml_hdl = snode.hdl;
                 if !s_sys && snode.gcopy_valid && !snode.dirty && snode.hash_valid {
+                    native_sml_hash = snode.last_hash ^ 0x51a7_0001u64;
                     h_sml = v3_encode_sys_pde4k(snode.host_dma);
                 } else {
                     if !ops.pt_read_guest(snode.hdl, &mut scratch.g_sml) {
@@ -2529,6 +2529,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     }
                     g_sml_loaded = true;
                     let h = fnv1a_u64s(&scratch.g_sml);
+                    native_sml_hash = h ^ 0x51a7_0001u64;
                     if !snode.hash_valid || snode.last_hash != h {
                         let mut j: usize = 0;
                         while j < 512 {
@@ -2552,86 +2553,92 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         // 2. 2 MiB leaf OR 64 KiB PT_BIG
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
-            // Only reuse cached 2 MiB leaf PDE when it was NOT previously split
-            // (`prev_big != 0`). Previously split slots (`prev_big == 0`) always
-            // rebuild their slot-private synthetic PT_SMALL from current native
-            // PT_SMALL state so updates to a shared PT_SMALL never leave a second
-            // sharing slot with stale synthetic entries.
             if !pd0_was_dirty && prev_big != 0 {
                 h_big = prev_big;
             } else {
                 let (nv_big, spl) =
                     mirror_vas_leaf_v3(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
                 if spl {
-                    if native_sml_hdl != 0
-                        && !g_sml_loaded
-                        && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
-                    {
-                        return None;
-                    }
-                    // Always materialize a slot-private synthetic PT_SMALL node so shared
-                    // native PT_SMALL nodes are never mutated and every slot is rebuilt
-                    // cleanly from current guest state.
                     let synth_key = u64::try_from(i)
                         .ok()
                         .and_then(|v| v.checked_mul(16))
                         .and_then(|off| pd0_pa.checked_add(off))
                         .and_then(|v| v.checked_add(1));
-                    let synth_hdl = if let Some(sk) = synth_key
-                        && let Some(snode) = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)
+                    let snode_synth = if let Some(sk) = synth_key
+                        && let Some(sn) = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)
                     {
-                        h_sml = v3_encode_sys_pde4k(snode.host_dma);
-                        snode.hdl
+                        sn
                     } else {
                         return None;
                     };
-                    if let V3LeafTarget::Sys(base_gpa) = decode_v3_leaf(g_big) {
-                        let mut j: usize = 0;
-                        while j < 512 {
-                            let base_entry = if native_sml_hdl != 0 {
-                                ops.pt_read_host(native_sml_hdl, j)
-                            } else if g_sml_sparse {
-                                V3_CANONICAL_SPARSE_PTE
-                            } else {
-                                0u64
-                            };
-                            // Determine 4 KiB precedence from the *guest* PT_SMALL leaf so a
-                            // valid native leaf whose pin/relocation failed stays `0` (hole)
-                            // instead of being overwritten by the 2 MiB fallback.
-                            let native_valid = native_sml_hdl != 0
-                                && scratch.g_sml.get(j).is_some_and(|&gp| {
-                                    matches!(
-                                        decode_v3_leaf(gp),
-                                        V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
-                                    )
-                                });
-                            if native_valid {
-                                ops.pt_write_host(synth_hdl, j, base_entry);
-                            } else {
-                                let nv = u64::try_from(j)
-                                    .ok()
-                                    .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
-                                    .and_then(|gpa| ops.pin_gpa(gpa))
-                                    .and_then(|(hdma, _)| {
-                                        v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
-                                    })
-                                    .map_or(0, |hpte| {
-                                        *sys_cnt = sys_cnt.saturating_add(1);
-                                        hpte
-                                    });
-                                ops.pt_write_host(
-                                    synth_hdl,
-                                    j,
-                                    if nv != 0 { nv } else { base_entry },
-                                );
-                            }
-                            j = j.saturating_add(1);
+                    let synth_hdl = snode_synth.hdl;
+                    h_sml = v3_encode_sys_pde4k(snode_synth.host_dma);
+                    let want_2m_hash = g_big ^ native_sml_hash ^ 0x2020_0001u64;
+                    if !snode_synth.dirty
+                        && snode_synth.hash_valid
+                        && snode_synth.last_hash == want_2m_hash
+                    {
+                        h_big = 0;
+                    } else {
+                        if native_sml_hdl != 0
+                            && !g_sml_loaded
+                            && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
+                        {
+                            return None;
                         }
-                        ops.pt_finish(
-                            synth_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
-                        );
+                        if let V3LeafTarget::Sys(base_gpa) = decode_v3_leaf(g_big) {
+                            let mut j: usize = 0;
+                            while j < 512 {
+                                let base_entry = if native_sml_hdl != 0 {
+                                    ops.pt_read_host(native_sml_hdl, j)
+                                } else if g_sml_sparse {
+                                    V3_CANONICAL_SPARSE_PTE
+                                } else {
+                                    0u64
+                                };
+                                let native_valid = native_sml_hdl != 0
+                                    && scratch.g_sml.get(j).is_some_and(|&gp| {
+                                        matches!(
+                                            decode_v3_leaf(gp),
+                                            V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
+                                        )
+                                    });
+                                if native_valid {
+                                    ops.pt_write_host(synth_hdl, j, base_entry);
+                                } else {
+                                    let nv = u64::try_from(j)
+                                        .ok()
+                                        .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
+                                        .and_then(|gpa| ops.pin_gpa(gpa))
+                                        .and_then(|(hdma, _)| {
+                                            v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
+                                        })
+                                        .map_or(0, |hpte| {
+                                            *sys_cnt = sys_cnt.saturating_add(1);
+                                            hpte
+                                        });
+                                    ops.pt_write_host(
+                                        synth_hdl,
+                                        j,
+                                        if nv != 0 { nv } else { base_entry },
+                                    );
+                                }
+                                j = j.saturating_add(1);
+                            }
+                            ops.pt_finish(
+                                synth_hdl,
+                                node.hdl,
+                                pd0_sys,
+                                false,
+                                true,
+                                want_2m_hash,
+                                true,
+                                false,
+                                true,
+                            );
+                        }
+                        h_big = 0;
                     }
-                    h_big = 0;
                 } else {
                     h_big = nv_big;
                 }
@@ -2647,48 +2654,12 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     if b_sys {
                         node_has_sys_desc = true;
                     }
+                    let mut big_done = false;
                     if !b_sys && bnode.gcopy_valid && !bnode.dirty && bnode.hash_valid {
-                        h_big = v3_encode_sys_pde_big(bnode.host_dma);
-                    } else {
-                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
-                            return None;
-                        }
-                        let mut any_split = false;
-                        let mut j: usize = 0;
-                        while j < 32 {
-                            let gp = scratch.g_big.get(j).copied().unwrap_or(0);
-                            let (nv, spl) = mirror_vas_leaf_v3(
-                                ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
-                            );
-                            if let Some(dst) = scratch.tmp_big.get_mut(j) {
-                                *dst = nv;
-                            }
-                            if spl {
-                                any_split = true;
-                            }
-                            j = j.saturating_add(1);
-                        }
-                        if !any_split {
-                            j = 0;
-                            while j < 32 {
-                                let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
-                                ops.pt_write_host(bnode.hdl, j, nv);
-                                j = j.saturating_add(1);
-                            }
-                            ops.pt_finish(
-                                bnode.hdl, node.hdl, b_sys, false, true, 0, true, false, true,
-                            );
+                        if (bnode.last_hash & 1u64) != 0 {
                             h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                            big_done = true;
                         } else {
-                            ops.pt_finish(
-                                bnode.hdl, node.hdl, b_sys, false, true, 0, false, false, false,
-                            );
-                            if native_sml_hdl != 0
-                                && !g_sml_loaded
-                                && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
-                            {
-                                return None;
-                            }
                             let synth_key = u64::try_from(i)
                                 .ok()
                                 .and_then(|v| v.checked_mul(16))
@@ -2696,105 +2667,212 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 .and_then(|v| v.checked_add(1));
                             let sk = synth_key?;
                             let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
-                            let synth_hdl = snode.hdl;
-                            h_sml = v3_encode_sys_pde4k(snode.host_dma);
-
-                            // Rebuild every 4 KiB entry of the slot-private synthetic table
-                            // from (native PT_SMALL or 0/sparse) + current 64 KiB windows so
-                            // valid-to-sparse or unsupported-aperture transitions never retain
-                            // stale translations and shared native PT_SMALL is never mutated.
-                            j = 0;
-                            while j < 32 {
-                                let gp = scratch.g_big.get(j).copied().unwrap_or(0);
-                                let mut s: usize = 0;
-                                while s < 16 {
-                                    if let Some(idx) =
-                                        j.checked_mul(16).and_then(|b| b.checked_add(s))
-                                    {
-                                        let base_entry = if native_sml_hdl != 0 {
-                                            ops.pt_read_host(native_sml_hdl, idx)
-                                        } else if g_sml_sparse {
-                                            V3_CANONICAL_SPARSE_PTE
-                                        } else {
-                                            0u64
-                                        };
-                                        let native_valid = native_sml_hdl != 0
-                                            && scratch.g_sml.get(idx).is_some_and(|&sgp| {
-                                                matches!(
-                                                    decode_v3_leaf(sgp),
-                                                    V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
-                                                )
-                                            });
-                                        if native_valid {
-                                            ops.pt_write_host(synth_hdl, idx, base_entry);
-                                        } else if (gp & 1u64) == 0 {
-                                            let out = if v3_pte_is_sparse(gp) && base_entry == 0 {
-                                                V3_CANONICAL_SPARSE_PTE
-                                            } else {
-                                                base_entry
-                                            };
-                                            ops.pt_write_host(synth_hdl, idx, out);
-                                        } else {
-                                            let nv = match v3_pte_ap(gp) {
-                                                Some(Ap::Sys) => {
-                                                    if let V3LeafTarget::Sys(bg) =
-                                                        decode_v3_leaf(gp)
-                                                    {
-                                                        u64::try_from(s)
-                                                            .ok()
-                                                            .and_then(|v| {
-                                                                bg.checked_add(
-                                                                    v.wrapping_mul(PAGE_4K),
-                                                                )
-                                                            })
-                                                            .and_then(|gpa| ops.pin_gpa(gpa))
-                                                            .and_then(|(hdma, _)| {
-                                                                v3_build_sys_leaf_sanitized(
-                                                                    gp, hdma, PAGE_4K,
-                                                                )
-                                                            })
-                                                            .map_or(0, |hpte| {
-                                                                *sys_cnt =
-                                                                    sys_cnt.saturating_add(1);
-                                                                hpte
-                                                            })
-                                                    } else {
-                                                        0
-                                                    }
-                                                },
-                                                Some(Ap::Fb) => u64::try_from(s)
-                                                    .ok()
-                                                    .and_then(|sub| v3_synth_4k_from_large(gp, sub))
-                                                    .map_or(0, |sub_gp| {
-                                                        let r = v3_translate_vas_vid_leaf(
-                                                            sl,
-                                                            sub_gp,
-                                                            PAGE_4K,
-                                                            insts,
-                                                            insts.len(),
-                                                        );
-                                                        if r != 0 {
-                                                            *vid_cnt = vid_cnt.saturating_add(1);
-                                                        }
-                                                        r
-                                                    }),
-                                                None => 0,
-                                            };
-                                            ops.pt_write_host(
-                                                synth_hdl,
-                                                idx,
-                                                if nv != 0 { nv } else { base_entry },
-                                            );
-                                        }
-                                    }
-                                    s = s.saturating_add(1);
-                                }
-                                j = j.saturating_add(1);
+                            let want_synth = bnode.last_hash ^ native_sml_hash ^ 0x6464_0001u64;
+                            if !snode.dirty && snode.hash_valid && snode.last_hash == want_synth {
+                                h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                                h_big = 0;
+                                big_done = true;
                             }
-                            ops.pt_finish(
-                                synth_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
-                            );
-                            h_big = 0;
+                        }
+                    }
+                    if !big_done {
+                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
+                            return None;
+                        }
+                        let b_raw = fnv1a_u64s(&scratch.g_big);
+                        let b_tag_nosplit = b_raw.wrapping_shl(1) | 1u64;
+                        let b_tag_split = b_raw.wrapping_shl(1);
+                        if !bnode.dirty && bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
+                            h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                        } else {
+                            let mut any_split = false;
+                            let mut reuse_split = false;
+                            if !bnode.dirty && bnode.hash_valid && bnode.last_hash == b_tag_split {
+                                any_split = true;
+                                reuse_split = true;
+                            } else {
+                                let mut j: usize = 0;
+                                while j < 32 {
+                                    let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                                    let (nv, spl) = mirror_vas_leaf_v3(
+                                        ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
+                                    );
+                                    if let Some(dst) = scratch.tmp_big.get_mut(j) {
+                                        *dst = nv;
+                                    }
+                                    if spl {
+                                        any_split = true;
+                                    }
+                                    j = j.saturating_add(1);
+                                }
+                            }
+                            if !any_split {
+                                let mut j: usize = 0;
+                                while j < 32 {
+                                    let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
+                                    ops.pt_write_host(bnode.hdl, j, nv);
+                                    j = j.saturating_add(1);
+                                }
+                                ops.pt_finish(
+                                    bnode.hdl,
+                                    node.hdl,
+                                    b_sys,
+                                    false,
+                                    true,
+                                    b_tag_nosplit,
+                                    true,
+                                    false,
+                                    true,
+                                );
+                                h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                            } else {
+                                if !reuse_split {
+                                    ops.pt_finish(
+                                        bnode.hdl,
+                                        node.hdl,
+                                        b_sys,
+                                        false,
+                                        true,
+                                        b_tag_split,
+                                        true,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                let synth_key = u64::try_from(i)
+                                    .ok()
+                                    .and_then(|v| v.checked_mul(16))
+                                    .and_then(|off| pd0_pa.checked_add(off))
+                                    .and_then(|v| v.checked_add(1));
+                                let sk = synth_key?;
+                                let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
+                                let synth_hdl = snode.hdl;
+                                h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                                let want_synth = b_tag_split ^ native_sml_hash ^ 0x6464_0001u64;
+                                if !snode.dirty && snode.hash_valid && snode.last_hash == want_synth
+                                {
+                                    // Unchanged split 64 KiB PT_BIG + native PT_SMALL -> reuse cached synth table.
+                                } else {
+                                    if native_sml_hdl != 0
+                                        && !g_sml_loaded
+                                        && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
+                                    {
+                                        return None;
+                                    }
+                                    // Rebuild every 4 KiB entry of the slot-private synthetic table
+                                    // from (native PT_SMALL or 0/sparse) + current 64 KiB windows so
+                                    // valid-to-sparse or unsupported-aperture transitions never retain
+                                    // stale translations and shared native PT_SMALL is never mutated.
+                                    let mut j: usize = 0;
+                                    while j < 32 {
+                                        let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                                        let mut s: usize = 0;
+                                        while s < 16 {
+                                            if let Some(idx) =
+                                                j.checked_mul(16).and_then(|b| b.checked_add(s))
+                                            {
+                                                let base_entry = if native_sml_hdl != 0 {
+                                                    ops.pt_read_host(native_sml_hdl, idx)
+                                                } else if g_sml_sparse {
+                                                    V3_CANONICAL_SPARSE_PTE
+                                                } else {
+                                                    0u64
+                                                };
+                                                let native_valid = native_sml_hdl != 0
+                                                    && scratch.g_sml.get(idx).is_some_and(|&sgp| {
+                                                        matches!(
+                                                            decode_v3_leaf(sgp),
+                                                            V3LeafTarget::Vid(_)
+                                                                | V3LeafTarget::Sys(_)
+                                                        )
+                                                    });
+                                                if native_valid {
+                                                    ops.pt_write_host(synth_hdl, idx, base_entry);
+                                                } else if (gp & 1u64) == 0 {
+                                                    let out = if v3_pte_is_sparse(gp)
+                                                        && base_entry == 0
+                                                    {
+                                                        V3_CANONICAL_SPARSE_PTE
+                                                    } else {
+                                                        base_entry
+                                                    };
+                                                    ops.pt_write_host(synth_hdl, idx, out);
+                                                } else {
+                                                    let nv = match v3_pte_ap(gp) {
+                                                        Some(Ap::Sys) => {
+                                                            if let V3LeafTarget::Sys(bg) =
+                                                                decode_v3_leaf(gp)
+                                                            {
+                                                                u64::try_from(s)
+                                                                    .ok()
+                                                                    .and_then(|v| {
+                                                                        bg.checked_add(
+                                                                            v.wrapping_mul(PAGE_4K),
+                                                                        )
+                                                                    })
+                                                                    .and_then(|gpa| {
+                                                                        ops.pin_gpa(gpa)
+                                                                    })
+                                                                    .and_then(|(hdma, _)| {
+                                                                        v3_build_sys_leaf_sanitized(
+                                                                            gp, hdma, PAGE_4K,
+                                                                        )
+                                                                    })
+                                                                    .map_or(0, |hpte| {
+                                                                        *sys_cnt = sys_cnt
+                                                                            .saturating_add(1);
+                                                                        hpte
+                                                                    })
+                                                            } else {
+                                                                0
+                                                            }
+                                                        },
+                                                        Some(Ap::Fb) => u64::try_from(s)
+                                                            .ok()
+                                                            .and_then(|sub| {
+                                                                v3_synth_4k_from_large(gp, sub)
+                                                            })
+                                                            .map_or(0, |sub_gp| {
+                                                                let r = v3_translate_vas_vid_leaf(
+                                                                    sl,
+                                                                    sub_gp,
+                                                                    PAGE_4K,
+                                                                    insts,
+                                                                    insts.len(),
+                                                                );
+                                                                if r != 0 {
+                                                                    *vid_cnt =
+                                                                        vid_cnt.saturating_add(1);
+                                                                }
+                                                                r
+                                                            }),
+                                                        None => 0,
+                                                    };
+                                                    ops.pt_write_host(
+                                                        synth_hdl,
+                                                        idx,
+                                                        if nv != 0 { nv } else { base_entry },
+                                                    );
+                                                }
+                                            }
+                                            s = s.saturating_add(1);
+                                        }
+                                        j = j.saturating_add(1);
+                                    }
+                                    ops.pt_finish(
+                                        synth_hdl,
+                                        node.hdl,
+                                        pd0_sys,
+                                        false,
+                                        true,
+                                        want_synth,
+                                        true,
+                                        false,
+                                        true,
+                                    );
+                                }
+                                h_big = 0;
+                            }
                         }
                     }
                 },
@@ -2930,14 +3008,11 @@ fn mirror_pd2_v3<O: VasMirrorOps>(
         2u8
     };
     let node = ops.pt_acquire(pd2_pa, pd2_sys, level, parent_hdl)?;
-    let hole_needs_check =
-        pd3_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD2) != 0;
     if !pd2_sys
         && node.gcopy_valid
         && !node.dirty
         && !node.child_dirty
         && !node.has_sys_desc
-        && !hole_needs_check
     {
         return Some((node.host_dma, node.has_sys_desc));
     }
@@ -3006,14 +3081,11 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
         3u8
     };
     let node = ops.pt_acquire(pd3_pa, pd3_sys, level, parent_hdl)?;
-    let hole_needs_check =
-        pd4_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD3) != 0;
     if !pd3_sys
         && node.gcopy_valid
         && !node.dirty
         && !node.child_dirty
         && !node.has_sys_desc
-        && !hole_needs_check
     {
         return Some((node.host_dma, node.has_sys_desc));
     }

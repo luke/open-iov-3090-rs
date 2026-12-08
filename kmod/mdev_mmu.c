@@ -272,7 +272,8 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 		if (any_multi) {
 			u8 max_dir_lvl = mdev_is_v3(m) ? 3u : 2u;
 			list_for_each_entry(node, &m->pt_list, lnode) {
-				if ((node->level & 0x7fu) <= max_dir_lvl)
+				u8 lvl = node->level & 0x7fu;
+				if (lvl <= max_dir_lvl || (mdev_is_v3(m) && lvl == 6u))
 					node->child_dirty = true;
 			}
 		}
@@ -2566,6 +2567,7 @@ int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m)
 	int rc;
 
 	if (!mdev_bar1_slot_info(d, m->bar1_slot, &bslot) || !m->bar1_scratch ||
+	    mdev_bar1_mmap_end(m, d) <= mdev_bar1_mmap_start(m) ||
 	    READ_ONCE(m->bar1_revoked) || atomic_read(&m->open_count) <= 0)
 		return 0;
 

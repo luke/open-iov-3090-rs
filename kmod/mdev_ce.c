@@ -1646,6 +1646,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 		return false;
 	if (m->teardown_quarantined ||
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE) ||
+	    m->mmu_flush_pending ||
 	    m->ce_reconcile_pending != 0u ||
 	    ((sum->batch_touched_pt || sum->batch_did_phys) && ch->ce_dirty_state != 0u) ||
 	    ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE ||
@@ -2358,6 +2359,11 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			pre_rc = mdev_sync_all_vas(m);
 
 			mutex_lock(&m->chan_lock);
+			if (pre_rc == 0 && m->mmu_flush_pending) {
+				mutex_unlock(&m->chan_lock);
+				pre_rc = mdev_sync_all_vas(m);
+				mutex_lock(&m->chan_lock);
+			}
 			if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_UNMAP_DURING_PREP)) {
 				m->dma_unmap_gen++;
 				injected_unmap = true;
@@ -2379,8 +2385,9 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 						(m->dma_unmap_gen != pre_dma_gen);
 
 				tk.required_mirror_epoch = m->mirror_epoch;
-				tk.pre_sync_ok = (pre_rc == 0) ? 1u : 0u;
-				if (owns && !canceled && pre_rc == 0 && pch->work_token == host_tok)
+				tk.pre_sync_ok = (pre_rc == 0 && !m->mmu_flush_pending) ? 1u : 0u;
+				if (owns && !canceled && pre_rc == 0 && !m->mmu_flush_pending &&
+				    pch->work_token == host_tok)
 					committed = mdev_shadow_commit_and_ring_locked(m, pch, &tk, &sum,
 										       guest_gp_put, batch_pb_ext_base,
 										       host_tok, &overlay_seq, true);

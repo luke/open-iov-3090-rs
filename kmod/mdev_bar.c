@@ -979,6 +979,11 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 					pre_rc = mdev_sync_all_vas(m);
 
 					mutex_lock(&m->chan_lock);
+					if (pre_rc == 0 && m->mmu_flush_pending) {
+						mutex_unlock(&m->chan_lock);
+						pre_rc = mdev_sync_all_vas(m);
+						mutex_lock(&m->chan_lock);
+					}
 					if (ring_db && pre_sync_ci < ARRAY_SIZE(m->chans)) {
 						struct vgpu_guest_chan *pch = &m->chans[pre_sync_ci];
 						bool vm_blocked = m->teardown_quarantined ||
@@ -991,9 +996,10 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						bool pb_ok = false;
 
 						pre_ticket.required_mirror_epoch = m->mirror_epoch;
-						pre_ticket.pre_sync_ok = (pre_rc == 0) ? 1u : 0u;
+						pre_ticket.pre_sync_ok = (pre_rc == 0 && !m->mmu_flush_pending) ? 1u : 0u;
 						pre_ticket.vm_quarantined = vm_blocked ? 1u : 0u;
 						if (owns_pending && !canceled && !vm_blocked && pre_rc == 0 &&
+						    !m->mmu_flush_pending &&
 						    m->ce_reconcile_pending == 0u &&
 						    pch->work_token == host_tok &&
 						    pch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&

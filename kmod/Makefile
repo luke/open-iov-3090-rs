@@ -10,7 +10,7 @@ A := ../target/x86_64-unknown-none/release/libvgpu_staticlib.a
 SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
-	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan vgpu_ce_check_dma \
+	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide vgpu_boot_init vgpu_boot_init_profile vgpu_boot_state \
 	vgpu_boot_check_clean vgpu_boot_wpr_layout vgpu_boot_fwsec_frts \
 	vgpu_boot_preboot_rpcs vgpu_boot_booter_load \
@@ -20,36 +20,36 @@ SYMS := \
 	vgpu_wpr_encode_meta vgpu_wpr_encode_libos_args vgpu_wpr_encode_gsp_args \
 	vgpu_wpr_encode_system_info vgpu_wpr_encode_default_registry \
 	vgpu_boot_fwsec_frts_dma vgpu_boot_booter_load_dma \
-	vgpu_boot_teardown_dma vgpu_boot_submit_rpc vgpu_rpc_decode_record \
-	vgpu_fbheap_storage_size vgpu_fbheap_storage_align vgpu_fbheap_init \
+	vgpu_boot_teardown_dma vgpu_rpc_decode_record \
+	vgpu_fbheap_storage_size vgpu_fbheap_init \
 	vgpu_fbheap_note_rm_alloc vgpu_fbheap_build vgpu_fbheap_scrub_begin \
 	vgpu_fbheap_scrub_submit vgpu_fbheap_scrub_done vgpu_fbheap_alloc_slice \
 	vgpu_fbheap_in_slice vgpu_fbheap_release_slice vgpu_fbheap_avail_slices_v1 \
 	vgpu_rm_probe_static_info vgpu_rm_alloc_host_client \
 	vgpu_rm_get_fb_regions vgpu_rm_free_object \
-	vgpu_guest_bar0_storage_size vgpu_guest_bar0_init \
+	vgpu_guest_bar0_storage_size \
 	vgpu_guest_bar0_init_profile vgpu_guest_bar0_mark_gb202_halted \
 	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
 	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
 	vgpu_guest_bar0_raise_nonstall \
-	vgpu_guest_bar0_state vgpu_guest_bar0_window \
+	vgpu_guest_bar0_window \
 	vgpu_handlemap_storage_size vgpu_handlemap_init \
 	vgpu_handlemap_insert vgpu_handlemap_lookup \
 	vgpu_handlemap_remove vgpu_handlemap_purge_owner \
-	vgpu_tokenmap_storage_size vgpu_tokenmap_storage_align \
+	vgpu_tokenmap_storage_size \
 	vgpu_tokenmap_init vgpu_tokenmap_insert \
 	vgpu_tokenmap_lookup vgpu_tokenmap_remove vgpu_tokenmap_remove_by_host \
 	vgpu_tokenmap_purge_owner \
 	vgpu_rm_raw_rpc vgpu_rpc_encode_reply \
-	vgpu_release_storage_size vgpu_release_storage_align \
+	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
 	vgpu_release_can_restart_same_owner vgpu_release_state \
-	vgpu_chan_submit_init vgpu_chan_submit_begin_prepare \
+	vgpu_chan_submit_begin_prepare \
 	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
 	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
 	vgpu_chan_submit_commit_doorbell \
-	vgpu_fence_queue_storage_size vgpu_fence_queue_storage_align \
+	vgpu_fence_queue_storage_size \
 	vgpu_fence_queue_capacity vgpu_fence_queue_init vgpu_fence_queue_reset \
 	vgpu_fence_queue_push vgpu_fence_queue_get vgpu_fence_queue_retire \
 	vgpu_fence_queue_has_pending vgpu_fence_queue_has_free_slot \
@@ -58,44 +58,34 @@ SYMS := \
 	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
 	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
-	vgpu_policy_internal_ctrl_v1 vgpu_policy_deferred_icmd_v1 \
-	vgpu_policy_foreign_root_v1 vgpu_policy_engine_runlist_v1 vgpu_profile_engine_runlist_v1 \
-	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1 \
-	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 vgpu_ga102_va_indices_v1 \
+	vgpu_policy_foreign_root_v1 vgpu_profile_engine_runlist_v1 \
+	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
-	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
-	vgpu_gmmu_build_vid_leaf_v3 vgpu_bar1_mirror_pd0_v3_ept \
+	vgpu_bar1_mirror_pd0_v3_ept \
 	vgpu_vas_mirror_pd4_v3 vgpu_vas_mirror_node_level_v3 \
-	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
-	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
-	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
+	vgpu_ce_batch_size_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_set_profile_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
 	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
-	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_align_v1 vgpu_ce_shadow_init_v1 \
+	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_init_v1 \
 	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
 	vgpu_ce_shadow_retire_v1 vgpu_ce_shadow_reset_isolated_v1 \
-	vgpu_ce_shadow_stats_v1 vgpu_ce_shadow_rebuild_gpe_v1 \
+	vgpu_ce_shadow_stats_v1 \
 	vgpu_ce_shadow_rebuild_gpe_slot_v1 \
-	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_comp_pb_slot_v1 \
+	vgpu_ce_shadow_build_comp_pb_slot_v1 \
 	vgpu_ce_shadow_build_restore_pb_v1 \
-	vgpu_mdev_handle_rpc_v1 vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
-	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
-	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
-	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
-	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
-	vgpu_rpc_is_tracked_alloc_class_v1 \
+	vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1 \
 	vgpu_fw_parse_elf_profile vgpu_fw_parse_fmc_elf \
 	vgpu_gb202_encode_wpr_meta vgpu_gb202_encode_fmc_boot_params \
-	vgpu_wpr_encode_libos_args_v3 vgpu_wpr_encode_system_info_ex \
+	vgpu_wpr_encode_libos_args_v3 \
 	vgpu_wpr_encode_gb202_system_info vgpu_wpr_encode_gb202_registry \
 	vgpu_boot_gb202_fsp_cot vgpu_boot_teardown_gb202
 
@@ -104,15 +94,15 @@ TCB_SYMS := \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
 	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
-	vgpu_release_storage_size vgpu_release_storage_align \
+	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
 	vgpu_release_can_restart_same_owner vgpu_release_state \
-	vgpu_chan_submit_init vgpu_chan_submit_begin_prepare \
+	vgpu_chan_submit_begin_prepare \
 	vgpu_chan_submit_publish_active vgpu_chan_submit_note_flushed \
 	vgpu_chan_submit_deactivate vgpu_chan_submit_quarantine \
 	vgpu_chan_submit_commit_doorbell \
-	vgpu_fence_queue_storage_size vgpu_fence_queue_storage_align \
+	vgpu_fence_queue_storage_size \
 	vgpu_fence_queue_capacity vgpu_fence_queue_init vgpu_fence_queue_reset \
 	vgpu_fence_queue_push vgpu_fence_queue_get vgpu_fence_queue_retire \
 	vgpu_fence_queue_has_pending vgpu_fence_queue_has_free_slot \
@@ -121,39 +111,29 @@ TCB_SYMS := \
 	vgpu_bar1_sync_init vgpu_bar1_sync_mark_dirty vgpu_bar1_sync_needs \
 	vgpu_bar1_sync_begin vgpu_bar1_sync_finish vgpu_bar1_sync_mark_revoked \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
-	vgpu_policy_internal_ctrl_v1 vgpu_policy_deferred_icmd_v1 \
-	vgpu_policy_foreign_root_v1 vgpu_policy_engine_runlist_v1 vgpu_profile_engine_runlist_v1 \
-	vgpu_build_vid_leaf_v1 vgpu_build_sys_leaf_v1 \
-	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 vgpu_ga102_va_indices_v1 \
+	vgpu_policy_foreign_root_v1 vgpu_profile_engine_runlist_v1 \
+	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 \
 	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
 	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
-	vgpu_translate_bar1_leaf_v1 vgpu_translate_vas_leaf_v1 \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
-	vgpu_gmmu_build_vid_leaf_v3 vgpu_bar1_mirror_pd0_v3_ept \
+	vgpu_bar1_mirror_pd0_v3_ept \
 	vgpu_vas_mirror_pd4_v3 vgpu_vas_mirror_node_level_v3 \
-	vgpu_ce_is_class_v1 vgpu_ce_precopy_entries_valid_v1 \
 	vgpu_ce_precopy_monotonic_valid_v1 \
-	vgpu_ce_precopy_remap_kind_v1 vgpu_ce_plan_phys_vid_v1 \
-	vgpu_ce_batch_size_v1 vgpu_ce_batch_align_v1 vgpu_ce_batch_init_v1 \
+	vgpu_ce_batch_size_v1 vgpu_ce_batch_init_v1 \
 	vgpu_ce_batch_set_profile_v1 \
 	vgpu_ce_batch_carry_skip_v1 vgpu_ce_batch_try_skip_dw_v1 \
 	vgpu_ce_scan_pb_v1 vgpu_ce_batch_finish_v1 \
-	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_align_v1 vgpu_ce_shadow_init_v1 \
+	vgpu_ce_shadow_size_v1 vgpu_ce_shadow_init_v1 \
 	vgpu_ce_shadow_reserve_v1 vgpu_ce_shadow_seal_v1 \
 	vgpu_ce_shadow_abort_unpublished_v1 vgpu_ce_shadow_publish_v1 \
 	vgpu_ce_shadow_retire_v1 vgpu_ce_shadow_reset_isolated_v1 \
-	vgpu_ce_shadow_stats_v1 vgpu_ce_shadow_rebuild_gpe_v1 \
+	vgpu_ce_shadow_stats_v1 \
 	vgpu_ce_shadow_rebuild_gpe_slot_v1 \
-	vgpu_ce_shadow_build_comp_pb_v1 vgpu_ce_shadow_build_comp_pb_slot_v1 \
+	vgpu_ce_shadow_build_comp_pb_slot_v1 \
 	vgpu_ce_shadow_build_restore_pb_v1 \
-	vgpu_mdev_handle_rpc_v1 vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
-	vgpu_rpc_patch_static_info_v1 vgpu_rpc_patch_pci_bar1_v1 \
-	vgpu_rpc_validate_root_handle_v1 vgpu_rpc_remap_chan_upg_v1 \
-	vgpu_rpc_remap_chan_chid_v1 vgpu_rpc_validate_fb_buf_v1 \
-	vgpu_rpc_chan_requests_phys_ce_v1 vgpu_rpc_enforce_chan_flags_v1 \
-	vgpu_rpc_is_tracked_alloc_class_v1 \
+	vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1
 

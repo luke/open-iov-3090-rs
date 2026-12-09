@@ -1,5 +1,5 @@
 //! Audited `#![no_std]` C ABI exports for Phase 5 GSP-RM RPC mediation
-//! (`vgpu_mdev_handle_rpc_v1` and Verus-proved RPC primitives).
+//! (`vgpu_mdev_handle_rpc_v2` and profile-gated RPC helpers).
 
 #![allow(unsafe_code, missing_docs)]
 
@@ -10,16 +10,12 @@ use core::slice;
 use vgpu_core::arch::{
     profile_classify_alloc_kind, profile_from_id, profile_is_tracked_alloc_class,
 };
-use vgpu_core::rpc_med::{
-    AllocClassKind, chan_requests_phys_ce, compute_guest_work_token, enforce_chan_alloc_flags,
-    is_tracked_alloc_class, patch_gsp_static_info, patch_pci_bar1_info, remap_chan_chid,
-    remap_chan_upg, validate_guest_root_alloc_handle, validate_rpc_fb_buf,
-};
+use vgpu_core::rpc_med::{AllocClassKind, compute_guest_work_token};
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_rpc::{
     ChanAllocCommit, ChanShadowPrep, EnginePreAction, GoldenPromoteAction, PromoteEntryMeta,
-    RPC_MAX_CHAN_INSTS, RPC_MAX_CHAN_INSTS_V1, RpcMedOps, RpcRawResult, RpcVmCfg, SingletonClaim,
-    VasReserveLevel, mdev_handle_rpc_v1, mdev_handle_rpc_v2,
+    RPC_MAX_CHAN_INSTS, RpcMedOps, RpcRawResult, RpcVmCfg, SingletonClaim, VasReserveLevel,
+    mdev_handle_rpc_v2,
 };
 
 use crate::{VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -702,48 +698,6 @@ impl RpcMedOps for CRpcOps {
     }
 }
 
-/// Legacy v1 GSP-RM RPC mediator preserving the original 128-entry `inst_snap` ABI contract.
-/// Callers supporting >128 channels MUST use [`vgpu_mdev_handle_rpc_v2`] with explicit `inst_cap`.
-///
-/// # Safety
-/// `cfg`, `ops`, `inst_snap` (128 `u64`s), `req` (`req_len` bytes),
-/// `tx` (`tx_cap` bytes), and `rsp` (`rsp_cap` bytes) must be valid pointers
-/// with disjoint `tx` and `rsp` buffers.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
-    cfg: *const VgpuRpcVmCfgC,
-    ops: *const VgpuRpcMedOpsC,
-    inst_snap: *mut u64,
-    fn_num: u32,
-    rpc_seq: u32,
-    req: *const u8,
-    req_len: usize,
-    tx: *mut u8,
-    tx_cap: usize,
-    rsp: *mut u8,
-    rsp_cap: usize,
-) -> i32 {
-    // SAFETY: Caller upholds the legacy v1 128-entry `inst_snap` contract.
-    unsafe {
-        mdev_handle_rpc_inner(
-            cfg,
-            ops,
-            None,
-            inst_snap,
-            false,
-            fn_num,
-            rpc_seq,
-            req,
-            req_len,
-            tx,
-            tx_cap,
-            rsp,
-            rsp_cap,
-        )
-    }
-}
-
 /// Top-level Rust GSP-RM RPC mediator requiring full `RPC_MAX_CHAN_INSTS` (`256`) `inst_snap` capacity
 /// and an optional checked `UPDATE_BAR_PDE` callback to propagate BAR1 rejection errors to the guest.
 ///
@@ -752,7 +706,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v1(
 /// `tx` (`tx_cap` bytes), and `rsp` (`rsp_cap` bytes) must be valid pointers
 /// with disjoint `tx` and `rsp` buffers.
 #[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
     cfg: *const VgpuRpcVmCfgC,
     ops: *const VgpuRpcMedOpsC,
@@ -774,42 +728,6 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
     if icap != RPC_MAX_CHAN_INSTS {
         return VGPU_ERR_INVAL;
     }
-    // SAFETY: `icap == RPC_MAX_CHAN_INSTS` validated above.
-    unsafe {
-        mdev_handle_rpc_inner(
-            cfg,
-            ops,
-            on_update_bar_pde_checked,
-            inst_snap,
-            true,
-            fn_num,
-            rpc_seq,
-            req,
-            req_len,
-            tx,
-            tx_cap,
-            rsp,
-            rsp_cap,
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-unsafe fn mdev_handle_rpc_inner(
-    cfg: *const VgpuRpcVmCfgC,
-    ops: *const VgpuRpcMedOpsC,
-    on_update_bar_pde_checked: Option<VgpuRpcUpdateBarPdeCheckedFn>,
-    inst_snap: *mut u64,
-    use_v2_256: bool,
-    fn_num: u32,
-    rpc_seq: u32,
-    req: *const u8,
-    req_len: usize,
-    tx: *mut u8,
-    tx_cap: usize,
-    rsp: *mut u8,
-    rsp_cap: usize,
-) -> i32 {
     if cfg.is_null()
         || !cfg.is_aligned()
         || ops.is_null()
@@ -966,19 +884,11 @@ unsafe fn mdev_handle_rpc_inner(
         alloc_tsg_has_slot: c_ops.alloc_tsg_has_slot,
     };
 
-    if use_v2_256 {
-        // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` (256) writable `u64`s.
-        let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS]>() };
-        mdev_handle_rpc_v2(
-            &vm_cfg, &mut rust_ops, inst_arr, fn_num, rpc_seq, req_slice, tx_slice, rsp_slice,
-        );
-    } else {
-        // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS_V1` (128) writable `u64`s.
-        let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS_V1]>() };
-        mdev_handle_rpc_v1(
-            &vm_cfg, &mut rust_ops, inst_arr, fn_num, rpc_seq, req_slice, tx_slice, rsp_slice,
-        );
-    }
+    // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` (256) writable `u64`s.
+    let inst_arr = unsafe { &mut *inst_snap.cast::<[u64; RPC_MAX_CHAN_INSTS]>() };
+    mdev_handle_rpc_v2(
+        &vm_cfg, &mut rust_ops, inst_arr, fn_num, rpc_seq, req_slice, tx_slice, rsp_slice,
+    );
     VGPU_OK
 }
 
@@ -986,204 +896,6 @@ unsafe fn mdev_handle_rpc_inner(
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_rpc_guest_work_token_v1(flags: u32, host_tok: u32) -> u32 {
     compute_guest_work_token(flags, host_tok)
-}
-
-/// Verus-proved `GET_GSP_STATIC_INFO` slice patcher.
-///
-/// # Safety
-/// `buf` must point to `len` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_rpc_patch_static_info_v1(
-    buf: *mut u8,
-    len: usize,
-    slice_size: u64,
-) -> i32 {
-    if buf.is_null() || len == 0 {
-        return VGPU_ERR_INVAL;
-    }
-    // SAFETY: Caller guarantees `buf` points to `len` writable bytes.
-    let s = unsafe { slice::from_raw_parts_mut(buf, len) };
-    if patch_gsp_static_info(s, slice_size) {
-        VGPU_OK
-    } else {
-        VGPU_ERR_INVAL
-    }
-}
-
-/// Verus-proved `BUS_GET_PCI_BAR_INFO` (`0x20801803`) BAR1 clamp.
-///
-/// # Safety
-/// `buf` must point to `len` writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_rpc_patch_pci_bar1_v1(
-    buf: *mut u8,
-    len: usize,
-    guest_bar1_bytes: u64,
-) -> u32 {
-    if buf.is_null() || len == 0 {
-        return 0;
-    }
-    // SAFETY: Caller guarantees `buf` points to `len` writable bytes.
-    let s = unsafe { slice::from_raw_parts_mut(buf, len) };
-    u32::from(patch_pci_bar1_info(s, guest_bar1_bytes))
-}
-
-/// Verus-proved guest `ALLOC_ROOT` handle validation & prefix rewrite.
-///
-/// # Safety
-/// `out_host_hc` must be non-null and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_rpc_validate_root_handle_v1(
-    hc: u32,
-    handle_prefix: u32,
-    is_internal: u32,
-    out_host_hc: *mut u32,
-) -> i32 {
-    if out_host_hc.is_null() || !out_host_hc.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    if let Some(h) = validate_guest_root_alloc_handle(hc, handle_prefix, is_internal != 0) {
-        // SAFETY: `out_host_hc` validated non-null and aligned.
-        unsafe { ptr::write(out_host_hc, h) };
-        VGPU_OK
-    } else {
-        // SAFETY: `out_host_hc` validated non-null and aligned.
-        unsafe { ptr::write(out_host_hc, 0) };
-        VGPU_ERR_DENIED
-    }
-}
-
-/// Verus-proved per-VM USERD page bank remapping.
-///
-/// # Safety
-/// `out_host_cflags` must be non-null and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_rpc_remap_chan_upg_v1(
-    cflags: u32,
-    vm_id: u32,
-    out_host_cflags: *mut u32,
-) -> i32 {
-    if out_host_cflags.is_null() || !out_host_cflags.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    if let Some((hc, _)) = remap_chan_upg(cflags, vm_id) {
-        // SAFETY: `out_host_cflags` validated non-null and aligned.
-        unsafe { ptr::write(out_host_cflags, hc) };
-        VGPU_OK
-    } else {
-        VGPU_ERR_DENIED
-    }
-}
-
-/// Verus-proved per-VM ChID bank remapping.
-///
-/// # Safety
-/// `out_host_chid` must be non-null and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_rpc_remap_chan_chid_v1(
-    chid: u32,
-    vm_id: u32,
-    out_host_chid: *mut u32,
-) -> i32 {
-    if out_host_chid.is_null() || !out_host_chid.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    if let Some((hc, _)) = remap_chan_chid(chid, vm_id) {
-        // SAFETY: `out_host_chid` validated non-null and aligned.
-        unsafe { ptr::write(out_host_chid, hc) };
-        VGPU_OK
-    } else {
-        VGPU_ERR_DENIED
-    }
-}
-
-/// Verus-proved RPC FBMEM buffer validation + Astra C1 `inst_base` exclusion.
-///
-/// # Safety
-/// If `inst_cnt > 0`, `insts` must point to `inst_cnt` readable `u64`s.
-/// `out_hfb` must be non-null and aligned.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn vgpu_rpc_validate_fb_buf_v1(
-    slice_base: u64,
-    slice_size: u64,
-    gpa: u64,
-    esz: u64,
-    check_inst: u32,
-    insts: *const u64,
-    inst_cnt: u32,
-    out_hfb: *mut u64,
-) -> i32 {
-    if out_hfb.is_null() || !out_hfb.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let Ok(ic) = usize::try_from(inst_cnt) else {
-        return VGPU_ERR_INVAL;
-    };
-    let inst_slice: &[u64] = if ic == 0 {
-        &[]
-    } else if insts.is_null() || !insts.is_aligned() {
-        return VGPU_ERR_INVAL;
-    } else {
-        // SAFETY: Caller guarantees `insts` points to `ic` readable `u64`s.
-        unsafe { slice::from_raw_parts(insts, ic) }
-    };
-    let sl = VramSlice {
-        base: slice_base,
-        size: slice_size,
-    };
-    if let Some(h) = validate_rpc_fb_buf(sl, gpa, esz, check_inst != 0, inst_slice, ic) {
-        // SAFETY: `out_hfb` validated non-null and aligned.
-        unsafe { ptr::write(out_hfb, h) };
-        VGPU_OK
-    } else {
-        // SAFETY: `out_hfb` validated non-null and aligned.
-        unsafe { ptr::write(out_hfb, 0) };
-        VGPU_ERR_DENIED
-    }
-}
-
-/// Verus-proved physical-CE capability request predicate (`NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE`).
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_rpc_chan_requests_phys_ce_v1(guest_flags: u32, eng_type: u32) -> u32 {
-    u32::from(chan_requests_phys_ce(guest_flags, eng_type))
-}
-
-/// Verus-proved host channel privilege enforcement (`DENY_PHYSICAL_MODE_CE` + `DENY_AUTH_LEVEL_PRIV`).
-///
-/// # Safety
-/// `out_host_flags` and `out_phys_ce_allowed` must be non-null and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_rpc_enforce_chan_flags_v1(
-    guest_flags: u32,
-    is_shadowed: u32,
-    out_host_flags: *mut u32,
-    out_phys_ce_allowed: *mut u32,
-) -> i32 {
-    if out_host_flags.is_null()
-        || !out_host_flags.is_aligned()
-        || out_phys_ce_allowed.is_null()
-        || !out_phys_ce_allowed.is_aligned()
-    {
-        return VGPU_ERR_INVAL;
-    }
-    let dec = enforce_chan_alloc_flags(guest_flags, is_shadowed != 0);
-    // SAFETY: `out_host_flags` validated non-null and aligned.
-    unsafe {
-        ptr::write(out_host_flags, dec.host_flags);
-    }
-    // SAFETY: `out_phys_ce_allowed` validated non-null and aligned.
-    unsafe {
-        ptr::write(out_phys_ce_allowed, u32::from(dec.phys_ce_allowed));
-    }
-    VGPU_OK
-}
-
-/// Canonical Verus-proved predicate: `1` iff `hcls` is a tracked root or supported
-/// channel allocation class (Astra PR #4 Round-2 #1 single source of truth).
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_rpc_is_tracked_alloc_class_v1(hcls: u32) -> u32 {
-    u32::from(is_tracked_alloc_class(hcls))
 }
 
 /// Profile-gated Verus-proved tracked `GSP_RM_ALLOC` class predicate (`Root` or

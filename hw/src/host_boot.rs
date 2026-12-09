@@ -1,9 +1,7 @@
 //! Explicit GA102 (`570.144`) host bring-up and clean teardown FSM.
 //!
 //! Drives the essential sequence from Inventory A §1a–§1e and §5 over the
-//! [`Mmio`], [`Dma`], [`Clock`], and [`GspQueue`] traits, with optional
-//! [`GtraceRing`] capture of host RPCs (`HQ`/`HR`) and Stage-3e sequencer BAR0
-//! writes (`BW`):
+//! [`Mmio`], [`Dma`], [`Clock`], and [`GspQueue`] traits:
 //!
 //! 1. [`HostBootFsm::check_clean_board`] — verify GA102 (`0x172`), `WPR2_HI == 0`,
 //!    and RISC-V inactive **before** enabling PCI bus-master.
@@ -58,7 +56,6 @@ use crate::gb202::{
     PRIV_ERR_TARGET_LOCKED_MASK, REG_GB202_THERM_I2CS_SCRATCH, fsp_boot_gsp_fmc,
     fsp_clear_frts_sysmem, gb202_wait_gsp_halt, seed_gb202_sys_timer,
 };
-use crate::gtrace::{GtraceRing, ReplyHow, TraceDir};
 use crate::rpc_codec::{
     EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY,
     FN_UNLOADING_GUEST_DRIVER, QUEUE_ELEM_SIZE, RpcHeader, decode_record, encode_record,
@@ -659,14 +656,13 @@ impl HostBootFsm {
     /// If `REG_PTIMER_PLM` (`0x9430`) bit 4 is set, writes `REG_PTIMER_TIME_1`
     /// (`0x9410`, high 32 bits) strictly before `REG_PTIMER_TIME_0` (`0x9400`,
     /// low 32 bits).
-    pub fn step_preboot_rpcs<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    pub fn step_preboot_rpcs<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
         clock: &C,
         queue: &mut Q,
         sys_info_payload: &[u8],
         registry_payload: &[u8],
-        mut trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         let valid_state = match self.profile {
             SupportedProfile::Ga102Rtx3090 => self.state == HostBootState::FwsecFrtsDone,
@@ -693,22 +689,8 @@ impl HostBootFsm {
         }
 
         // Queue fn 72 (GSP_SET_SYSTEM_INFO) and fn 73 (SET_REGISTRY) before Booter Load.
-        self.submit_host_rpc(
-            mmio,
-            clock,
-            queue,
-            FN_GSP_SET_SYSTEM_INFO,
-            sys_info_payload,
-            trace.as_deref_mut(),
-        )?;
-        self.submit_host_rpc(
-            mmio,
-            clock,
-            queue,
-            FN_SET_REGISTRY,
-            registry_payload,
-            trace,
-        )?;
+        self.submit_host_rpc(mmio, queue, FN_GSP_SET_SYSTEM_INFO, sys_info_payload)?;
+        self.submit_host_rpc(mmio, queue, FN_SET_REGISTRY, registry_payload)?;
 
         self.state = HostBootState::PrebootRpcsQueued;
         Ok(())
@@ -894,16 +876,15 @@ impl HostBootFsm {
     }
 
     /// **Stage 3e:** Polls the GSP status queue (up to 60 s, 20 ms interval),
-    /// executing `0x1002 RUN_CPU_SEQUENCER` operations (recording BAR0 writes
-    /// into `trace`) until `0x1001 INIT_DONE` arrives with `rpc_result == 0`.
-    pub fn step_status_until_init_done<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    /// executing `0x1002 RUN_CPU_SEQUENCER` operations until `0x1001 INIT_DONE`
+    /// arrives with `rpc_result == 0`.
+    pub fn step_status_until_init_done<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
         queue: &mut Q,
         app_version: u32,
         libos_args_dma: u64,
-        trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         let mut rx_buf = [0u8; STATUS_RX_BUF_SIZE];
         self.step_status_until_init_done_with_buf(
@@ -915,20 +896,18 @@ impl HostBootFsm {
                 app_version,
                 libos_args_dma,
             },
-            trace,
         )
     }
 
     /// Same as [`Self::step_status_until_init_done`] using a caller-supplied
     /// receive scratch buffer (recommended in stack-constrained kernel builds).
-    pub fn step_status_until_init_done_with_buf<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    pub fn step_status_until_init_done_with_buf<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
         queue: &mut Q,
         rx_buf: &mut [u8],
         ctx: InitDoneCtx,
-        mut trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         if self.state != HostBootState::BooterLoaded {
             return Err(HwError::InvalidParam);
@@ -940,26 +919,10 @@ impl HostBootFsm {
         loop {
             if let Some(n) = queue.poll_status(rx_buf)? {
                 let raw = rx_buf.get(..n).ok_or(HwError::BadProtocol)?;
-                let (elem, rpc, payload) = decode_record(raw)?;
-                if let Some(ring) = trace.as_deref_mut() {
-                    ring.record_rpc(
-                        clock.wall_time_ns(),
-                        TraceDir::Hr,
-                        elem.seq_num,
-                        &rpc,
-                        ReplyHow::None,
-                        payload,
-                    );
-                }
+                let (_elem, rpc, payload) = decode_record(raw)?;
                 match rpc.function {
                     EV_RUN_CPU_SEQUENCER => {
-                        self.execute_cpu_sequencer(
-                            mmio,
-                            clock,
-                            payload,
-                            ctx,
-                            trace.as_deref_mut(),
-                        )?;
+                        self.execute_cpu_sequencer(mmio, clock, payload, ctx)?;
                     }
                     EV_INIT_DONE => {
                         if rpc.rpc_result != 0 {
@@ -1000,12 +963,11 @@ impl HostBootFsm {
     /// 2. Runs FWSEC-SB on GSP falcon and Booter Unload on SEC2 (`SEC2 MB0 == 0`).
     /// 3. Confirms `WPR2_ADDR_HI == 0` and RISC-V inactive; otherwise returns
     ///    [`HwError::QuarantineRequired`].
-    pub fn teardown<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    pub fn teardown<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
         queue: &mut Q,
-        trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         match self.state {
             HostBootState::TornDown => return Ok(()),
@@ -1023,14 +985,7 @@ impl HostBootFsm {
                 // Rule #7: never reset GSP while GSP-RM is alive; send fn 47 and
                 // wait for `GSP MAILBOX0 == 0x8000_0000` first.
                 let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
-                self.submit_host_rpc(
-                    mmio,
-                    clock,
-                    queue,
-                    FN_UNLOADING_GUEST_DRIVER,
-                    &unload_payload,
-                    trace,
-                )?;
+                self.submit_host_rpc(mmio, queue, FN_UNLOADING_GUEST_DRIVER, &unload_payload)?;
                 if let Err(err) = poll_reg(
                     mmio,
                     clock,
@@ -1107,7 +1062,7 @@ impl HostBootFsm {
     ///    `MAILBOX0 = MAILBOX1 = 0xff` (`SEC2 MB0 == 0` required).
     /// 3. Verifies `WPR2_ADDR_HI == 0` and RISC-V inactive.
     #[allow(clippy::too_many_arguments)]
-    pub fn teardown_dma<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    pub fn teardown_dma<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
@@ -1118,7 +1073,6 @@ impl HostBootFsm {
         unload_dma: u64,
         unload_size: u32,
         unload_brom: &BromParams,
-        trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         match self.state {
             HostBootState::TornDown => return Ok(()),
@@ -1134,14 +1088,7 @@ impl HostBootFsm {
             }
             HostBootState::RmInitDone => {
                 let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
-                self.submit_host_rpc(
-                    mmio,
-                    clock,
-                    queue,
-                    FN_UNLOADING_GUEST_DRIVER,
-                    &unload_payload,
-                    trace,
-                )?;
+                self.submit_host_rpc(mmio, queue, FN_UNLOADING_GUEST_DRIVER, &unload_payload)?;
                 if let Err(err) = poll_reg(
                     mmio,
                     clock,
@@ -1231,13 +1178,12 @@ impl HostBootFsm {
     ///    `HALTED` bit 4 + `WPR2_ADDR_HI == 0` (`kgspTeardown_GH100`).
     /// 2. Clears `NV_PBUS_SW_FRTS_INSECURE_*` scratch registers.
     /// 3. Transitions to [`HostBootState::TornDown`].
-    pub fn teardown_gb202<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    pub fn teardown_gb202<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
         queue: &mut Q,
         rx_buf: &mut [u8],
-        trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         if self.profile != SupportedProfile::Gb202Rtx5090 {
             return Err(HwError::InvalidParam);
@@ -1255,14 +1201,7 @@ impl HostBootFsm {
             }
             HostBootState::RmInitDone => {
                 let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
-                self.submit_host_rpc(
-                    mmio,
-                    clock,
-                    queue,
-                    FN_UNLOADING_GUEST_DRIVER,
-                    &unload_payload,
-                    trace,
-                )?;
+                self.submit_host_rpc(mmio, queue, FN_UNLOADING_GUEST_DRIVER, &unload_payload)?;
                 // Drain status-queue events (e.g. 0x101c/0x100c/0x1020) until fn 47 reply arrives
                 // so GSP-RM proceeds to suspend and GSP-FMC ACR tears down WPR2 + halts RISC-V.
                 let t0 = clock.mono_us();
@@ -1398,7 +1337,7 @@ impl HostBootFsm {
     pub fn submit_rpc<M: Mmio, C: Clock, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
-        clock: &C,
+        _clock: &C,
         queue: &mut Q,
         function: u32,
         payload: &[u8],
@@ -1406,24 +1345,15 @@ impl HostBootFsm {
         if self.transport_desynced {
             return Err(HwError::QuarantineRequired);
         }
-        self.submit_host_rpc(
-            mmio,
-            clock,
-            queue,
-            function,
-            payload,
-            Option::<&mut GtraceRing<1>>::None,
-        )
+        self.submit_host_rpc(mmio, queue, function, payload)
     }
 
-    fn submit_host_rpc<M: Mmio, C: Clock, Q: GspQueue, const N: usize>(
+    fn submit_host_rpc<M: Mmio, Q: GspQueue>(
         &mut self,
         mmio: &mut M,
-        clock: &C,
         queue: &mut Q,
         function: u32,
         payload: &[u8],
-        trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::BufferTooSmall)?;
         let seq = self.tx_seq;
@@ -1436,28 +1366,16 @@ impl HostBootFsm {
         queue.submit(record)?;
         mmio.write32(REG_GSP_QUEUE_DOORBELL, 0);
 
-        if let Some(ring) = trace {
-            ring.record_rpc(
-                clock.wall_time_ns(),
-                TraceDir::Hq,
-                seq,
-                &rpc_hdr,
-                ReplyHow::None,
-                payload,
-            );
-        }
-
         self.tx_seq = self.tx_seq.wrapping_add(1);
         Ok(())
     }
 
-    fn execute_cpu_sequencer<M: Mmio, C: Clock, const N: usize>(
+    fn execute_cpu_sequencer<M: Mmio, C: Clock>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
         payload: &[u8],
         ctx: InitDoneCtx,
-        mut trace: Option<&mut GtraceRing<N>>,
     ) -> Result<(), HwError> {
         if payload.len() < SEQ_HDR_SIZE {
             return Err(HwError::BadProtocol);
@@ -1488,23 +1406,22 @@ impl HostBootFsm {
                 cursor,
                 ctx,
             };
-            cursor = self.dispatch_seq_op(mmio, clock, step, trace.as_deref_mut())?;
+            cursor = self.dispatch_seq_op(mmio, clock, step)?;
             self.sequencer_ops_executed = self.sequencer_ops_executed.saturating_add(1);
         }
         Ok(())
     }
 
-    fn dispatch_seq_op<M: Mmio, C: Clock, const N: usize>(
+    fn dispatch_seq_op<M: Mmio, C: Clock>(
         &mut self,
         mmio: &mut M,
         clock: &mut C,
         step: SeqStep<'_>,
-        trace: Option<&mut GtraceRing<N>>,
     ) -> Result<usize, HwError> {
         let cursor = step.cursor;
         match step.op {
-            SEQ_OP_REG_WRITE => exec_seq_reg_write(mmio, clock, step.stream, cursor, trace),
-            SEQ_OP_REG_MODIFY => exec_seq_reg_modify(mmio, clock, step.stream, cursor, trace),
+            SEQ_OP_REG_WRITE => exec_seq_reg_write(mmio, step.stream, cursor),
+            SEQ_OP_REG_MODIFY => exec_seq_reg_modify(mmio, step.stream, cursor),
             SEQ_OP_REG_POLL => exec_seq_reg_poll(mmio, clock, step.stream, cursor),
             SEQ_OP_DELAY_US => {
                 let delay = read_le_u32(step.stream, cursor)
@@ -1572,12 +1489,10 @@ struct SeqStep<'a> {
     ctx: InitDoneCtx,
 }
 
-fn exec_seq_reg_write<M: Mmio, C: Clock, const N: usize>(
+fn exec_seq_reg_write<M: Mmio>(
     mmio: &mut M,
-    clock: &C,
     stream: &[u8],
     cursor: usize,
-    trace: Option<&mut GtraceRing<N>>,
 ) -> Result<usize, HwError> {
     let addr = read_le_u32(stream, cursor).ok_or(HwError::BadProtocol)?;
     let val_off = cursor.checked_add(4).ok_or(HwError::BadProtocol)?;
@@ -1585,19 +1500,14 @@ fn exec_seq_reg_write<M: Mmio, C: Clock, const N: usize>(
     if !seq_addr_valid(addr) {
         return Err(HwError::InvalidParam);
     }
-    if let Some(ring) = trace {
-        ring.record_bar0_write(clock.wall_time_ns(), addr, val);
-    }
     mmio.write32(addr, val);
     cursor.checked_add(8).ok_or(HwError::BadProtocol)
 }
 
-fn exec_seq_reg_modify<M: Mmio, C: Clock, const N: usize>(
+fn exec_seq_reg_modify<M: Mmio>(
     mmio: &mut M,
-    clock: &C,
     stream: &[u8],
     cursor: usize,
-    trace: Option<&mut GtraceRing<N>>,
 ) -> Result<usize, HwError> {
     let addr = read_le_u32(stream, cursor).ok_or(HwError::BadProtocol)?;
     let mask_off = cursor.checked_add(4).ok_or(HwError::BadProtocol)?;
@@ -1609,9 +1519,6 @@ fn exec_seq_reg_modify<M: Mmio, C: Clock, const N: usize>(
     }
     let cur = read_mmio_checked(mmio, addr)?;
     let next = (cur & !mask) | val;
-    if let Some(ring) = trace {
-        ring.record_bar0_write(clock.wall_time_ns(), addr, next);
-    }
     mmio.write32(addr, next);
     cursor.checked_add(12).ok_or(HwError::BadProtocol)
 }

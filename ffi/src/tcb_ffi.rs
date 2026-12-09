@@ -7,13 +7,10 @@
 
 #![allow(unsafe_code, missing_docs)]
 
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 use core::ptr;
 
-use vgpu_core::allowlist::{
-    Action, classify_deferred_icmd, classify_internal_ctrl, engine_runlist_allowed,
-    is_foreign_root_handle,
-};
+use vgpu_core::allowlist::is_foreign_root_handle;
 use vgpu_core::arch::{profile_engine_runlist_allowed, profile_from_id};
 use vgpu_core::bar1_rebar::{
     BAR1_LEGACY_BASE_SLOT, BAR1_LEGACY_PD0_SLOTS, BAR1_LEGACY_SLOT_BYTES, BAR1_PD0_SPAN_BYTES,
@@ -21,7 +18,6 @@ use vgpu_core::bar1_rebar::{
     BAR1_REBAR_SCRATCH_OFF, Bar1Layout, bar1_slot_hw_offset, compute_bar1_layout,
     rebar_slot_pd0_location, rebar_slot_pt_pool_offsets,
 };
-use vgpu_core::leaf::{VolPolicy, build_sys_leaf_sanitized, build_vid_leaf_aligned};
 use vgpu_core::release::{ReleaseError, ReleaseMachine, ReleaseState};
 use vgpu_core::submission::{
     Bar1SyncState, ChannelLifecycle, ChannelSubmitState, DoorbellTicket, FenceProgress, FenceQueue,
@@ -83,11 +79,6 @@ unsafe fn rel_ref<'a>(p: *const VgpuReleaseFsm) -> Result<&'a VgpuReleaseFsm, i3
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_release_storage_size() -> usize {
     size_of::<VgpuReleaseFsm>()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_release_storage_align() -> usize {
-    align_of::<VgpuReleaseFsm>()
 }
 
 /// Initializes a caller-allocated [`VgpuReleaseFsm`] in `Active` state.
@@ -286,31 +277,6 @@ fn store_chan_state(dst: &mut VgpuChanSubmitState, st: ChannelSubmitState) {
     dst.incarnation = st.incarnation;
     dst.mirror_epoch = st.mirror_epoch;
     dst.last_committed_seq = st.last_committed_seq;
-}
-
-/// Initializes a [`VgpuChanSubmitState`] to `Inactive`.
-///
-/// # Safety
-/// `st` must be non-null, aligned, and writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_chan_submit_init(st: *mut VgpuChanSubmitState) -> i32 {
-    if st.is_null() || !st.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let mut out = VgpuChanSubmitState {
-        lifecycle: VGPU_CHAN_LC_INACTIVE,
-        reserved: 0,
-        incarnation: 0,
-        mirror_epoch: 0,
-        last_committed_seq: 0,
-    };
-    store_chan_state(&mut out, ChannelSubmitState::new());
-    #[allow(unsafe_code)]
-    // SAFETY: `st` checked non-null and aligned.
-    unsafe {
-        ptr::write(st, out);
-    }
-    VGPU_OK
 }
 
 /// Transitions a channel slot to `Preparing` with strictly monotonic `next_incarnation`.
@@ -529,11 +495,6 @@ unsafe fn fq_ref<'a>(p: *const VgpuFenceQueue) -> Result<&'a VgpuFenceQueue, i32
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_fence_queue_storage_size() -> usize {
     size_of::<VgpuFenceQueue>()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_fence_queue_storage_align() -> usize {
-    align_of::<VgpuFenceQueue>()
 }
 
 #[unsafe(no_mangle)]
@@ -1237,22 +1198,8 @@ pub unsafe extern "C" fn vgpu_bar1_slot_v1(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Phase 2 Policy, Handle Prefix, Runlist & Leaf Sanitization FFI
+// 6. Phase 2 Policy, Handle Prefix & Runlist FFI
 // ---------------------------------------------------------------------------
-
-/// Context-keyed policy check for `RM_CONTROL` targeting GSP-RM's `hInternalClient`.
-/// Returns `1` if allowed (`NV0000`/`NV0080`/`NV2080`), `0` if denied.
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_policy_internal_ctrl_v1(cmd: u32) -> u32 {
-    u32::from(matches!(classify_internal_ctrl(cmd), Action::Forward))
-}
-
-/// Context-keyed policy check for inner commands inside `DEFERRED_API_V2`.
-/// Returns `1` if allowlisted, `0` if denied.
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_policy_deferred_icmd_v1(icmd: u32) -> u32 {
-    u32::from(matches!(classify_deferred_icmd(icmd), Action::Forward))
-}
 
 /// Check whether a guest-supplied handle is a forged foreign root prefix or
 /// unowned `host_client`. Returns `1` if foreign (reject), `0` if acceptable.
@@ -1268,27 +1215,6 @@ pub extern "C" fn vgpu_policy_foreign_root_v1(
         is_internal != 0,
         host_client,
         owned_in_map != 0,
-    ))
-}
-
-/// Check whether GA102 hardware runlist `req_runlist` is permitted for a
-/// channel with the given engine capability bits. Returns `1` if allowed, `0` if denied.
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_policy_engine_runlist_v1(
-    req_runlist: u32,
-    has_work_token: u32,
-    is_ce: u32,
-    has_gr: u32,
-    is_nvdec: u32,
-    is_nvenc: u32,
-) -> u32 {
-    u32::from(engine_runlist_allowed(
-        req_runlist,
-        has_work_token != 0,
-        is_ce != 0,
-        has_gr != 0,
-        is_nvdec != 0,
-        is_nvenc != 0,
     ))
 }
 
@@ -1313,72 +1239,4 @@ pub extern "C" fn vgpu_profile_engine_runlist_v1(
         is_nvdec != 0,
         is_nvenc != 0,
     ))
-}
-
-/// Build an aligned 4 KiB / 64 KiB / 2 MiB VID_MEM host leaf inside
-/// `[slice_base, slice_base + slice_size)`, sanitizing `KIND`, checking
-/// alignment & slice containment, and optionally forcing `READ_ONLY` (bit 6).
-///
-/// # Safety
-/// `out_hpte` must be non-null, aligned, and valid for writing a `u64`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_build_vid_leaf_v1(
-    slice_base: u64,
-    slice_size: u64,
-    gpte: u64,
-    leaf_bytes: u64,
-    force_ro: u32,
-    vol_policy: u32,
-    out_hpte: *mut u64,
-) -> i32 {
-    if out_hpte.is_null() || !out_hpte.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let vp = match vol_policy {
-        0 => VolPolicy::Guest,
-        1 => VolPolicy::Force1,
-        2 => VolPolicy::Force0,
-        _ => return VGPU_ERR_INVAL,
-    };
-    let sl = VramSlice {
-        base: slice_base,
-        size: slice_size,
-    };
-    let Some(hpte) = build_vid_leaf_aligned(sl, gpte, leaf_bytes, force_ro != 0, vp) else {
-        return VGPU_ERR_INVAL;
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `out_hpte` validated non-null and aligned.
-    unsafe {
-        ptr::write(out_hpte, hpte);
-    }
-    VGPU_OK
-}
-
-/// Sanitize a GA102 `SYS_MEM` leaf (`SYS_COH` or `SYS_NCOH`) targeting
-/// IOMMU-mapped DMA address `hdma` (`4 KiB` / `64 KiB` / `2 MiB` aligned,
-/// 44-bit PFN representable), clearing `PRIV(5)` & reserved bits and
-/// sanitizing `KIND(56..63)`.
-///
-/// # Safety
-/// `out_hpte` must be non-null, aligned, and valid for writing a `u64`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_build_sys_leaf_v1(
-    gpte: u64,
-    hdma: u64,
-    leaf_bytes: u64,
-    out_hpte: *mut u64,
-) -> i32 {
-    if out_hpte.is_null() || !out_hpte.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let Some(hpte) = build_sys_leaf_sanitized(gpte, hdma, leaf_bytes) else {
-        return VGPU_ERR_INVAL;
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `out_hpte` validated non-null and aligned.
-    unsafe {
-        ptr::write(out_hpte, hpte);
-    }
-    VGPU_OK
 }

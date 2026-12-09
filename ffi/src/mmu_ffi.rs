@@ -8,15 +8,10 @@ use core::mem::size_of;
 use core::ptr;
 use core::slice;
 
-use vgpu_core::gmmu_ga102::{
-    Ga102PdeTarget, decode_ga102_pde, ga102_va_indices, translate_bar1_vid_leaf,
-    translate_vas_vid_leaf,
-};
+use vgpu_core::gmmu_ga102::{Ga102PdeTarget, decode_ga102_pde};
 use vgpu_core::gmmu_v3::{
-    V3PdeTarget, decode_v3_pde, v3_build_vid_leaf_aligned, v3_encode_vram_pde_big,
-    v3_encode_vram_pde4k,
+    V3PdeTarget, decode_v3_pde, v3_encode_vram_pde_big, v3_encode_vram_pde4k,
 };
-use vgpu_core::leaf::VolPolicy;
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_mmu::{
     Bar1MirrorOps, Bar1MirrorScratch, GuestMemReader, MAX_WALK_VID_PTS, VasMirrorOps,
@@ -144,32 +139,6 @@ pub unsafe extern "C" fn vgpu_gmmu_decode_pde_v1(
         ptr::write(out_pa, pa);
     }
     tag
-}
-
-/// Extract 5-level GA102 VA indices (`out_idx` = `[pd3, pd2, pd1, pd0, pt_big, pt_small, off4k]`).
-///
-/// # Safety
-/// `out_idx` must point to 7 aligned `u16` elements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_ga102_va_indices_v1(va: u64, out_idx: *mut u16) -> i32 {
-    if out_idx.is_null() || !out_idx.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let idx = ga102_va_indices(va);
-    let arr = [
-        idx.pd3,
-        idx.pd2,
-        idx.pd1,
-        idx.pd0,
-        idx.pt_big,
-        idx.pt_small,
-        idx.off4k,
-    ];
-    // SAFETY: Caller provides 7 aligned u16 elements.
-    unsafe {
-        ptr::write(out_idx.cast::<[u16; 7]>(), arr);
-    }
-    VGPU_OK
 }
 
 // ---------------------------------------------------------------------------
@@ -675,80 +644,6 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd3_v1(
     if r.ok { VGPU_OK } else { VGPU_ERR_INVAL }
 }
 
-/// Direct FFI helper for Astra C1 BAR1 VID leaf translation (exposed for Kani/C).
-///
-/// # Safety
-/// `insts` must be valid for `inst_cnt` u64 elements when `inst_cnt > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_translate_bar1_leaf_v1(
-    slice_base: u64,
-    slice_size: u64,
-    gpte: u64,
-    leaf_bytes: u64,
-    insts: *const u64,
-    inst_cnt: u32,
-) -> u64 {
-    if inst_cnt > 0 && (insts.is_null() || !insts.is_aligned()) {
-        return 0;
-    }
-    let Ok(icnt) = usize::try_from(inst_cnt) else {
-        return 0;
-    };
-    let insts_sl = if icnt == 0 {
-        &[]
-    } else {
-        // SAFETY: `insts` validated non-null and aligned for `icnt` elements.
-        unsafe { slice::from_raw_parts(insts, icnt) }
-    };
-    translate_bar1_vid_leaf(
-        VramSlice {
-            base: slice_base,
-            size: slice_size,
-        },
-        gpte,
-        leaf_bytes,
-        insts_sl,
-        icnt,
-    )
-}
-
-/// Direct FFI helper for Astra C1 VAS VID leaf translation (exposed for Kani/C).
-///
-/// # Safety
-/// `insts` must be valid for `inst_cnt` u64 elements when `inst_cnt > 0`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_translate_vas_leaf_v1(
-    slice_base: u64,
-    slice_size: u64,
-    gpte: u64,
-    leaf_bytes: u64,
-    insts: *const u64,
-    inst_cnt: u32,
-) -> u64 {
-    if inst_cnt > 0 && (insts.is_null() || !insts.is_aligned()) {
-        return 0;
-    }
-    let Ok(icnt) = usize::try_from(inst_cnt) else {
-        return 0;
-    };
-    let insts_sl = if icnt == 0 {
-        &[]
-    } else {
-        // SAFETY: `insts` validated non-null and aligned for `icnt` elements.
-        unsafe { slice::from_raw_parts(insts, icnt) }
-    };
-    translate_vas_vid_leaf(
-        VramSlice {
-            base: slice_base,
-            size: slice_size,
-        },
-        gpte,
-        leaf_bytes,
-        insts_sl,
-        icnt,
-    )
-}
-
 /// Canonical VAS mirror PT-node level tag for `(va, geom_level)` so
 /// `COPY_SERVER_RESERVED_PDES` and `vgpu_vas_mirror_pd3_v1` always acquire the
 /// exact same restricted/ordinary node (Astra PR #4 Round-2 #8).
@@ -846,27 +741,6 @@ pub extern "C" fn vgpu_gmmu_encode_vram_pde4k_v3(vram_pa: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_gmmu_encode_vram_pde_big_v3(vram_pa: u64) -> u64 {
     v3_encode_vram_pde_big(vram_pa)
-}
-
-/// Build a Verus-verified GB202 GMMU V3 VID leaf PTE (`0` if invalid/out of slice).
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_gmmu_build_vid_leaf_v3(
-    slice_base: u64,
-    slice_size: u64,
-    gpte: u64,
-    leaf_bytes: u64,
-) -> u64 {
-    v3_build_vid_leaf_aligned(
-        VramSlice {
-            base: slice_base,
-            size: slice_size,
-        },
-        gpte,
-        leaf_bytes,
-        false,
-        VolPolicy::Guest,
-    )
-    .unwrap_or(0)
 }
 
 /// Execute physical BAR1 PD0 mirroring for GB202 GMMU V3 with Pass-0 `SMSKED_MESSAGE`

@@ -1,4 +1,4 @@
-# open-iov-3090-rs
+# open-iov-rs
 
 > [!IMPORTANT]
 > **Part of the [Open-IOV](https://open-iov.org) project by Arthur Rasmusson ([@arthurrasmusson](https://github.com/arthurrasmusson)).**
@@ -6,7 +6,7 @@
 
 **Experimental VRAM-only Rust vGPU with a formally verified core for NVIDIA GA102 (GeForce RTX 3090) and GB202 (GeForce RTX 5090), firmware `570.144`, on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
-`open-iov-3090-rs` partitions a physical RTX 3090 (GA102) or RTX 5090 (GB202) into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1, a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
+`open-iov-rs` partitions a physical RTX 3090 (GA102) or RTX 5090 (GB202) into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1, a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
 
 Built as part of the **[User & Agents](https://userandagents.org)** community — an open, non-profit community shaping the future of user-agent systems and building software that gives people agency, control, and choice in their digital lives across **Web Platform Change**, **End-User Programming**, and **User-Centered AI** (private, local AI infrastructure and cognitive augmentations).
 
@@ -136,8 +136,8 @@ Pre-releases ship `vgpu_rs-<version>-dkms.tar.gz` containing the Kbuild C source
 
 ```bash
 VER="0.6.0-alpha.1"
-curl -fsSLO "https://github.com/luke/open-iov-3090-rs/releases/download/v${VER}/vgpu_rs-${VER}-dkms.tar.gz"
-curl -fsSLO "https://github.com/luke/open-iov-3090-rs/releases/download/v${VER}/SHA256SUMS"
+curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-dkms.tar.gz"
+curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 
 sudo tar -xzf "vgpu_rs-${VER}-dkms.tar.gz" -C /usr/src/

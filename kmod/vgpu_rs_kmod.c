@@ -964,28 +964,62 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	return 0;
 }
 
+static void kmod_init_boot_ops(struct vgpu_rs_dev *d,
+			       struct vgpu_mmio_ops *mmio,
+			       struct vgpu_clock_ops *clk,
+			       struct vgpu_queue_ops *qops)
+{
+	mmio->ctx = d;
+	mmio->read32 = kmod_mmio_read32;
+	mmio->write32 = kmod_mmio_write32;
+	clk->ctx = d;
+	clk->wall_time_ns = kmod_wall_time_ns;
+	clk->mono_us = kmod_mono_us;
+	clk->delay_us = kmod_delay_us;
+	qops->ctx = d;
+	qops->submit = kmod_queue_submit;
+	qops->poll_status = kmod_queue_poll_status;
+}
+
+static int alloc_log_chunk(struct pci_dev *pdev, struct dma_chunk *c, bool contig)
+{
+	int rc = chunk_alloc(pdev, c, VGPU_LOG_PAGES, contig);
+
+	if (rc == 0)
+		log_chunk_fill_pa_table(c);
+	return rc;
+}
+
+static int kmod_wait_gsp_init_done(struct vgpu_rs_dev *d,
+				   const struct vgpu_mmio_ops *mmio,
+				   const struct vgpu_clock_ops *clk,
+				   const struct vgpu_queue_ops *qops,
+				   u32 app_version)
+{
+	u8 *rx_buf;
+	int32_t rc;
+
+	rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	if (!rx_buf)
+		return -ENOMEM;
+	WRITE_ONCE(d->boot_in_progress, true);
+	rc = vgpu_boot_wait_init_done(&d->boot, mmio, clk, qops,
+				      app_version, d->libos_args.dma,
+				      rx_buf, VGPU_RX_BUF_SIZE);
+	WRITE_ONCE(d->boot_in_progress, false);
+	kvfree(rx_buf);
+	return rc;
+}
+
 int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 			 const void *req, size_t req_len,
 			 u32 *out_rpc_result,
 			 void *out_reply, size_t out_cap,
 			 size_t *out_reply_len)
 {
-	struct vgpu_mmio_ops mmio = {
-		.ctx = d,
-		.read32 = kmod_mmio_read32,
-		.write32 = kmod_mmio_write32,
-	};
-	struct vgpu_clock_ops clk = {
-		.ctx = d,
-		.wall_time_ns = kmod_wall_time_ns,
-		.mono_us = kmod_mono_us,
-		.delay_us = kmod_delay_us,
-	};
-	struct vgpu_queue_ops qops = {
-		.ctx = d,
-		.submit = kmod_queue_submit,
-		.poll_status = kmod_queue_poll_status,
-	};
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	uint32_t res = 0;
 	size_t rlen = 0;
 	int32_t rc;
@@ -993,6 +1027,7 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
 	    !d->rpc_tx_buf || !d->rpc_rx_buf)
 		return -ENODEV;
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 
 	mutex_lock(&d->rpc_lock);
 	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
@@ -1022,11 +1057,12 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 			      u32 h_dev, u32 h_subdev)
 {
-	struct vgpu_mmio_ops mmio = { .ctx = d, .read32 = kmod_mmio_read32, .write32 = kmod_mmio_write32 };
-	struct vgpu_clock_ops clk = { .ctx = d, .wall_time_ns = kmod_wall_time_ns, .mono_us = kmod_mono_us, .delay_us = kmod_delay_us };
-	struct vgpu_queue_ops qops = { .ctx = d, .submit = kmod_queue_submit, .poll_status = kmod_queue_poll_status };
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	int rc;
 
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 	mutex_lock(&d->rpc_lock);
 	rc = vgpu_rm_alloc_host_client(&d->boot, &mmio, &clk, &qops,
 				       d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -1039,13 +1075,14 @@ int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
 int vgpu_rs_host_free_object(struct vgpu_rs_dev *d, u32 h_root,
 			     u32 h_parent, u32 h_object)
 {
-	struct vgpu_mmio_ops mmio = { .ctx = d, .read32 = kmod_mmio_read32, .write32 = kmod_mmio_write32 };
-	struct vgpu_clock_ops clk = { .ctx = d, .wall_time_ns = kmod_wall_time_ns, .mono_us = kmod_mono_us, .delay_us = kmod_delay_us };
-	struct vgpu_queue_ops qops = { .ctx = d, .submit = kmod_queue_submit, .poll_status = kmod_queue_poll_status };
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	int rc;
 
 	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset))
 		return -ENODEV;
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 	mutex_lock(&d->rpc_lock);
 	if (READ_ONCE(d->pf_fatal_reset) || !d->gsp_booted) {
 		mutex_unlock(&d->rpc_lock);
@@ -1098,27 +1135,15 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_sibling
 
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 {
-	struct vgpu_mmio_ops mmio = {
-		.ctx = d,
-		.read32 = kmod_mmio_read32,
-		.write32 = kmod_mmio_write32,
-	};
-	struct vgpu_clock_ops clk = {
-		.ctx = d,
-		.wall_time_ns = kmod_wall_time_ns,
-		.mono_us = kmod_mono_us,
-		.delay_us = kmod_delay_us,
-	};
-	struct vgpu_queue_ops qops = {
-		.ctx = d,
-		.submit = kmod_queue_submit,
-		.poll_status = kmod_queue_poll_status,
-	};
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	int32_t rc;
 	u32 wpr2_hi, rv;
 
 	if (!d)
 		return 0;
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_FAILED) {
 		d->boot_leaked = true;
 		return -EIO;
@@ -1196,22 +1221,9 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 			    u64 wpr_nonwpr_hint)
 {
-	struct vgpu_mmio_ops mmio = {
-		.ctx = d,
-		.read32 = kmod_mmio_read32,
-		.write32 = kmod_mmio_write32,
-	};
-	struct vgpu_clock_ops clk = {
-		.ctx = d,
-		.wall_time_ns = kmod_wall_time_ns,
-		.mono_us = kmod_mono_us,
-		.delay_us = kmod_delay_us,
-	};
-	struct vgpu_queue_ops qops = {
-		.ctx = d,
-		.submit = kmod_queue_submit,
-		.poll_status = kmod_queue_poll_status,
-	};
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	u64 wpr_nonwpr_start;
 	u64 wpr_top;
 	u64 usable_base = 0;
@@ -1220,6 +1232,8 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	struct vgpu_scrub_ticket t0;
 	uint64_t f0 = 0;
 	int32_t rc;
+
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 
 	d->rpc_tx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	d->rpc_rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
@@ -1488,31 +1502,20 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 			       const struct firmware *fw_fmc,
 			       u64 fb_bytes)
 {
-	struct vgpu_mmio_ops mmio = {
-		.ctx = d,
-		.read32 = kmod_mmio_read32,
-		.write32 = kmod_mmio_write32,
-	};
-	struct vgpu_clock_ops clk = {
-		.ctx = d,
-		.wall_time_ns = kmod_wall_time_ns,
-		.mono_us = kmod_mono_us,
-		.delay_us = kmod_delay_us,
-	};
-	struct vgpu_queue_ops qops = {
-		.ctx = d,
-		.submit = kmod_queue_submit,
-		.poll_status = kmod_queue_poll_status,
-	};
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	struct vgpu_elf_sections elf;
 	struct vgpu_riscv_boot_desc bl_desc;
 	struct vgpu_fmc_elf_sections fmc_sec;
 	struct vgpu_system_info_params sys_params;
-	u8 *rx_buf = NULL, *sys_info_buf = NULL, *reg_buf = NULL;
+	u8 *sys_info_buf = NULL, *reg_buf = NULL;
 	size_t sys_info_len = 0, reg_len = 0;
 	u64 gsp_fw_heap_size = 135ULL << 20; /* 135 MiB for 32 GiB GB202 */
 	u32 frts_sysmem_size = 0x100000u;    /* 1 MiB contiguous sysmem FRTS */
 	int32_t rc;
+
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 
 	/* 1. Parse GSP ELF (.fwsignature_gb20x), RISC-V bootloader, and ELF32 GSP-FMC. */
 	rc = vgpu_fw_parse_elf_profile(d->chip.profile_id, fw_gsp->data, fw_gsp->size, &elf);
@@ -1576,30 +1579,21 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 	if (rc)
 		goto out_tmp;
 
-	rc = chunk_alloc(d->pdev, &d->login, VGPU_LOG_PAGES, true);
+	rc = alloc_log_chunk(d->pdev, &d->login, true);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->login);
-
-	rc = chunk_alloc(d->pdev, &d->logintr, VGPU_LOG_PAGES, true);
+	rc = alloc_log_chunk(d->pdev, &d->logintr, true);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->logintr);
-
-	rc = chunk_alloc(d->pdev, &d->logrm, VGPU_LOG_PAGES, true);
+	rc = alloc_log_chunk(d->pdev, &d->logrm, true);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->logrm);
-
-	rc = chunk_alloc(d->pdev, &d->logmnoc, VGPU_LOG_PAGES, true);
+	rc = alloc_log_chunk(d->pdev, &d->logmnoc, true);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->logmnoc);
-
-	rc = chunk_alloc(d->pdev, &d->logkrnl, VGPU_LOG_PAGES, true);
+	rc = alloc_log_chunk(d->pdev, &d->logkrnl, true);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->logkrnl);
 
 	rc = chunk_alloc(d->pdev, &d->notify_op_surf, 1, true);
 	if (rc)
@@ -1728,18 +1722,7 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 	kmod_mmio_write32(d, 0x00110c00u, 0u);
 
 	/* 6. Stage 3e: Wait for GSP-RM EV_INIT_DONE! */
-	rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
-	if (!rx_buf) {
-		rc = -ENOMEM;
-		goto err_hw;
-	}
-	WRITE_ONCE(d->boot_in_progress, true);
-	rc = vgpu_boot_wait_init_done(&d->boot, &mmio, &clk, &qops,
-				      bl_desc.app_version, d->libos_args.dma,
-				      rx_buf, VGPU_RX_BUF_SIZE);
-	WRITE_ONCE(d->boot_in_progress, false);
-	kvfree(rx_buf);
-	rx_buf = NULL;
+	rc = kmod_wait_gsp_init_done(d, &mmio, &clk, &qops, bl_desc.app_version);
 	if (rc != VGPU_OK) {
 		pr_err("vgpu_rs: GB202 Stage 3e INIT_DONE FAILED rc=%d state=%u RISCV=0x%08x MB0=0x%08x\n",
 		       rc, vgpu_boot_state(&d->boot),
@@ -1761,7 +1744,6 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 err_hw:
 	kfree(sys_info_buf);
 	kfree(reg_buf);
-	kvfree(rx_buf);
 	run_teardown_if_needed(d);
 out_tmp:
 	free_boot_staging(d);
@@ -1775,33 +1757,22 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 			      const struct firmware *fw_unload,
 			      u64 fb_bytes)
 {
-	struct vgpu_mmio_ops mmio = {
-		.ctx = d,
-		.read32 = kmod_mmio_read32,
-		.write32 = kmod_mmio_write32,
-	};
-	struct vgpu_clock_ops clk = {
-		.ctx = d,
-		.wall_time_ns = kmod_wall_time_ns,
-		.mono_us = kmod_mono_us,
-		.delay_us = kmod_delay_us,
-	};
-	struct vgpu_queue_ops qops = {
-		.ctx = d,
-		.submit = kmod_queue_submit,
-		.poll_status = kmod_queue_poll_status,
-	};
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
 	struct vgpu_elf_sections elf;
 	struct vgpu_riscv_boot_desc bl_desc;
 	struct vgpu_wpr_layout wpr;
 	struct vgpu_fwsec_v3_desc fwsec_desc;
 	struct vgpu_system_info_params sys_params;
-	u8 *rom_buf = NULL, *rx_buf = NULL;
+	u8 *rom_buf = NULL;
 	u8 *sys_info_buf = NULL, *reg_buf = NULL;
 	u32 rom_len = 0, gsp_fuse_raw, gsp_fuse_ver = 0, sec2_fuse_ver = 0;
 	u32 load_sig_idx = 0, unload_sig_idx = 0;
 	size_t sys_info_len = 0, reg_len = 0;
 	int32_t rc;
+
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 
 	/* 1. Parse ELF (.fwimage + .fwsignature_ga10x) & bootloader desc in Rust. */
 	rc = vgpu_fw_parse_elf(fw_gsp->data, fw_gsp->size, &elf);
@@ -1921,15 +1892,12 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 	if (rc)
 		goto out_tmp;
 
-	rc = chunk_alloc(d->pdev, &d->login, VGPU_LOG_PAGES, false);
+	rc = alloc_log_chunk(d->pdev, &d->login, false);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->login);
-
-	rc = chunk_alloc(d->pdev, &d->logrm, VGPU_LOG_PAGES, false);
+	rc = alloc_log_chunk(d->pdev, &d->logrm, false);
 	if (rc)
 		goto out_tmp;
-	log_chunk_fill_pa_table(&d->logrm);
 
 	rc = queue_init(d->pdev, &d->queue);
 	if (rc)
@@ -2018,18 +1986,7 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 		sec2_fuse_ver, kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
 
 	/* 10. Stage 3e: RUN_CPU_SEQUENCER + CORE_RESUME -> INIT_DONE. */
-	rx_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
-	if (!rx_buf) {
-		rc = -ENOMEM;
-		goto err_hw;
-	}
-	WRITE_ONCE(d->boot_in_progress, true);
-	rc = vgpu_boot_wait_init_done(&d->boot, &mmio, &clk, &qops,
-				      bl_desc.app_version, d->libos_args.dma,
-				      rx_buf, VGPU_RX_BUF_SIZE);
-	WRITE_ONCE(d->boot_in_progress, false);
-	kvfree(rx_buf);
-	rx_buf = NULL;
+	rc = kmod_wait_gsp_init_done(d, &mmio, &clk, &qops, bl_desc.app_version);
 	if (rc != VGPU_OK) {
 		pr_err("vgpu_rs: Stage 3e INIT_DONE FAILED rc=%d state=%u\n",
 		       rc, vgpu_boot_state(&d->boot));
@@ -2050,7 +2007,6 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 err_hw:
 	kfree(sys_info_buf);
 	kfree(reg_buf);
-	kvfree(rx_buf);
 	run_teardown_if_needed(d);
 out_tmp:
 	vfree(rom_buf);

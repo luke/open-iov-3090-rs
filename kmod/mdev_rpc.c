@@ -1332,6 +1332,14 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				ch->is_nvenc_chan = true;
 			}
 			ch->active = true;
+			if (k + 1u > m->chan_hi_water)
+				m->chan_hi_water = k + 1u;
+			if (!ch->inst_is_sys && ch->inst_base) {
+				set_bit((unsigned long)(((ch->inst_base + 0x200u) >> 12) & 0xfffULL),
+					m->inst_pdb_bloom);
+				set_bit((unsigned long)(((ch->inst_base + 0x207u) >> 12) & 0xfffULL),
+					m->inst_pdb_bloom);
+			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
 			 * under chan_lock, so mark committed and clear rpc_alloc_inflight under pin_lock. */
@@ -1672,6 +1680,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			levels[k].pa = (u64)nd->dma;
 			levels[k].ap = 4u; /* GMMU_APERTURE_SYS_COH */
 		}
+		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 		for (k = 0; k + 1u < cnt; k++) {
 			u8 ps = levels[k].page_shift;
 			u32 mask = is_v3 ? ((ps == 56u) ? 1u : 0x1ffu) : ((ps == 47u) ? 3u : 0x1ffu);
@@ -2105,6 +2114,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 		for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 			if (m->chans[k].active && m->chans[k].hc == hr) {
 				unsigned long pflags;
+				u64 freed_inst = (!m->chans[k].inst_is_sys) ? m->chans[k].inst_base : 0ULL;
 				mutex_lock(&m->map_lock);
 				if (m->chans[k].token_bound) {
 					vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
@@ -2122,6 +2132,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				m->chans[k].active = false;
 				m->chans[k].inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				if (freed_inst)
+					mdev_invalidate_inst_base_ptes(m, freed_inst);
 			}
 		}
 		for (k = 0; k < ARRAY_SIZE(m->tsgs); k++) {
@@ -2176,6 +2188,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (ch->active && ch->hc == hr &&
 			    (ch->ho == ho || ch->hp == ho || (ch->h_dev && ch->h_dev == ho))) {
 				unsigned long pflags;
+				u64 freed_inst = (!ch->inst_is_sys) ? ch->inst_base : 0ULL;
 				mutex_lock(&m->map_lock);
 				if (ch->token_bound) {
 					vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
@@ -2193,6 +2206,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				ch->active = false;
 				ch->inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				if (freed_inst)
+					mdev_invalidate_inst_base_ptes(m, freed_inst);
 			}
 		}
 		/* Confirmed Object FREE of `(hr, ho)`: promote ONLY an unresolved shadow

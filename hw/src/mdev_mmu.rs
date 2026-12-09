@@ -909,7 +909,8 @@ pub struct VasMirrorResult {
 }
 
 /// Translate a single leaf PTE (`4K`, `64K`, or `2M`) for a channel VAS,
-/// returning `(host_pte, need_split)`.
+/// returning `(host_pte, need_split)`. Sets `*pin_failed = true` if a SYS
+/// backing pin failed so callers keep the table hash invalid and retryable.
 fn mirror_vas_leaf<O: VasMirrorOps>(
     ops: &mut O,
     sl: VramSlice,
@@ -918,6 +919,7 @@ fn mirror_vas_leaf<O: VasMirrorOps>(
     insts: &[u64],
     vid_cnt: &mut u32,
     sys_cnt: &mut u32,
+    pin_failed: &mut bool,
 ) -> (u64, bool) {
     match decode_ga102_leaf(gpte) {
         Ga102LeafTarget::Sparse => (CANONICAL_SPARSE, false),
@@ -931,6 +933,7 @@ fn mirror_vas_leaf<O: VasMirrorOps>(
         },
         Ga102LeafTarget::Sys(g_gpa) => {
             let Some((dma0, in_2m)) = ops.pin_gpa(g_gpa) else {
+                *pin_failed = true;
                 return (0, false);
             };
             if leaf_bytes > PAGE_4K {
@@ -945,6 +948,7 @@ fn mirror_vas_leaf<O: VasMirrorOps>(
                             return (0, true);
                         };
                         let Some((dma, _)) = ops.pin_gpa(page_gpa) else {
+                            *pin_failed = true;
                             return (0, false);
                         };
                         if (dma & 0xfffu64) != 0
@@ -1023,14 +1027,25 @@ fn mirror_pd0<O: VasMirrorOps>(
                     }
                     let h = fnv1a_u64s(&scratch.g_sml);
                     if !snode.hash_valid || snode.last_hash != h {
+                        let mut sml_pin_fail = false;
                         let mut j: usize = 0;
                         while j < 512 {
                             let gp = scratch.g_sml.get(j).copied().unwrap_or(0);
                             let (nv, _) = mirror_vas_leaf(
-                                ops, sl, gp, PAGE_4K, insts, vid_cnt, sys_cnt,
+                                ops,
+                                sl,
+                                gp,
+                                PAGE_4K,
+                                insts,
+                                vid_cnt,
+                                sys_cnt,
+                                &mut sml_pin_fail,
                             );
                             ops.pt_write_host(snode.hdl, j, nv);
                             j = j.saturating_add(1);
+                        }
+                        if sml_pin_fail {
+                            node_has_sys_desc = true;
                         }
                         ops.pt_finish(
                             snode.hdl,
@@ -1039,7 +1054,7 @@ fn mirror_pd0<O: VasMirrorOps>(
                             false,
                             true,
                             h,
-                            true,
+                            !sml_pin_fail,
                             false,
                             true,
                         );
@@ -1053,46 +1068,85 @@ fn mirror_pd0<O: VasMirrorOps>(
         // 2. 2 MiB leaf OR 64 KiB PT_BIG
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
-            let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
-            if !pd0_was_dirty && (prev_big != 0 || prev_sml != 0) {
+            if !pd0_was_dirty && prev_big != 0 {
                 h_big = prev_big;
-                h_sml = prev_sml;
             } else {
-                let (nv_big, spl) =
-                    mirror_vas_leaf(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
+                let mut leaf_pin_fail = false;
+                let (nv_big, spl) = mirror_vas_leaf(
+                    ops,
+                    sl,
+                    g_big,
+                    WIN_2M,
+                    insts,
+                    vid_cnt,
+                    sys_cnt,
+                    &mut leaf_pin_fail,
+                );
+                if leaf_pin_fail {
+                    node_has_sys_desc = true;
+                }
                 if spl {
                     let synth_key = u64::try_from(i)
                         .ok()
                         .and_then(|v| v.checked_mul(16))
                         .and_then(|off| pd0_pa.checked_add(off))
                         .and_then(|v| v.checked_add(1));
-                    if sml_hdl == 0
+                    let had_g_sml = sml_hdl != 0;
+                    let mut synth_reuse = false;
+                    let want_2m_hash = g_big ^ 0x2020_0001u64;
+                    if !had_g_sml
                         && let Some(sk) = synth_key
                         && let Some(snode) = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)
                     {
                         sml_hdl = snode.hdl;
                         h_sml = encode_sys_pde4k(0, snode.host_dma);
+                        if snode.hash_valid && snode.last_hash == want_2m_hash {
+                            synth_reuse = true;
+                        }
                     }
-                    if sml_hdl != 0
+                    if !synth_reuse
+                        && sml_hdl != 0
                         && let Ga102LeafTarget::Sys(base_gpa) = decode_ga102_leaf(g_big)
                     {
+                        let mut split_pin_fail = false;
                         let mut j: usize = 0;
                         while j < 512 {
-                            let nv = u64::try_from(j)
+                            let pinned = u64::try_from(j)
                                 .ok()
                                 .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
-                                .and_then(|gpa| ops.pin_gpa(gpa))
-                                .and_then(|(hdma, _)| {
-                                    build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
-                                })
-                                .map_or(0, |hpte| {
+                                .and_then(|gpa| ops.pin_gpa(gpa));
+                            let nv = if let Some((hdma, _)) = pinned {
+                                build_sys_leaf_sanitized(g_big, hdma, PAGE_4K).map_or(0, |hpte| {
                                     *sys_cnt = sys_cnt.saturating_add(1);
                                     hpte
-                                });
+                                })
+                            } else {
+                                split_pin_fail = true;
+                                0
+                            };
                             ops.pt_write_host(sml_hdl, j, nv);
                             j = j.saturating_add(1);
                         }
-                        ops.pt_finish(sml_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true);
+                        if split_pin_fail {
+                            node_has_sys_desc = true;
+                        }
+                        if had_g_sml {
+                            ops.pt_finish(
+                                sml_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
+                            );
+                        } else {
+                            ops.pt_finish(
+                                sml_hdl,
+                                node.hdl,
+                                pd0_sys,
+                                false,
+                                true,
+                                want_2m_hash,
+                                !split_pin_fail,
+                                false,
+                                true,
+                            );
+                        }
                     }
                     h_big = 0;
                 } else {
@@ -1110,91 +1164,198 @@ fn mirror_pd0<O: VasMirrorOps>(
                     if b_sys {
                         node_has_sys_desc = true;
                     }
+                    let mut big_done = false;
                     if !b_sys && bnode.gcopy_valid && !bnode.dirty && bnode.hash_valid {
-                        h_big = encode_sys_pde_big(g_big, bnode.host_dma);
-                    } else {
-                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
-                            return None;
-                        }
-                        let mut any_split = false;
-                        let mut j: usize = 0;
-                        while j < 32 {
-                            let gp = scratch.g_big.get(j).copied().unwrap_or(0);
-                            let (nv, spl) = mirror_vas_leaf(
-                                ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
-                            );
-                            if let Some(dst) = scratch.tmp_big.get_mut(j) {
-                                *dst = nv;
-                            }
-                            if spl {
-                                any_split = true;
-                            }
-                            j = j.saturating_add(1);
-                        }
-                        if !any_split {
-                            j = 0;
-                            while j < 32 {
-                                let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
-                                ops.pt_write_host(bnode.hdl, j, nv);
-                                j = j.saturating_add(1);
-                            }
-                            ops.pt_finish(
-                                bnode.hdl, node.hdl, b_sys, false, true, 0, true, false, true,
-                            );
+                        if (bnode.last_hash & 1u64) != 0 {
                             h_big = encode_sys_pde_big(g_big, bnode.host_dma);
-                        } else {
-                            ops.pt_finish(
-                                bnode.hdl, node.hdl, b_sys, false, true, 0, false, false, false,
-                            );
-                            let had_g_sml = sml_hdl != 0;
+                            big_done = true;
+                        } else if sml_hdl == 0 {
                             let synth_key = u64::try_from(i)
                                 .ok()
                                 .and_then(|v| v.checked_mul(16))
                                 .and_then(|off| pd0_pa.checked_add(off))
                                 .and_then(|v| v.checked_add(1));
-                            if sml_hdl == 0 {
-                                let sk = synth_key?;
-                                let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
-                                sml_hdl = snode.hdl;
+                            let sk = synth_key?;
+                            let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
+                            let want_synth = bnode.last_hash ^ 0x6464_0001u64;
+                            if snode.hash_valid && snode.last_hash == want_synth {
                                 h_sml = encode_sys_pde4k(0, snode.host_dma);
+                                h_big = 0;
+                                big_done = true;
                             }
-                            if sml_hdl != 0 {
-                                j = 0;
+                        }
+                    }
+                    if !big_done {
+                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
+                            return None;
+                        }
+                        let b_mixed = fnv1a_u64s(&scratch.g_big);
+                        let b_tag_nosplit = b_mixed | 1u64;
+                        let b_tag_split = b_mixed & !1u64;
+                        if bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
+                            h_big = encode_sys_pde_big(g_big, bnode.host_dma);
+                        } else {
+                            let mut any_split = false;
+                            let mut reuse_split = false;
+                            let mut big_pin_fail = false;
+                            if bnode.hash_valid && bnode.last_hash == b_tag_split {
+                                any_split = true;
+                                reuse_split = true;
+                            } else {
+                                let mut j: usize = 0;
                                 while j < 32 {
                                     let gp = scratch.g_big.get(j).copied().unwrap_or(0);
-                                    if (gp & 1u64) == 0 {
-                                        if (gp & 0x8u64) != 0 {
-                                            let mut s: usize = 0;
-                                            while s < 16 {
-                                                if let Some(idx) =
-                                                    j.checked_mul(16).and_then(|b| b.checked_add(s))
-                                                    && ops.pt_read_host(sml_hdl, idx) == 0
-                                                {
-                                                    ops.pt_write_host(
-                                                        sml_hdl,
-                                                        idx,
-                                                        CANONICAL_SPARSE,
-                                                    );
+                                    let (nv, spl) = mirror_vas_leaf(
+                                        ops,
+                                        sl,
+                                        gp,
+                                        PAGE_64K,
+                                        insts,
+                                        vid_cnt,
+                                        sys_cnt,
+                                        &mut big_pin_fail,
+                                    );
+                                    if let Some(dst) = scratch.tmp_big.get_mut(j) {
+                                        *dst = nv;
+                                    }
+                                    if spl {
+                                        any_split = true;
+                                    }
+                                    j = j.saturating_add(1);
+                                }
+                                if big_pin_fail {
+                                    node_has_sys_desc = true;
+                                }
+                            }
+                            if !any_split {
+                                let mut j: usize = 0;
+                                while j < 32 {
+                                    let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
+                                    ops.pt_write_host(bnode.hdl, j, nv);
+                                    j = j.saturating_add(1);
+                                }
+                                ops.pt_finish(
+                                    bnode.hdl,
+                                    node.hdl,
+                                    b_sys,
+                                    false,
+                                    true,
+                                    b_tag_nosplit,
+                                    !big_pin_fail,
+                                    false,
+                                    true,
+                                );
+                                h_big = encode_sys_pde_big(g_big, bnode.host_dma);
+                            } else {
+                                if !reuse_split {
+                                    ops.pt_finish(
+                                        bnode.hdl,
+                                        node.hdl,
+                                        b_sys,
+                                        false,
+                                        true,
+                                        b_tag_split,
+                                        !big_pin_fail,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                let had_g_sml = sml_hdl != 0;
+                                let mut synth_reuse = false;
+                                let want_synth = b_tag_split ^ 0x6464_0001u64;
+                                if !had_g_sml {
+                                    let synth_key = u64::try_from(i)
+                                        .ok()
+                                        .and_then(|v| v.checked_mul(16))
+                                        .and_then(|off| pd0_pa.checked_add(off))
+                                        .and_then(|v| v.checked_add(1));
+                                    let sk = synth_key?;
+                                    let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
+                                    sml_hdl = snode.hdl;
+                                    h_sml = encode_sys_pde4k(0, snode.host_dma);
+                                    if snode.hash_valid && snode.last_hash == want_synth {
+                                        synth_reuse = true;
+                                    }
+                                }
+                                if !synth_reuse && sml_hdl != 0 {
+                                    let mut synth_pin_fail = false;
+                                    let mut j: usize = 0;
+                                    while j < 32 {
+                                        let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                                        if (gp & 1u64) == 0 {
+                                            if (gp & 0x8u64) != 0 {
+                                                let mut s: usize = 0;
+                                                while s < 16 {
+                                                    if let Some(idx) = j
+                                                        .checked_mul(16)
+                                                        .and_then(|b| b.checked_add(s))
+                                                        && (!had_g_sml
+                                                            || ops.pt_read_host(sml_hdl, idx) == 0)
+                                                    {
+                                                        ops.pt_write_host(
+                                                            sml_hdl,
+                                                            idx,
+                                                            CANONICAL_SPARSE,
+                                                        );
+                                                    }
+                                                    s = s.saturating_add(1);
                                                 }
-                                                s = s.saturating_add(1);
-                                            }
-                                        } else if !had_g_sml {
-                                            let mut s: usize = 0;
-                                            while s < 16 {
-                                                if let Some(idx) =
-                                                    j.checked_mul(16).and_then(|b| b.checked_add(s))
-                                                {
-                                                    ops.pt_write_host(sml_hdl, idx, 0);
+                                            } else if !had_g_sml {
+                                                let mut s: usize = 0;
+                                                while s < 16 {
+                                                    if let Some(idx) = j
+                                                        .checked_mul(16)
+                                                        .and_then(|b| b.checked_add(s))
+                                                    {
+                                                        ops.pt_write_host(sml_hdl, idx, 0);
+                                                    }
+                                                    s = s.saturating_add(1);
                                                 }
-                                                s = s.saturating_add(1);
                                             }
-                                        }
-                                    } else {
-                                        match pte_ap(gp) {
-                                            Some(Ap::Sys) => {
-                                                if let Ga102LeafTarget::Sys(bg) =
-                                                    decode_ga102_leaf(gp)
-                                                {
+                                        } else {
+                                            match pte_ap(gp) {
+                                                Some(Ap::Sys) => {
+                                                    if let Ga102LeafTarget::Sys(bg) =
+                                                        decode_ga102_leaf(gp)
+                                                    {
+                                                        let mut s: usize = 0;
+                                                        while s < 16 {
+                                                            if let Some(idx) = j
+                                                                .checked_mul(16)
+                                                                .and_then(|b| b.checked_add(s))
+                                                            {
+                                                                let pinned = u64::try_from(s)
+                                                                    .ok()
+                                                                    .and_then(|v| {
+                                                                        bg.checked_add(
+                                                                            v.wrapping_mul(PAGE_4K),
+                                                                        )
+                                                                    })
+                                                                    .and_then(|gpa| {
+                                                                        ops.pin_gpa(gpa)
+                                                                    });
+                                                                let nv = if let Some((hdma, _)) =
+                                                                    pinned
+                                                                {
+                                                                    build_sys_leaf_sanitized(
+                                                                        gp, hdma, PAGE_4K,
+                                                                    )
+                                                                    .map_or(0, |hpte| {
+                                                                        *sys_cnt = sys_cnt
+                                                                            .saturating_add(1);
+                                                                        hpte
+                                                                    })
+                                                                } else {
+                                                                    synth_pin_fail = true;
+                                                                    0
+                                                                };
+                                                                ops.pt_write_host(sml_hdl, idx, nv);
+                                                            }
+                                                            s = s.saturating_add(1);
+                                                        }
+                                                    }
+                                                },
+                                                Some(Ap::Fb) => {
                                                     let mut s: usize = 0;
                                                     while s < 16 {
                                                         if let Some(idx) = j
@@ -1203,69 +1364,57 @@ fn mirror_pd0<O: VasMirrorOps>(
                                                         {
                                                             let nv = u64::try_from(s)
                                                                 .ok()
-                                                                .and_then(|v| {
-                                                                    bg.checked_add(
-                                                                        v.wrapping_mul(PAGE_4K),
-                                                                    )
+                                                                .and_then(|sub| {
+                                                                    synth_4k_from_large(gp, sub)
                                                                 })
-                                                                .and_then(|gpa| ops.pin_gpa(gpa))
-                                                                .and_then(|(hdma, _)| {
-                                                                    build_sys_leaf_sanitized(
-                                                                        gp, hdma, PAGE_4K,
-                                                                    )
-                                                                })
-                                                                .map_or(0, |hpte| {
-                                                                    *sys_cnt =
-                                                                        sys_cnt.saturating_add(1);
-                                                                    hpte
+                                                                .map_or(0, |sub_gp| {
+                                                                    let r = translate_vas_vid_leaf(
+                                                                        sl,
+                                                                        sub_gp,
+                                                                        PAGE_4K,
+                                                                        insts,
+                                                                        insts.len(),
+                                                                    );
+                                                                    if r != 0 {
+                                                                        *vid_cnt = vid_cnt
+                                                                            .saturating_add(1);
+                                                                    }
+                                                                    r
                                                                 });
                                                             ops.pt_write_host(sml_hdl, idx, nv);
                                                         }
                                                         s = s.saturating_add(1);
                                                     }
-                                                }
-                                            },
-                                            Some(Ap::Fb) => {
-                                                let mut s: usize = 0;
-                                                while s < 16 {
-                                                    if let Some(idx) = j
-                                                        .checked_mul(16)
-                                                        .and_then(|b| b.checked_add(s))
-                                                    {
-                                                        let nv = u64::try_from(s)
-                                                            .ok()
-                                                            .and_then(|sub| {
-                                                                synth_4k_from_large(gp, sub)
-                                                            })
-                                                            .map_or(0, |sub_gp| {
-                                                                let r = translate_vas_vid_leaf(
-                                                                    sl,
-                                                                    sub_gp,
-                                                                    PAGE_4K,
-                                                                    insts,
-                                                                    insts.len(),
-                                                                );
-                                                                if r != 0 {
-                                                                    *vid_cnt =
-                                                                        vid_cnt.saturating_add(1);
-                                                                }
-                                                                r
-                                                            });
-                                                        ops.pt_write_host(sml_hdl, idx, nv);
-                                                    }
-                                                    s = s.saturating_add(1);
-                                                }
-                                            },
-                                            None => {},
+                                                },
+                                                None => {},
+                                            }
                                         }
+                                        j = j.saturating_add(1);
                                     }
-                                    j = j.saturating_add(1);
+                                    if synth_pin_fail {
+                                        node_has_sys_desc = true;
+                                    }
+                                    if had_g_sml {
+                                        ops.pt_finish(
+                                            sml_hdl, node.hdl, pd0_sys, false, true, 0, false,
+                                            false, true,
+                                        );
+                                    } else {
+                                        ops.pt_finish(
+                                            sml_hdl,
+                                            node.hdl,
+                                            pd0_sys,
+                                            false,
+                                            true,
+                                            want_synth,
+                                            !synth_pin_fail,
+                                            false,
+                                            true,
+                                        );
+                                    }
                                 }
-                                ops.pt_finish(
-                                    sml_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
-                                );
+                                h_big = 0;
                             }
-                            h_big = 0;
                         }
                     }
                 },
@@ -2417,6 +2566,7 @@ fn mirror_vas_leaf_v3<O: VasMirrorOps>(
     insts: &[u64],
     vid_cnt: &mut u32,
     sys_cnt: &mut u32,
+    pin_failed: &mut bool,
 ) -> (u64, bool) {
     match decode_v3_leaf(gpte) {
         V3LeafTarget::Sparse => (V3_CANONICAL_SPARSE_PTE, false),
@@ -2430,6 +2580,7 @@ fn mirror_vas_leaf_v3<O: VasMirrorOps>(
         },
         V3LeafTarget::Sys(g_gpa) => {
             let Some((dma0, in_2m)) = ops.pin_gpa(g_gpa) else {
+                *pin_failed = true;
                 return (0, false);
             };
             if leaf_bytes > PAGE_4K {
@@ -2444,6 +2595,7 @@ fn mirror_vas_leaf_v3<O: VasMirrorOps>(
                             return (0, true);
                         };
                         let Some((dma, _)) = ops.pin_gpa(page_gpa) else {
+                            *pin_failed = true;
                             return (0, false);
                         };
                         if (dma & 0xfffu64) != 0
@@ -2503,6 +2655,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         let mut native_sml_hdl: u64 = 0;
         let mut g_sml_sparse = false;
         let mut g_sml_loaded = false;
+        let mut native_sml_ok = true;
         let mut native_sml_hash: u64 = 0x51a7_0003u64;
 
         // 1. 4 KiB PT_SMALL (always kept pure/unmutated so shared native PT_SMALL
@@ -2531,17 +2684,37 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     let h = fnv1a_u64s(&scratch.g_sml);
                     native_sml_hash = h ^ 0x51a7_0001u64;
                     if !snode.hash_valid || snode.last_hash != h {
+                        let mut sml_pin_fail = false;
                         let mut j: usize = 0;
                         while j < 512 {
                             let gp = scratch.g_sml.get(j).copied().unwrap_or(0);
                             let (nv, _) = mirror_vas_leaf_v3(
-                                ops, sl, gp, PAGE_4K, insts, vid_cnt, sys_cnt,
+                                ops,
+                                sl,
+                                gp,
+                                PAGE_4K,
+                                insts,
+                                vid_cnt,
+                                sys_cnt,
+                                &mut sml_pin_fail,
                             );
                             ops.pt_write_host(snode.hdl, j, nv);
                             j = j.saturating_add(1);
                         }
+                        if sml_pin_fail {
+                            node_has_sys_desc = true;
+                            native_sml_ok = false;
+                        }
                         ops.pt_finish(
-                            snode.hdl, node.hdl, s_sys, false, true, h, true, false, true,
+                            snode.hdl,
+                            node.hdl,
+                            s_sys,
+                            false,
+                            true,
+                            h,
+                            !sml_pin_fail,
+                            false,
+                            true,
                         );
                     }
                     h_sml = v3_encode_sys_pde4k(snode.host_dma);
@@ -2556,8 +2729,20 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
             if !pd0_was_dirty && prev_big != 0 {
                 h_big = prev_big;
             } else {
-                let (nv_big, spl) =
-                    mirror_vas_leaf_v3(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
+                let mut leaf_pin_fail = false;
+                let (nv_big, spl) = mirror_vas_leaf_v3(
+                    ops,
+                    sl,
+                    g_big,
+                    WIN_2M,
+                    insts,
+                    vid_cnt,
+                    sys_cnt,
+                    &mut leaf_pin_fail,
+                );
+                if leaf_pin_fail {
+                    node_has_sys_desc = true;
+                }
                 if spl {
                     let synth_key = u64::try_from(i)
                         .ok()
@@ -2574,7 +2759,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     let synth_hdl = snode_synth.hdl;
                     h_sml = v3_encode_sys_pde4k(snode_synth.host_dma);
                     let want_2m_hash = g_big ^ native_sml_hash ^ 0x2020_0001u64;
-                    if !snode_synth.dirty
+                    if native_sml_ok
                         && snode_synth.hash_valid
                         && snode_synth.last_hash == want_2m_hash
                     {
@@ -2587,6 +2772,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                             return None;
                         }
                         if let V3LeafTarget::Sys(base_gpa) = decode_v3_leaf(g_big) {
+                            let mut split_pin_fail = false;
                             let mut j: usize = 0;
                             while j < 512 {
                                 let base_entry = if native_sml_hdl != 0 {
@@ -2606,17 +2792,22 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 if native_valid {
                                     ops.pt_write_host(synth_hdl, j, base_entry);
                                 } else {
-                                    let nv = u64::try_from(j)
+                                    let pinned = u64::try_from(j)
                                         .ok()
                                         .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
-                                        .and_then(|gpa| ops.pin_gpa(gpa))
-                                        .and_then(|(hdma, _)| {
-                                            v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
-                                        })
-                                        .map_or(0, |hpte| {
-                                            *sys_cnt = sys_cnt.saturating_add(1);
-                                            hpte
-                                        });
+                                        .and_then(|gpa| ops.pin_gpa(gpa));
+                                    let nv = if let Some((hdma, _)) = pinned {
+                                        v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K).map_or(
+                                            0,
+                                            |hpte| {
+                                                *sys_cnt = sys_cnt.saturating_add(1);
+                                                hpte
+                                            },
+                                        )
+                                    } else {
+                                        split_pin_fail = true;
+                                        0
+                                    };
                                     ops.pt_write_host(
                                         synth_hdl,
                                         j,
@@ -2625,6 +2816,9 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 }
                                 j = j.saturating_add(1);
                             }
+                            if split_pin_fail {
+                                node_has_sys_desc = true;
+                            }
                             ops.pt_finish(
                                 synth_hdl,
                                 node.hdl,
@@ -2632,7 +2826,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 false,
                                 true,
                                 want_2m_hash,
-                                true,
+                                native_sml_ok && !split_pin_fail,
                                 false,
                                 true,
                             );
@@ -2668,7 +2862,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                             let sk = synth_key?;
                             let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
                             let want_synth = bnode.last_hash ^ native_sml_hash ^ 0x6464_0001u64;
-                            if !snode.dirty && snode.hash_valid && snode.last_hash == want_synth {
+                            if native_sml_ok && snode.hash_valid && snode.last_hash == want_synth {
                                 h_sml = v3_encode_sys_pde4k(snode.host_dma);
                                 h_big = 0;
                                 big_done = true;
@@ -2679,15 +2873,16 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                         if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
                             return None;
                         }
-                        let b_raw = fnv1a_u64s(&scratch.g_big);
-                        let b_tag_nosplit = b_raw.wrapping_shl(1) | 1u64;
-                        let b_tag_split = b_raw.wrapping_shl(1);
-                        if !bnode.dirty && bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
+                        let b_mixed = fnv1a_u64s(&scratch.g_big);
+                        let b_tag_nosplit = b_mixed | 1u64;
+                        let b_tag_split = b_mixed & !1u64;
+                        if bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
                             h_big = v3_encode_sys_pde_big(bnode.host_dma);
                         } else {
                             let mut any_split = false;
                             let mut reuse_split = false;
-                            if !bnode.dirty && bnode.hash_valid && bnode.last_hash == b_tag_split {
+                            let mut big_pin_fail = false;
+                            if bnode.hash_valid && bnode.last_hash == b_tag_split {
                                 any_split = true;
                                 reuse_split = true;
                             } else {
@@ -2695,7 +2890,14 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 while j < 32 {
                                     let gp = scratch.g_big.get(j).copied().unwrap_or(0);
                                     let (nv, spl) = mirror_vas_leaf_v3(
-                                        ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
+                                        ops,
+                                        sl,
+                                        gp,
+                                        PAGE_64K,
+                                        insts,
+                                        vid_cnt,
+                                        sys_cnt,
+                                        &mut big_pin_fail,
                                     );
                                     if let Some(dst) = scratch.tmp_big.get_mut(j) {
                                         *dst = nv;
@@ -2704,6 +2906,9 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                         any_split = true;
                                     }
                                     j = j.saturating_add(1);
+                                }
+                                if big_pin_fail {
+                                    node_has_sys_desc = true;
                                 }
                             }
                             if !any_split {
@@ -2720,7 +2925,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                     false,
                                     true,
                                     b_tag_nosplit,
-                                    true,
+                                    !big_pin_fail,
                                     false,
                                     true,
                                 );
@@ -2734,7 +2939,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                         false,
                                         true,
                                         b_tag_split,
-                                        true,
+                                        !big_pin_fail,
                                         false,
                                         false,
                                     );
@@ -2749,7 +2954,9 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 let synth_hdl = snode.hdl;
                                 h_sml = v3_encode_sys_pde4k(snode.host_dma);
                                 let want_synth = b_tag_split ^ native_sml_hash ^ 0x6464_0001u64;
-                                if !snode.dirty && snode.hash_valid && snode.last_hash == want_synth
+                                if native_sml_ok
+                                    && snode.hash_valid
+                                    && snode.last_hash == want_synth
                                 {
                                     // Unchanged split 64 KiB PT_BIG + native PT_SMALL -> reuse cached synth table.
                                 } else {
@@ -2763,6 +2970,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                     // from (native PT_SMALL or 0/sparse) + current 64 KiB windows so
                                     // valid-to-sparse or unsupported-aperture transitions never retain
                                     // stale translations and shared native PT_SMALL is never mutated.
+                                    let mut synth_pin_fail = false;
                                     let mut j: usize = 0;
                                     while j < 32 {
                                         let gp = scratch.g_big.get(j).copied().unwrap_or(0);
@@ -2803,7 +3011,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                                             if let V3LeafTarget::Sys(bg) =
                                                                 decode_v3_leaf(gp)
                                                             {
-                                                                u64::try_from(s)
+                                                                let pinned = u64::try_from(s)
                                                                     .ok()
                                                                     .and_then(|v| {
                                                                         bg.checked_add(
@@ -2812,17 +3020,20 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                                                     })
                                                                     .and_then(|gpa| {
                                                                         ops.pin_gpa(gpa)
-                                                                    })
-                                                                    .and_then(|(hdma, _)| {
-                                                                        v3_build_sys_leaf_sanitized(
-                                                                            gp, hdma, PAGE_4K,
-                                                                        )
-                                                                    })
+                                                                    });
+                                                                if let Some((hdma, _)) = pinned {
+                                                                    v3_build_sys_leaf_sanitized(
+                                                                        gp, hdma, PAGE_4K,
+                                                                    )
                                                                     .map_or(0, |hpte| {
                                                                         *sys_cnt = sys_cnt
                                                                             .saturating_add(1);
                                                                         hpte
                                                                     })
+                                                                } else {
+                                                                    synth_pin_fail = true;
+                                                                    0
+                                                                }
                                                             } else {
                                                                 0
                                                             }
@@ -2859,6 +3070,9 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                         }
                                         j = j.saturating_add(1);
                                     }
+                                    if synth_pin_fail {
+                                        node_has_sys_desc = true;
+                                    }
                                     ops.pt_finish(
                                         synth_hdl,
                                         node.hdl,
@@ -2866,7 +3080,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                         false,
                                         true,
                                         want_synth,
-                                        true,
+                                        native_sml_ok && !synth_pin_fail,
                                         false,
                                         true,
                                     );
@@ -4270,5 +4484,50 @@ mod tests {
                 "stale 4K entry at {k} MUST be replaced with SPARSE"
             );
         }
+    }
+
+    #[test]
+    fn ga102_pt_big_bit63_kind_change_and_sys_pin_retry() {
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        let pd0_pa = 0x8_0000u64;
+        let pt_big_pa = 0x9_0000u64;
+
+        let mut ops = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        let mut pd0 = alloc::vec![0u64; 512];
+        pd0[0] = encode_vram_pde_big(0, pt_big_pa);
+        ops.guest_pages.insert((pd0_pa, false), pd0);
+
+        // Pass 1: final PT_BIG entry (index 31) is VID 64K with KIND=0x00 (pitch).
+        let mut pt_big = alloc::vec![0u64; 32];
+        let base_vid_pte = 1u64 | (((0x0020_0000u64 >> 12) & 0x01ff_ffff) << 8);
+        pt_big[31] = base_vid_pte;
+        ops.guest_pages.insert((pt_big_pa, false), pt_big);
+
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let (mut vid_cnt, mut sys_cnt) = (0u32, 0u32);
+        assert!(mirror_pd0(&mut ops, sl, 0, pd0_pa, false, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt).is_some());
+        let big_idx = ops.nodes[&(pt_big_pa, false, 5)];
+        let host_k0 = (ops.pool[big_idx].host_entries[31] >> 56) & 0xffu64;
+        assert_eq!(host_k0, 0x00u64, "initial KIND=0x00 must stay pitch");
+
+        // Pass 2: flip ONLY bit 63 (KIND 0x00 -> 0x80 -> sanitized 0x06 generic block-linear)
+        ops.guest_pages.get_mut(&(pt_big_pa, false)).unwrap()[31] = base_vid_pte | (0x80u64 << 56);
+        ops.pool[ops.nodes[&(pd0_pa, false, 0)]].dirty = true;
+        ops.pool[big_idx].dirty = true;
+        assert!(mirror_pd0(&mut ops, sl, 0, pd0_pa, false, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt).is_some());
+        let host_k1 = (ops.pool[big_idx].host_entries[31] >> 56) & 0xffu64;
+        assert_eq!(host_k1, 0x06u64, "bit-63 KIND change on final PT_BIG entry MUST NOT be dropped");
     }
 }

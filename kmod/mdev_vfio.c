@@ -294,6 +294,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
+	smp_store_release(&m->bar1_has_pt_overlap, false);
 	list_for_each_entry(pt, &m->pt_list, lnode) {
 		if (pt->cpu)
 			memset(pt->cpu, 0, 4096);
@@ -378,6 +379,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	}
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
+	smp_store_release(&m->bar1_has_pt_overlap, false);
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
@@ -980,6 +982,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
+	smp_store_release(&m->bar1_has_pt_overlap, false);
 	list_for_each_entry(pt, &m->pt_list, lnode) {
 		if (pt->cpu)
 			memset(pt->cpu, 0, 4096);
@@ -987,6 +990,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 		pt->child_dirty = true;
 		pt->hash_valid = false;
 	}
+	WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 	mdev_revoke_shadows_locked(m, revoke_active_shadows);
 	wmb();
 
@@ -1254,6 +1258,13 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 		ch->inst_base = 0;
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 	}
+	{
+		unsigned long pflags;
+		spin_lock_irqsave(&m->pdb_lock, pflags);
+		m->chan_hi_water = 0;
+		bitmap_zero(m->inst_pdb_bloom, 4096);
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	}
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
 	revoked_ok = mdev_revoke_vm_hw_mappings_locked(m, true);
@@ -1412,6 +1423,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	}
 	m->pt_node_count = 0;
 	m->has_sys_pt = false;
+	smp_store_release(&m->bar1_has_pt_overlap, false);
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
@@ -2268,9 +2280,14 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						ch->pending_submit_seq = 0ULL;
 						ch->pending_submit_canceled = false;
 						spin_lock_irqsave(&m->pdb_lock, pflags);
-						ch->active = false;
-						ch->inst_base = 0;
-						spin_unlock_irqrestore(&m->pdb_lock, pflags);
+						{
+							u64 freed_inst = (!ch->inst_is_sys) ? ch->inst_base : 0ULL;
+							ch->active = false;
+							ch->inst_base = 0;
+							spin_unlock_irqrestore(&m->pdb_lock, pflags);
+							if (freed_inst)
+								mdev_invalidate_inst_base_ptes(m, freed_inst);
+						}
 						if (errn_base &&
 						    (!errn_sys || !mdev_page_range_overlaps(errn_base, 0x1000ULL, rel_lo, rel_hi))) {
 							u8 rc_hdr[14];
@@ -2627,6 +2644,9 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);
+	bitmap_zero(m->inst_pdb_bloom, 4096);
+	m->chan_hi_water = 0;
+	m->bar1_has_pt_overlap = false;
 	spin_lock_init(&m->dirty_pt_lock);
 	spin_lock_init(&m->va_tlb_lock);
 	atomic_set(&m->va_tlb_gen, 1);

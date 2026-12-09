@@ -640,7 +640,9 @@ pub fn propagate_child_dirty_chain(
     }
 }
 
-/// FNV-1a 64-bit hash over a slice of `u64` entries (used for PT dirty-skip).
+/// Full-avalanche 64-bit hash over a slice of `u64` entries (used for PT dirty-skip).
+/// Mixes high bits downward on every word so high-byte changes (such as `KIND` in
+/// bits `[63:56]`) spread across all 64 bits rather than remaining trapped in 8 bits.
 pub fn fnv1a_u64s(entries: &[u64]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325u64;
     let mut i: usize = 0;
@@ -649,10 +651,12 @@ pub fn fnv1a_u64s(entries: &[u64]) -> u64 {
             i <= entries@.len(),
         decreases entries@.len() - i,
     {
-        h = (h ^ entries[i]).wrapping_mul(0x1000_0000_01b3u64);
+        h = (h ^ entries[i]).wrapping_mul(0xbf58_476d_1ce4_e5b9u64);
+        h ^= h >> 31;
         i += 1;
     }
-    h
+    h = h.wrapping_mul(0x94d0_49bb_1331_11ebu64);
+    h ^ (h >> 31)
 }
 
 /// Decoded GA102 `PD0.big` entry — strictly discriminates leaf (`bit 0 == 1`)

@@ -1117,9 +1117,9 @@ bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 /* Shared sticky CE register loader used by BOTH legacy and shadowed CE
  * submission paths so `addr_domain_flags` and all sticky state are always
  * restored identically across doorbell boundaries (Astra PR #4 Round-4 #2). */
-static void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
-				   struct vgpu_ce_chan_regs *init_regs,
-				   bool carry_skip)
+void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
+			    struct vgpu_ce_chan_regs *init_regs,
+			    bool carry_skip)
 {
 	memset(init_regs, 0, sizeof(*init_regs));
 	init_regs->carry_non_ce_skip = carry_skip ? ch->carry_non_ce_skip : 0u;
@@ -1160,6 +1160,49 @@ static void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
 	init_regs->src_depth = ch->ce_src_depth;
 	init_regs->src_layer = ch->ce_src_layer;
 	init_regs->src_origin = ch->ce_src_origin;
+}
+
+void mdev_ce_restore_regs(struct vgpu_guest_chan *ch,
+			  const struct vgpu_ce_chan_regs *regs)
+{
+	ch->carry_non_ce_skip = regs->carry_non_ce_skip;
+	ch->ce_subch_mask = regs->subch_mask;
+	ch->ce_addr_domain_flags = regs->addr_domain_flags;
+	ch->ce_src_pm = regs->src_pm;
+	ch->ce_dst_pm = regs->dst_pm;
+	ch->ce_in_hi = regs->in_hi;
+	ch->ce_in_lo = regs->in_lo;
+	ch->ce_out_hi = regs->out_hi;
+	ch->ce_out_lo = regs->out_lo;
+	ch->ce_pitch_in = regs->pitch_in;
+	ch->ce_pitch_out = regs->pitch_out;
+	ch->ce_line_len = regs->line_len;
+	ch->ce_line_cnt = regs->line_cnt;
+	ch->ce_remap_ca = regs->remap_ca;
+	ch->ce_remap_cb = regs->remap_cb;
+	ch->ce_remap_comp = regs->remap_comp;
+	ch->ce_sem_hi = regs->ce_sem_hi;
+	ch->ce_sem_lo = regs->ce_sem_lo;
+	ch->ce_sem_pay = regs->ce_sem_pay;
+	ch->host_sem_hi = regs->host_sem_hi;
+	ch->host_sem_lo = regs->host_sem_lo;
+	ch->host_sem_pay = regs->host_sem_pay;
+	ch->host_sem_pay_hi = regs->host_sem_pay_hi;
+	ch->host_sem_hi2 = regs->host_sem_hi2;
+	ch->host_sem_lo2 = regs->host_sem_lo2;
+	ch->host_sem_pay2 = regs->host_sem_pay2;
+	ch->ce_dst_blk_size = regs->dst_blk_size;
+	ch->ce_dst_width = regs->dst_width;
+	ch->ce_dst_height = regs->dst_height;
+	ch->ce_dst_depth = regs->dst_depth;
+	ch->ce_dst_layer = regs->dst_layer;
+	ch->ce_dst_origin = regs->dst_origin;
+	ch->ce_src_blk_size = regs->src_blk_size;
+	ch->ce_src_width = regs->src_width;
+	ch->ce_src_height = regs->src_height;
+	ch->ce_src_depth = regs->src_depth;
+	ch->ce_src_layer = regs->src_layer;
+	ch->ce_src_origin = regs->src_origin;
 }
 
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,

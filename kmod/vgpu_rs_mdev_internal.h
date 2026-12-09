@@ -744,6 +744,11 @@ bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_
 void mdev_free_staged_pbs(struct list_head *pbs);
 bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				   struct list_head *pbs);
+void mdev_ce_load_init_regs(const struct vgpu_guest_chan *ch,
+			    struct vgpu_ce_chan_regs *init_regs,
+			    bool carry_skip);
+void mdev_ce_restore_regs(struct vgpu_guest_chan *ch,
+			  const struct vgpu_ce_chan_regs *regs);
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,

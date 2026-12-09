@@ -30,13 +30,20 @@ use vgpu_ffi::{
     VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
     VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_REG_STATE_FAILED,
     VGPU_REG_STATE_UNREAD, VGPU_REG_STATE_VALID, VGPU_VOL_FORCE1, VgpuAllowlistDecision,
+    VgpuRpcMedOpsC, VgpuRpcVmCfgC, VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle,
+    VgpuBar1MirrorOpsC, VgpuBar1MirrorStatsC, VgpuBar1Scratch,
     VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard, VgpuCeHit, VgpuCeScanOpsC,
     VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuChipFwPathsV1, VgpuChipInfoV1,
     VgpuChipProbeV1, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan, VgpuQueueOps,
-    VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load, vgpu_boot_check_clean,
+    VgpuWprLayout, vgpu_allowlist_decide, vgpu_bar1_mirror_pd0_v1, vgpu_bar1_mirror_pd0_v3_ept,
+    vgpu_bar1_scratch_size, vgpu_boot_booter_load, vgpu_boot_check_clean,
     vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
-    vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout, vgpu_ce_batch_finish_v1,
-    vgpu_ce_batch_init_v1, vgpu_ce_guard_init, vgpu_ce_guard_step, vgpu_ce_scan_pb_v1,
+    vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout, vgpu_ce_batch_align_v1,
+    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1, vgpu_ce_guard_init,
+    vgpu_ce_guard_step, vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
+    vgpu_fbheap_build, vgpu_fbheap_init, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
+    vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
+    vgpu_mdev_handle_rpc_v2,
     vgpu_ce_shadow_build_comp_pb_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
     vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_v1, vgpu_ce_shadow_reserve_v1,
     vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
@@ -888,4 +895,424 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert!(fw.bootloader.starts_with(b"nvidia/ga102/gsp/bootloader-570.144.bin\0"));
     assert!(fw.booter_load.starts_with(b"nvidia/ga102/gsp/booter_load-570.144.bin\0"));
     assert!(fw.booter_unload.starts_with(b"nvidia/ga102/gsp/booter_unload-570.144.bin\0"));
+}
+
+#[test]
+fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
+    extern "C" fn dummy_read(_ctx: *mut c_void, _pa: u64, _is_sys: u32, dst: *mut u8, len: usize) -> i32 {
+        unsafe { ptr::write_bytes(dst, 0, len) };
+        0
+    }
+    extern "C" fn dummy_write(_ctx: *mut c_void, _pa: u64, _src: *const u8, _len: usize) -> i32 {
+        0
+    }
+    extern "C" fn dummy_note(_ctx: *mut c_void, _addr: u64) {}
+
+    // VgpuBar1MirrorStatsC MUST remain ABI-stable at 16 bytes.
+    assert_eq!(core::mem::size_of::<VgpuBar1MirrorStatsC>(), 16);
+
+    let insts: Vec<u64> = (0u64..257u64).map(|i| 0x0010_0000u64 + i * 0x1000u64).collect();
+
+    // 1. CE batch init: accept 129 and 256, fail closed on 257 (no silent clipping).
+    let ce_sz = vgpu_ce_batch_size_v1();
+    let ce_al = vgpu_ce_batch_align_v1();
+    assert!(ce_al <= 16);
+    let mut ce_buf = vec![0u128; ce_sz.div_ceil(16)];
+    let regs = VgpuCeChanRegsC {
+        carry_non_ce_skip: 0,
+        subch_mask: 0,
+        addr_domain_flags: 0,
+        pad: [0; 2],
+        src_pm: 0,
+        dst_pm: 0,
+        in_hi: 0,
+        in_lo: 0,
+        out_hi: 0,
+        out_lo: 0,
+        pitch_in: 0,
+        pitch_out: 0,
+        line_len: 0,
+        line_cnt: 1,
+        remap_ca: 0,
+        remap_cb: 0,
+        remap_comp: 0,
+        ce_sem_hi: 0,
+        ce_sem_lo: 0,
+        ce_sem_pay: 0,
+        host_sem_hi: 0,
+        host_sem_lo: 0,
+        host_sem_pay: 0,
+        host_sem_pay_hi: 0,
+        host_sem_hi2: 0,
+        host_sem_lo2: 0,
+        host_sem_pay2: 0,
+        dst_blk_size: 0,
+        dst_width: 0,
+        dst_height: 0,
+        dst_depth: 0,
+        dst_layer: 0,
+        dst_origin: 0,
+        src_blk_size: 0,
+        src_width: 0,
+        src_height: 0,
+        src_depth: 0,
+        src_layer: 0,
+        src_origin: 0,
+    };
+    unsafe {
+        assert_eq!(
+            vgpu_ce_batch_init_v1(
+                ce_buf.as_mut_ptr().cast::<c_void>(),
+                &raw const regs,
+                1,
+                0,
+                0x1_0000_0000,
+                0x4000_0000,
+                insts.as_ptr(),
+                129,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_batch_init_v1(
+                ce_buf.as_mut_ptr().cast::<c_void>(),
+                &raw const regs,
+                1,
+                0,
+                0x1_0000_0000,
+                0x4000_0000,
+                insts.as_ptr(),
+                256,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_ce_batch_init_v1(
+                ce_buf.as_mut_ptr().cast::<c_void>(),
+                &raw const regs,
+                1,
+                0,
+                0x1_0000_0000,
+                0x4000_0000,
+                insts.as_ptr(),
+                257,
+            ),
+            VGPU_ERR_INVAL
+        );
+    }
+
+    // 2. BAR1 v1 and v3_ept: accept 129 and 256, reject 257; reject inverted ept_slot_lo > ept_slot_hi.
+    let ops = VgpuBar1MirrorOpsC {
+        ctx: ptr::null_mut(),
+        read_guest: Some(dummy_read),
+        write_vram: Some(dummy_write),
+        note_pt_bloom: Some(dummy_note),
+        note_mapped_4k: Some(dummy_note),
+        note_mapped_2m: Some(dummy_note),
+    };
+    let g_pd0 = [0u64; 4];
+    let mut pd0_cache = [0u64; 4];
+    let mut pt_hash = [0u64; 4];
+    let mut scratch_buf = vec![0u64; vgpu_bar1_scratch_size().div_ceil(8)];
+    let mut stats = VgpuBar1MirrorStatsC {
+        changed: 0,
+        has_mapped_vram: 0,
+        vid_cnt: 0,
+        sys_cnt: 0,
+    };
+    unsafe {
+        for &(cnt, want) in &[(129u32, VGPU_OK), (256u32, VGPU_OK), (257u32, VGPU_ERR_INVAL)] {
+            assert_eq!(
+                vgpu_bar1_mirror_pd0_v1(
+                    &raw const ops,
+                    0x1_0000_0000,
+                    0x4000_0000,
+                    g_pd0.as_ptr(),
+                    2,
+                    0x2_0000_0000,
+                    0x2_0100_0000,
+                    0x100,
+                    insts.as_ptr(),
+                    cnt,
+                    pd0_cache.as_mut_ptr(),
+                    pt_hash.as_mut_ptr(),
+                    scratch_buf.as_mut_ptr().cast::<VgpuBar1Scratch>(),
+                    &raw mut stats,
+                ),
+                want
+            );
+            assert_eq!(
+                vgpu_bar1_mirror_pd0_v3_ept(
+                    &raw const ops,
+                    0x1_0000_0000,
+                    0x4000_0000,
+                    g_pd0.as_ptr(),
+                    2,
+                    0,
+                    2,
+                    0x2_0000_0000,
+                    0x2_0100_0000,
+                    0x100,
+                    insts.as_ptr(),
+                    cnt,
+                    pd0_cache.as_mut_ptr(),
+                    pt_hash.as_mut_ptr(),
+                    scratch_buf.as_mut_ptr().cast::<VgpuBar1Scratch>(),
+                    &raw mut stats,
+                ),
+                want
+            );
+        }
+        // Inverted EPT slot bounds MUST fail closed with VGPU_ERR_INVAL.
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v3_ept(
+                &raw const ops,
+                0x1_0000_0000,
+                0x4000_0000,
+                g_pd0.as_ptr(),
+                2,
+                2,
+                1,
+                0x2_0000_0000,
+                0x2_0100_0000,
+                0x100,
+                insts.as_ptr(),
+                1,
+                pd0_cache.as_mut_ptr(),
+                pt_hash.as_mut_ptr(),
+                scratch_buf.as_mut_ptr().cast::<VgpuBar1Scratch>(),
+                &raw mut stats,
+            ),
+            VGPU_ERR_INVAL
+        );
+        // BAR1 v1 preserves 129..=256 slot support; staged v3_ept rejects >128 slots.
+        let g_pd0_129 = vec![0u64; 129 * 2];
+        let mut pd0_cache_129 = vec![0u64; 129 * 2];
+        let mut pt_hash_129 = vec![0u64; 129 * 2];
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v1(
+                &raw const ops,
+                0x1_0000_0000,
+                0x4000_0000,
+                g_pd0_129.as_ptr(),
+                129,
+                0x2_0000_0000,
+                0x2_0100_0000,
+                0x100,
+                insts.as_ptr(),
+                1,
+                pd0_cache_129.as_mut_ptr(),
+                pt_hash_129.as_mut_ptr(),
+                scratch_buf.as_mut_ptr().cast::<VgpuBar1Scratch>(),
+                &raw mut stats,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v3_ept(
+                &raw const ops,
+                0x1_0000_0000,
+                0x4000_0000,
+                g_pd0_129.as_ptr(),
+                129,
+                0,
+                128,
+                0x2_0000_0000,
+                0x2_0100_0000,
+                0x100,
+                insts.as_ptr(),
+                1,
+                pd0_cache_129.as_mut_ptr(),
+                pt_hash_129.as_mut_ptr(),
+                scratch_buf.as_mut_ptr().cast::<VgpuBar1Scratch>(),
+                &raw mut stats,
+            ),
+            VGPU_ERR_INVAL
+        );
+    }
+
+    // 3. vgpu_mdev_handle_rpc_v2 requires exact inst_cap == 256 with valid non-null cfg/ops.
+    {
+        extern "C" fn rpc_post(_: *mut c_void, _: u32, _: u32, _: u32, _: *const u8, _: usize) {}
+        extern "C" fn rpc_raw(
+            _: *mut c_void, _: u32, _: *const u8, _: usize, _: *mut u8, _: usize, _: *mut u32, _: *mut usize,
+        ) -> i32 { -5 }
+        extern "C" fn rpc_snap(_: *mut c_void, _: *mut u8, _: usize, _: *mut usize) -> i32 { -5 }
+        extern "C" fn rpc_u32_id(_: *mut c_void, v: u32) -> u32 { v }
+        extern "C" fn rpc_u32_zero(_: *mut c_void, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_pin(_: *mut c_void, _: u64, _: *mut u64) -> i32 { -5 }
+        extern "C" fn rpc_pin_c(_: *mut c_void, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
+        extern "C" fn rpc_insts(_: *mut c_void, _: *mut u64, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_bar(_: *mut c_void, _: u32, _: u64, _: u64) {}
+        extern "C" fn rpc_bool0(_: *mut c_void) -> u32 { 0 }
+        extern "C" fn rpc_void0(_: *mut c_void) {}
+        extern "C" fn rpc_root_c(_: *mut c_void, _: u32, _: u32, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_chan_c(_: *mut c_void, _: *const vgpu_ffi::VgpuChanAllocCommitC) {}
+        extern "C" fn rpc_quad(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) {}
+        extern "C" fn rpc_eng_pre(_: *mut c_void, _: u32, _: u32, _: u32, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_sgl_fin(_: *mut c_void, _: u32, _: u32, _: u32) {}
+        extern "C" fn rpc_vas(_: *mut c_void, _: u64, _: *mut vgpu_ffi::VgpuVasReserveLevelC, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_gtry(_: *mut c_void, _: u32, _: *const vgpu_ffi::VgpuPromoteEntryMetaC, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_grec(_: *mut c_void, _: u16, _: u32, _: u64, _: u64, _: u64, _: *mut u64) -> i32 { -5 }
+        extern "C" fn rpc_void1(_: *mut c_void, _: u32) {}
+        extern "C" fn rpc_bind(_: *mut c_void, _: u32, _: u32, _: u32, _: *mut u32) -> u32 { 0 }
+        extern "C" fn rpc_pair_b(_: *mut c_void, _: u32, _: u32) -> u32 { 0 }
+        extern "C" fn rpc_pair_v(_: *mut c_void, _: u32, _: u32) {}
+        extern "C" fn rpc_pd_p(_: *mut c_void, _: u32, _: u32, _: u64, _: u32, _: *mut i32, _: *mut u64) -> i32 { -5 }
+        extern "C" fn rpc_pd_c(_: *mut c_void, _: i32, _: u32, _: u32, _: u32, _: u64, _: u32, _: u64) {}
+
+        let rpc_cfg = VgpuRpcVmCfgC {
+            vm_id: 1,
+            handle_prefix: 0xc1a1_0000,
+            slice_base: 0x1_0000_0000,
+            slice_size: 0x4000_0000,
+            guest_bar1_bytes: 0x1000_0000,
+            rusd_dma: 0,
+            has_rusd: 0,
+            profile_id: VGPU_CHIP_PROFILE_NONE, // returns VGPU_ERR_DENIED once inst_cap & ops pass!
+        };
+        let rpc_ops = VgpuRpcMedOpsC {
+            ctx: ptr::null_mut(),
+            post_reply: Some(rpc_post),
+            host_raw_rpc: Some(rpc_raw),
+            copy_static_info_snapshot: Some(rpc_snap),
+            remap_handle_in: Some(rpc_u32_id),
+            is_internal_handle: Some(rpc_u32_zero),
+            pin_gpa: Some(rpc_pin),
+            pin_contig_or_dma: Some(rpc_pin_c),
+            snapshot_insts: Some(rpc_insts),
+            on_update_bar_pde: Some(rpc_bar),
+            on_unload_guest: Some(rpc_bool0),
+            alloc_root_has_slot: Some(rpc_bool0),
+            alloc_root_commit: Some(rpc_root_c),
+            alloc_chan_has_slot: Some(rpc_bool0),
+            alloc_chan_commit: Some(rpc_chan_c),
+            alloc_tsg_commit: Some(rpc_quad),
+            alloc_engine_pre: Some(rpc_eng_pre),
+            alloc_engine_post: Some(rpc_quad),
+            ctrl_singleton_acquire: Some(rpc_u32_zero),
+            ctrl_singleton_finish: Some(rpc_sgl_fin),
+            ctrl_vas_copy_reserved_pdes: Some(rpc_vas),
+            ctrl_golden_promote_try: Some(rpc_gtry),
+            ctrl_golden_promote_record: Some(rpc_grec),
+            ctrl_golden_promote_abort: Some(rpc_void1),
+            ctrl_sync_vas: Some(rpc_void1),
+            ctrl_query_unbound_tokens: Some(rpc_void0),
+            ctrl_bind_work_token: Some(rpc_bind),
+            free_check_emul_golden: Some(rpc_pair_b),
+            free_commit: Some(rpc_quad),
+            set_pd_prepare_and_mirror: Some(rpc_pd_p),
+            set_pd_commit: Some(rpc_pd_c),
+            unset_pd_commit: Some(rpc_pair_v),
+            alloc_chan_prep_shadow: None,
+            alloc_chan_abort_shadow: None,
+            is_shadowed_chan: None,
+            lookup_tsg_eng_type: None,
+            alloc_tsg_has_slot: None,
+        };
+        let mut rpc_insts_buf = [0u64; 256];
+        let mut tx = [0u8; 64];
+        let mut rsp = [0u8; 64];
+        unsafe {
+            for bad_cap in [0u32, 128u32, 255u32, 257u32] {
+                assert_eq!(
+                    vgpu_mdev_handle_rpc_v2(
+                        &raw const rpc_cfg,
+                        &raw const rpc_ops,
+                        None,
+                        rpc_insts_buf.as_mut_ptr(),
+                        bad_cap,
+                        0,
+                        0,
+                        ptr::null(),
+                        0,
+                        tx.as_mut_ptr(),
+                        tx.len(),
+                        rsp.as_mut_ptr(),
+                        rsp.len(),
+                    ),
+                    VGPU_ERR_INVAL,
+                    "v2 MUST reject inst_cap={bad_cap}"
+                );
+            }
+            // inst_cap == 256 passes capacity & pointer checks and reaches profile check -> VGPU_ERR_DENIED.
+            assert_eq!(
+                vgpu_mdev_handle_rpc_v2(
+                    &raw const rpc_cfg,
+                    &raw const rpc_ops,
+                    None,
+                    rpc_insts_buf.as_mut_ptr(),
+                    256,
+                    0,
+                    0,
+                    ptr::null(),
+                    0,
+                    tx.as_mut_ptr(),
+                    tx.len(),
+                    rsp.as_mut_ptr(),
+                    rsp.len(),
+                ),
+                VGPU_ERR_DENIED
+            );
+        }
+    }
+}
+
+#[test]
+fn ffi_fbheap_avail_slices_respects_fragmentation_and_quarantine() {
+    let sz = vgpu_fbheap_storage_size();
+    let mut buf = vec![0u64; sz.div_ceil(8)];
+    let h = buf.as_mut_ptr().cast::<VgpuFbHeap>();
+    let one_gib = 1u64 << 30;
+    let four_gib = 4u64 << 30;
+    let eight_gib = 8u64 << 30;
+    // Build a 10 GiB usable heap: [2 MiB .. 10 GiB + 2 MiB) inside 12 GiB FB.
+    unsafe {
+        assert_eq!(vgpu_fbheap_init(h), VGPU_OK);
+        assert_eq!(vgpu_fbheap_build(h, 12u64 << 30, WIN_2M, 10u64 << 30), VGPU_OK);
+        // Scrub all 5120 blocks cleanly.
+        let mut tick = VgpuScrubTicket {
+            slot: 0,
+            first_block: 0,
+            block_count: 0,
+            reserved: 0,
+            ticket: 0,
+            epoch: 0,
+        };
+        let mut fence = 0u64;
+        assert_eq!(vgpu_fbheap_scrub_begin(h, 1, 5120, &raw mut tick), VGPU_OK);
+        assert_eq!(vgpu_fbheap_scrub_submit(h, &raw const tick, &raw mut fence), VGPU_OK);
+        assert_eq!(vgpu_fbheap_scrub_done(h, &raw const tick, fence, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, eight_gib), 1);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, four_gib), 2);
+
+        // Allocate 4G, 2G (middle), 4G -> then release first 4G cleanly + scrub, and last 4G cleanly + scrub.
+        let mut s1 = VgpuSliceHandle { slot: 0, vm_id: 0, generation: 0, epoch: 0, base: 0, size: 0 };
+        let mut s2 = s1;
+        let mut s3 = s1;
+        assert_eq!(vgpu_fbheap_alloc_slice(h, 1, 1, four_gib, &raw mut s1), VGPU_OK);
+        assert_eq!(vgpu_fbheap_alloc_slice(h, 2, 1, 2 * one_gib, &raw mut s2), VGPU_OK);
+        assert_eq!(vgpu_fbheap_alloc_slice(h, 3, 1, four_gib, &raw mut s3), VGPU_OK);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, one_gib), 0);
+
+        // Release s1 & s3 cleanly and re-scrub -> two separated 4 GiB FreeClean holes!
+        assert_eq!(vgpu_fbheap_release_slice(h, &raw const s1, 1), VGPU_OK);
+        assert_eq!(vgpu_fbheap_release_slice(h, &raw const s3, 1), VGPU_OK);
+        for s in [s1, s3] {
+            assert_eq!(
+                vgpu_fbheap_scrub_begin(h, (s.base >> 21) as u32, (s.size >> 21) as u32, &raw mut tick),
+                VGPU_OK
+            );
+            assert_eq!(vgpu_fbheap_scrub_submit(h, &raw const tick, &raw mut fence), VGPU_OK);
+            assert_eq!(vgpu_fbheap_scrub_done(h, &raw const tick, fence, 1, 1), VGPU_OK);
+        }
+        // Total free = 8 GiB, but fragmented into two 4 GiB runs -> MUST report 0 for 8 GiB, 2 for 4 GiB!
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, eight_gib), 0);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, four_gib), 2);
+
+        // Quarantine s2 (clean=0) -> stays unavailable permanently!
+        assert_eq!(vgpu_fbheap_release_slice(h, &raw const s2, 0), VGPU_OK);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, eight_gib), 0);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(h, four_gib), 2);
+    }
 }

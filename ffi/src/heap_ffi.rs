@@ -6,7 +6,7 @@
 use core::mem::{align_of, size_of};
 use core::ptr;
 
-use vgpu_core::fbheap::{BlockState, FbHeap, FbHeapError, ScrubTicket, SliceHandle};
+use vgpu_core::fbheap::{BLOCK_SIZE, BlockState, FbHeap, FbHeapError, MAX_SLICES, ScrubTicket, SliceHandle};
 use vgpu_core::types::{Generation, OwnerKey, VmId, VramSlice};
 
 use vgpu_hw::rm_client::{
@@ -226,6 +226,72 @@ pub extern "C" fn vgpu_fbheap_storage_size() -> usize {
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_fbheap_storage_align() -> usize {
     align_of::<VgpuFbHeap>()
+}
+
+/// Returns the exact number of contiguous `slice_bytes` slices currently allocatable
+/// from `FreeClean` runs in [`VgpuFbHeap`], bounded by remaining `MAX_SLICES` slots.
+/// Automatically excludes live slices, fragmented runs smaller than `slice_bytes`,
+/// dirty/scrubbing blocks, and quarantined blocks.
+///
+/// # Safety
+/// `storage` must point to an initialized [`VgpuFbHeap`] (or null, which returns `0`).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fbheap_avail_slices_v1(
+    storage: *const VgpuFbHeap,
+    slice_bytes: u64,
+) -> u32 {
+    // SAFETY: Validated non-null, aligned, and magic-checked in `heap_ref`.
+    let Ok(st) = (unsafe { heap_ref(storage) }) else {
+        return 0;
+    };
+    if !st.heap.built
+        || st.heap.poisoned
+        || slice_bytes == 0
+        || (slice_bytes & (BLOCK_SIZE - 1)) != 0
+    {
+        return 0;
+    }
+    let Ok(need_blocks) = u32::try_from(slice_bytes / BLOCK_SIZE) else {
+        return 0;
+    };
+    if need_blocks == 0 {
+        return 0;
+    }
+    let mut free_slots: u32 = 0;
+    let mut s: usize = 0;
+    while s < MAX_SLICES {
+        if let Some(entry) = st.heap.slices.get(s)
+            && !entry.live
+        {
+            free_slots = free_slots.saturating_add(1);
+        }
+        s = s.saturating_add(1);
+    }
+    if free_slots == 0 {
+        return 0;
+    }
+    let end = usize::try_from(st.heap.usable_end)
+        .unwrap_or(0)
+        .min(st.bstate.len());
+    let mut b = usize::try_from(st.heap.usable_first)
+        .unwrap_or(0)
+        .min(end);
+    let mut run: u32 = 0;
+    let mut fits: u32 = 0;
+    while b < end {
+        if matches!(st.bstate.get(b), Some(BlockState::FreeClean)) {
+            run = run.saturating_add(1);
+            if run == need_blocks {
+                fits = fits.saturating_add(1);
+                run = 0;
+            }
+        } else {
+            run = 0;
+        }
+        b = b.saturating_add(1);
+    }
+    fits.min(free_slots)
 }
 
 /// Initializes a caller-allocated [`VgpuFbHeap`] in place (zero stack bloat).

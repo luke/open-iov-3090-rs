@@ -1778,7 +1778,8 @@ bool mdev_is_shadow_token(struct vgpu_rs_mdev *m, u32 host_tok)
 
 	mutex_lock(&m->chan_lock);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
-		if (m->chans[ci].active && m->chans[ci].work_token == host_tok) {
+		if (m->chans[ci].active && m->chans[ci].token_bound &&
+		    m->chans[ci].work_token == host_tok) {
 			is_sh = (m->chans[ci].shadow != NULL);
 			break;
 		}
@@ -1843,6 +1844,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			if (m->generation == target_gen &&
 			    target_ci < ARRAY_SIZE(m->chans) &&
 			    m->chans[target_ci].active &&
+			    m->chans[target_ci].token_bound &&
 			    m->chans[target_ci].work_token == host_tok &&
 			    m->chans[target_ci].submit.incarnation == target_incarnation) {
 				ci = target_ci;
@@ -1851,7 +1853,8 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			}
 		} else {
 			for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
-				if (m->chans[ci].active && m->chans[ci].work_token == host_tok) {
+				if (m->chans[ci].active && m->chans[ci].token_bound &&
+				    m->chans[ci].work_token == host_tok) {
 					ch = &m->chans[ci];
 					sc = ch->shadow;
 					break;
@@ -2166,7 +2169,8 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				if (rsem.miss_va_cnt > 0u) {
 					mutex_lock(&m->chan_lock);
 					for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
-						if (m->chans[ci].active && m->chans[ci].work_token == host_tok) {
+						if (m->chans[ci].active && m->chans[ci].token_bound &&
+						    m->chans[ci].work_token == host_tok) {
 							for (mi = 0; mi < rsem.miss_va_cnt; mi++)
 								mdev_mark_va_path_dirty(m, &m->chans[ci], rsem.miss_vas[mi]);
 							break;
@@ -2387,7 +2391,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				tk.required_mirror_epoch = m->mirror_epoch;
 				tk.pre_sync_ok = (pre_rc == 0 && !m->mmu_flush_pending) ? 1u : 0u;
 				if (owns && !canceled && pre_rc == 0 && !m->mmu_flush_pending &&
-				    pch->work_token == host_tok)
+				    pch->token_bound && pch->work_token == host_tok)
 					committed = mdev_shadow_commit_and_ring_locked(m, pch, &tk, &sum,
 										       guest_gp_put, batch_pb_ext_base,
 										       host_tok, &overlay_seq, true);
@@ -2546,6 +2550,7 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		u32 tok = 0u;
+		bool do_rescan = false;
 		u64 inc = 0ULL;
 		u64 gen = 0ULL;
 
@@ -2560,18 +2565,20 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 		    m->chans[ci].pending_submit_seq == 0ULL &&
 		    m->chans[ci].rescan_requested) {
 			m->chans[ci].rescan_requested = false;
-			tok = m->chans[ci].work_token;
-			inc = m->chans[ci].submit.incarnation;
-			gen = m->generation;
-			/* Account background rescan in active_doorbells BEFORE dropping
-			 * chan_lock so teardown and PF-stop drains always wait for it
-			 * (Astra PR #4 Round-4 #3). */
-			if (tok)
+			if (m->chans[ci].token_bound) {
+				tok = m->chans[ci].work_token;
+				inc = m->chans[ci].submit.incarnation;
+				gen = m->generation;
+				do_rescan = true;
+				/* Account background rescan in active_doorbells BEFORE dropping
+				 * chan_lock so teardown and PF-stop drains always wait for it
+				 * (Astra PR #4 Round-4 #3). */
 				m->active_doorbells++;
+			}
 		}
 		mutex_unlock(&m->chan_lock);
 
-		if (tok) {
+		if (do_rescan) {
 			bool sync_ok = true;
 
 			if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0)

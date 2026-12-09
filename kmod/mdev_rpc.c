@@ -566,7 +566,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 	size_t rsp_len = 0;
 	int rc;
 
-	if (!ch || !ch->active || (ch->work_token && !force_requery))
+	if (!ch || !ch->active || (ch->token_bound && !force_requery))
 		return;
 
 	memset(req, 0, sizeof(req));
@@ -591,30 +591,79 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 	    get_unaligned_le32(rsp + 12) == 0) {
 		u32 host_tok = get_unaligned_le32(rsp + 24);
 		u32 guest_tok;
+		u32 raw_rl = 0u;
+		bool need_rl_policy = false;
+		u32 old_gtok, old_htok;
+		bool had_old = false;
 		int irc;
 
-		if (ch->flags & 0x200000u) {
-			u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
-			guest_tok = (host_tok & 0xffff0000u) | (guest_chid & 0xffffu);
-		} else {
-			guest_tok = host_tok;
+		/* On GB202 (per-runlist ChRAM), GSP-RM 0xc36f0108/0x301 returns the raw
+		 * internal ChID without RUNLIST_DOORBELL_ENABLE (bit 30) or RUNLIST_ID.
+		 * Upgrade to a valid GB202 doorbell token first, check whether this exact
+		 * binding is already live in TokenMap, and only enforce first-bind runlist
+		 * policy when installing or replacing a binding (Astra R2 #2/#6). */
+		if (mdev_is_v3(m) && (host_tok & 0xff80f000u) != 0x40000000u) {
+			if (host_tok >= 4096u ||
+			    !mdev_gb202_eng_to_runlist(ch->eng_type, ch->has_gr_obj, &raw_rl))
+				return;
+			host_tok = 0x40000000u | (raw_rl << 16) | (host_tok & 0xfffu);
+			need_rl_policy = true;
 		}
-		if (ch->work_token == host_tok && ch->guest_token == guest_tok)
+
+		guest_tok = vgpu_rpc_guest_work_token_v1(ch->flags, host_tok);
+		if (ch->token_bound && ch->work_token == host_tok && ch->guest_token == guest_tok) {
+			u32 live_host = 0u;
+			int lrc;
+
+			mutex_lock(&m->map_lock);
+			lrc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
+						   guest_tok, &live_host);
+			mutex_unlock(&m->map_lock);
+			if (lrc == VGPU_OK && live_host == host_tok)
+				return;
+		}
+		if (need_rl_policy &&
+		    vgpu_profile_engine_runlist_v1(
+			    m->parent->chip.profile_id, raw_rl,
+			    ch->token_bound ? 1u : 0u,
+			    (ch->is_ce_chan || ch->is_phys_ce) ? 1u : 0u,
+			    ch->has_gr_obj ? 1u : 0u,
+			    ch->is_nvdec_chan ? 1u : 0u,
+			    ch->is_nvenc_chan ? 1u : 0u) == 0u)
 			return;
 
+		old_gtok = ch->guest_token;
+		old_htok = ch->work_token;
 		mutex_lock(&m->map_lock);
-		if (ch->guest_token)
-			(void)vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation, ch->guest_token);
+		if (ch->token_bound) {
+			u32 live_old = 0u;
+			if (vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
+						 old_gtok, &live_old) == VGPU_OK &&
+			    live_old == old_htok) {
+				had_old = true;
+				(void)vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation, old_gtok);
+			}
+		}
 		irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation, guest_tok, host_tok);
+		if (irc != VGPU_OK && had_old) {
+			if (vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
+						 old_gtok, old_htok) != VGPU_OK) {
+				ch->guest_token = 0u;
+				ch->work_token = 0u;
+				ch->token_bound = false;
+			}
+		}
 		mutex_unlock(&m->map_lock);
 		if (irc == VGPU_OK) {
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
+			ch->token_bound = true;
 		} else {
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
 				m->vm_id, ch->ho, guest_tok, host_tok, irc);
 		}
-	} else if (!mdev_is_v3(m) && ch->is_phys_ce && ch->ho == 0x2u && (ch->flags & 0x200000u)) {
+	} else if (!mdev_is_v3(m) && !ch->token_bound && ch->is_phys_ce &&
+		   ch->ho == 0x2u && (ch->flags & 0x200000u)) {
 		/* GA102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
 		 * On GB202, leave unbound until the first doorbell so the hardware-selected runlist +
 		 * bit-30 RUNLIST_DOORBELL_ENABLE is bound & locked via vgpu_policy_engine_runlist_v1. */
@@ -630,6 +679,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		if (irc == VGPU_OK) {
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
+			ch->token_bound = true;
 		}
 	}
 }
@@ -647,7 +697,7 @@ void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m)
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 		u32 rl = is_v3 ? ((m->chans[k].work_token >> 16) & 0x7fu)
 			       : (m->chans[k].work_token >> 16);
-		if (m->chans[k].active && (!m->chans[k].work_token || rl == 0u)) {
+		if (m->chans[k].active && (!m->chans[k].token_bound || rl == 0u)) {
 			u32 hhc = mdev_remap_handle_in(m, m->chans[k].hc);
 			mdev_query_and_bind_token_force(m, &m->chans[k], hhc, true);
 		}
@@ -849,34 +899,34 @@ static uint32_t mdev_rpc_snap_insts_cb(void *vctx, uint64_t *out_insts, uint32_t
 	return mdev_snapshot_inst_bases((struct vgpu_rs_mdev *)vctx, out_insts, cap);
 }
 
-static void mdev_rpc_update_bar_pde_cb(void *vctx, uint32_t bar_type, uint64_t entry,
-				       uint64_t shift)
+static uint32_t mdev_rpc_update_bar_pde_checked_cb(void *vctx, uint32_t bar_type, uint64_t entry,
+						   uint64_t shift)
 {
 	struct vgpu_rs_mdev *m = vctx;
 	unsigned long rflags;
 
 	pr_info("vgpu_rs[vm%u]: RPC #%llu UPDATE_BAR_PDE type=%u entry=0x%llx shift=%llu\n",
 		m->vm_id, m->rpc_count, bar_type, entry, shift);
-	/* Publish BAR root, revocation state, and epoch atomically under bar_root_lock
-	 * so concurrent BAR1 discovery can never overwrite an explicit update/revoke (Astra R9 #3). */
-	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	if (bar_type == 1u) {
+		spin_lock_irqsave(&m->bar_root_lock, rflags);
 		m->bar2_pd3e = entry;
-	} else if (bar_type == 0u || bar_type == 2u) {
-		m->bar1_pd3e = entry;
-		m->bar1_revoked = (entry == 0ULL);
-	}
-	m->bar_root_epoch++;
-	atomic_inc(&m->bar_tlb_gen);
-	atomic_inc(&m->va_tlb_gen);
-	spin_unlock_irqrestore(&m->bar_root_lock, rflags);
-	if (bar_type == 0u || bar_type == 2u)
-		mdev_bar1_mark_dirty(m);
-	if (entry == 0ULL && (bar_type == 0u || bar_type == 2u)) {
-		(void)mdev_revoke_bar1_hw(m);
-	} else {
+		m->bar_root_epoch++;
+		atomic_inc(&m->bar_tlb_gen);
+		atomic_inc(&m->va_tlb_gen);
+		spin_unlock_irqrestore(&m->bar_root_lock, rflags);
+		/* Opportunistic BAR1 sync must not fail an already-applied BAR2 update. */
 		(void)mdev_sync_bar1_hw(m);
+		return 1u;
 	}
+	if (bar_type == 0u || bar_type == 2u)
+		return (mdev_update_bar1_root_and_sync(m, entry) == 0) ? 1u : 0u;
+	return 0u;
+}
+
+static void mdev_rpc_update_bar_pde_cb(void *vctx, uint32_t bar_type, uint64_t entry,
+				       uint64_t shift)
+{
+	(void)mdev_rpc_update_bar_pde_checked_cb(vctx, bar_type, entry, shift);
 }
 
 static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
@@ -1277,7 +1327,8 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				ch->ce_subch_mask = BIT(4) | BIT(0);
 			} else if (ch->eng_type >= 0x13u && ch->eng_type <= 0x1au) {
 				ch->is_nvdec_chan = true;
-			} else if (ch->eng_type >= 0x1bu && ch->eng_type <= 0x1du) {
+			} else if ((ch->eng_type >= 0x1bu && ch->eng_type <= 0x1du) ||
+				   (mdev_is_v3(m) && ch->eng_type == 0x3fu)) {
 				ch->is_nvenc_chan = true;
 			}
 			ch->active = true;
@@ -1933,23 +1984,77 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 	struct vgpu_rs_mdev *m = vctx;
 	u32 k, guest_tok = host_tok;
 	bool found = false;
+	bool bound = false;
 
 	mutex_lock(&m->chan_lock);
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 		if (m->chans[k].active && m->chans[k].hc == hc && m->chans[k].ho == ho) {
+			struct vgpu_guest_chan *ch = &m->chans[k];
+			u32 raw_rl = 0u;
+			bool need_rl_policy = false;
+			u32 old_gtok, old_htok;
+			bool had_old = false;
 			int irc;
 			found = true;
-			guest_tok = vgpu_rpc_guest_work_token_v1(m->chans[k].flags, host_tok);
+			if (mdev_is_v3(m) && (host_tok & 0xff80f000u) != 0x40000000u) {
+				if (host_tok >= 4096u ||
+				    !mdev_gb202_eng_to_runlist(ch->eng_type, ch->has_gr_obj, &raw_rl))
+					break;
+				host_tok = 0x40000000u | (raw_rl << 16) | (host_tok & 0xfffu);
+				need_rl_policy = true;
+			}
+			guest_tok = vgpu_rpc_guest_work_token_v1(ch->flags, host_tok);
+			if (ch->token_bound && ch->work_token == host_tok && ch->guest_token == guest_tok) {
+				u32 live_host = 0u;
+				int lrc;
+
+				mutex_lock(&m->map_lock);
+				lrc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
+							   guest_tok, &live_host);
+				mutex_unlock(&m->map_lock);
+				if (lrc == VGPU_OK && live_host == host_tok) {
+					bound = true;
+					break;
+				}
+			}
+			if (need_rl_policy &&
+			    vgpu_profile_engine_runlist_v1(
+				    m->parent->chip.profile_id, raw_rl,
+				    ch->token_bound ? 1u : 0u,
+				    (ch->is_ce_chan || ch->is_phys_ce) ? 1u : 0u,
+				    ch->has_gr_obj ? 1u : 0u,
+				    ch->is_nvdec_chan ? 1u : 0u,
+				    ch->is_nvenc_chan ? 1u : 0u) == 0u)
+				break;
+			old_gtok = ch->guest_token;
+			old_htok = ch->work_token;
 			mutex_lock(&m->map_lock);
-			if (m->chans[k].guest_token)
-				(void)vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
-							   m->chans[k].guest_token);
+			if (ch->token_bound) {
+				u32 live_old = 0u;
+				if (vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
+							 old_gtok, &live_old) == VGPU_OK &&
+				    live_old == old_htok) {
+					had_old = true;
+					(void)vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
+								   old_gtok);
+				}
+			}
 			irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
 						   guest_tok, host_tok);
+			if (irc != VGPU_OK && had_old) {
+				if (vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
+							 old_gtok, old_htok) != VGPU_OK) {
+					ch->guest_token = 0u;
+					ch->work_token = 0u;
+					ch->token_bound = false;
+				}
+			}
 			mutex_unlock(&m->map_lock);
 			if (irc == VGPU_OK) {
-				m->chans[k].guest_token = guest_tok;
-				m->chans[k].work_token = host_tok;
+				ch->guest_token = guest_tok;
+				ch->work_token = host_tok;
+				ch->token_bound = true;
+				bound = true;
 			}
 			break;
 		}
@@ -1958,6 +2063,11 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 	if (!found) {
 		pr_warn("vgpu_rs[vm%u]: work_submit_token for untracked ho=0x%x ignored\n",
 			m->vm_id, ho);
+		return 0u;
+	}
+	if (!bound) {
+		pr_warn("vgpu_rs[vm%u]: work_submit_token bind failed ho=0x%x host_tok=0x%x\n",
+			m->vm_id, ho, host_tok);
 		return 0u;
 	}
 	*out_guest_tok = guest_tok;
@@ -1996,11 +2106,12 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (m->chans[k].active && m->chans[k].hc == hr) {
 				unsigned long pflags;
 				mutex_lock(&m->map_lock);
-				if (m->chans[k].guest_token)
+				if (m->chans[k].token_bound) {
 					vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
 							     m->chans[k].guest_token);
-				if (m->chans[k].work_token)
 					vgpu_tokenmap_remove_by_host(m->tmap, m->chans[k].work_token);
+					m->chans[k].token_bound = false;
+				}
 				mutex_unlock(&m->map_lock);
 				mdev_detach_ce_pre_overlays_chan(m, k, m->chans[k].submit.incarnation);
 				mdev_detach_chan_shadow_locked(m, &m->chans[k], true);
@@ -2066,11 +2177,12 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			    (ch->ho == ho || ch->hp == ho || (ch->h_dev && ch->h_dev == ho))) {
 				unsigned long pflags;
 				mutex_lock(&m->map_lock);
-				if (ch->guest_token)
+				if (ch->token_bound) {
 					vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
 							     ch->guest_token);
-				if (ch->work_token)
 					vgpu_tokenmap_remove_by_host(m->tmap, ch->work_token);
+					ch->token_bound = false;
+				}
 				mutex_unlock(&m->map_lock);
 				mdev_detach_ce_pre_overlays_chan(m, k, ch->submit.incarnation);
 				mdev_detach_chan_shadow_locked(m, ch, true);
@@ -2292,8 +2404,9 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			return;
 		}
 	}
-	(void)vgpu_mdev_handle_rpc_v1(&cfg, &ops, m->rpc_inst_snap, fn, rpc_seq,
-				      payload, payload_len,
+	(void)vgpu_mdev_handle_rpc_v2(&cfg, &ops, mdev_rpc_update_bar_pde_checked_cb,
+				      m->rpc_inst_snap, ARRAY_SIZE(m->rpc_inst_snap),
+				      fn, rpc_seq, payload, payload_len,
 				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
 	if (fn == RPC_FN_GSP_RM_ALLOC) {

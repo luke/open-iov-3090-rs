@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Operator CLI for open-iov-lab-rs (Verus-verified GA102 VFIO-mdev vGPU).
+# Operator CLI for open-iov-lab-rs (GA102 RTX 3090 & GB202 RTX 5090 VFIO-mdev vGPU).
 #
 # Subcommands:
 #   build [--rust-only|--kmod-only]   Build vgpu_rs_rust.o_shipped and vgpu_rs.ko
 #   load <bdf> [--unbind]             Reset PCI GPU, load vgpu_rs.ko, verify mdev types
-#   create <bdf> <4g|8g> [uuid]       Create an mdev instance and show Verus FbHeap slice
+#   create <bdf> <1g|2g|4g|8g> [uuid] Create an mdev instance and show Verus FbHeap slice
 #   remove <uuid>                     Remove an mdev cleanly (triggers physical VRAM scrub)
 #   status [bdf]                      Show module state, mdev inventory, and dmesg warnings
 #   unload <bdf> [--force]            Unload vgpu_rs and verify clean WPR2_HI=0x00000000 teardown
@@ -18,11 +18,17 @@ RUST_OBJ="${KMOD_DIR}/vgpu_rs_rust.o_shipped"
 KO_FILE="${KMOD_DIR}/vgpu_rs.ko"
 MOD_NAME="vgpu_rs"
 
-REQUIRED_FW=(
+REQUIRED_FW_GA102=(
     "nvidia/ga102/gsp/gsp-570.144.bin"
     "nvidia/ga102/gsp/bootloader-570.144.bin"
     "nvidia/ga102/gsp/booter_load-570.144.bin"
     "nvidia/ga102/gsp/booter_unload-570.144.bin"
+)
+
+REQUIRED_FW_GB202=(
+    "nvidia/gb202/gsp/gsp-570.144.bin"
+    "nvidia/gb202/gsp/bootloader-570.144.bin"
+    "nvidia/gb202/gsp/fmc-570.144.bin"
 )
 
 info() {
@@ -52,9 +58,9 @@ Commands:
       another driver), perform PCI function reset, load vgpu_rs.ko with
       hazard_ack=1 boot_gsp=1, and verify mdev_supported_types appear.
 
-  create <bdf> <4g|8g> [uuid]
-      Create a pci-4g or pci-8g mdev instance. Generates a UUID via uuidgen
-      if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
+  create <bdf> <1g|2g|4g|8g> [uuid]
+      Create a pci-1g, pci-2g, pci-4g, or pci-8g mdev instance. Generates a UUID
+      via uuidgen if omitted. Prints the created sysfsdev path and Verus FbHeap slice.
 
   remove <uuid>
       Remove an active mdev instance cleanly, triggering real physical WC
@@ -62,7 +68,7 @@ Commands:
 
   status [bdf]
       Show vgpu_rs module status, active mdev UUIDs/types, available instances
-      (pci-4g, pci-8g), and recent vgpu_rs dmesg warnings/errors.
+      (pci-1g, pci-2g, pci-4g, pci-8g), and recent vgpu_rs dmesg warnings/errors.
 
   unload <bdf> [--force]
       Refuse if active mdevs remain unless --force is passed (which removes
@@ -141,15 +147,33 @@ dmesg_since_line() {
 }
 
 check_firmware_files() {
+    local bdf="$1"
+    local pci_dev="/sys/bus/pci/devices/${bdf}"
+    local vendor="" device="" chip="GA102"
+    local fw_list=("${REQUIRED_FW_GA102[@]}")
+    if [[ -r "${pci_dev}/vendor" && -r "${pci_dev}/device" ]]; then
+        vendor="$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/vendor")")"
+        device="$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/device")")"
+    fi
+    if [[ "${vendor}" == "0x10de" && "${device}" == "0x2b85" ]]; then
+        chip="GB202"
+        fw_list=("${REQUIRED_FW_GB202[@]}")
+    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2204" ]]; then
+        chip="GA102"
+        fw_list=("${REQUIRED_FW_GA102[@]}")
+    elif [[ -n "${vendor}" && -n "${device}" ]]; then
+        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204) or GB202 (0x10de:0x2b85)."
+    fi
+
     local missing=()
     local fw
-    for fw in "${REQUIRED_FW[@]}"; do
+    for fw in "${fw_list[@]}"; do
         if [[ ! -f "/lib/firmware/${fw}" && ! -f "/lib/firmware/${fw}.zst" && ! -f "/lib/firmware/${fw}.xz" ]]; then
             missing+=("/lib/firmware/${fw}")
         fi
     done
     if [[ "${#missing[@]}" -gt 0 ]]; then
-        die "Missing GA102 570.144 GSP firmware file(s): ${missing[*]}"
+        die "Missing ${chip} 570.144 GSP firmware file(s): ${missing[*]}"
     fi
 }
 
@@ -273,6 +297,9 @@ cmd_load() {
         die "Module ${MOD_NAME} is already loaded. Run 'unload' first."
     fi
 
+    # Validate supported PCI ID and required firmware BEFORE detaching any driver.
+    check_firmware_files "${bdf}"
+
     # Check current PCI driver binding before resetting the GPU.
     if [[ -L "${pci_dev}/driver" ]]; then
         local drv
@@ -289,17 +316,16 @@ cmd_load() {
         info "PCI device ${bdf} is unbound (ready for vgpu_rs)."
     fi
 
-    check_firmware_files
-
     # Ensure VFIO / mdev core modules are available if built as modules.
     modprobe mdev 2>/dev/null || true
     modprobe vfio_iommu_type1 2>/dev/null || true
 
-    # Perform PCI function reset so GA102 enters a clean pre-WPR2 state.
+    # Perform PCI function reset so GPU enters a clean pre-WPR2 state.
+    # GB202 FSP secure boot takes ~1.5 s after PCI reset before BAR0 unlocks.
     if [[ -w "${pci_dev}/reset" ]]; then
         info "Performing PCI function reset on ${bdf}..."
         echo 1 > "${pci_dev}/reset"
-        sleep 0.5
+        sleep 2
     else
         warn "${pci_dev}/reset is not writable; proceeding without explicit sysfs PCI reset."
     fi
@@ -330,7 +356,7 @@ cmd_load() {
 
     local missing_types=()
     local t
-    for t in pci-4g pci-8g; do
+    for t in pci-1g pci-2g pci-4g pci-8g; do
         if [[ ! -d "${types_dir}/${t}" ]]; then
             missing_types+=("${t}")
         fi
@@ -340,7 +366,7 @@ cmd_load() {
     fi
 
     info "Loaded ${MOD_NAME} on ${bdf}; available mdev types:"
-    for t in pci-4g pci-8g; do
+    for t in pci-1g pci-2g pci-4g pci-8g; do
         local avail desc
         avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
         desc="$(tr '\n' ' ' < "${types_dir}/${t}/description" 2>/dev/null || true)"
@@ -350,15 +376,17 @@ cmd_load() {
 
 cmd_create() {
     require_root
-    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <4g|8g> [uuid]"
+    [[ $# -ge 2 && $# -le 3 ]] || die "Usage: vgpu-rs-ctl.sh create <bdf> <1g|2g|4g|8g> [uuid]"
 
     local bdf profile mtype uuid
     bdf="$(normalize_bdf "$1")"
     profile="$2"
     case "${profile}" in
+        1g|pci-1g) mtype="pci-1g" ;;
+        2g|pci-2g) mtype="pci-2g" ;;
         4g|pci-4g) mtype="pci-4g" ;;
         8g|pci-8g) mtype="pci-8g" ;;
-        *) die "Invalid profile '${profile}' (expected 4g or 8g)." ;;
+        *) die "Invalid profile '${profile}' (expected 1g, 2g, 4g, or 8g)." ;;
     esac
 
     if [[ $# -eq 3 ]]; then
@@ -462,7 +490,7 @@ cmd_status() {
     if [[ -n "${bdf}" && -d "/sys/bus/pci/devices/${bdf}/mdev_supported_types" ]]; then
         local types_dir="/sys/bus/pci/devices/${bdf}/mdev_supported_types"
         local t
-        for t in pci-4g pci-8g; do
+        for t in pci-1g pci-2g pci-4g pci-8g; do
             if [[ -d "${types_dir}/${t}" ]]; then
                 local avail desc
                 avail="$(cat "${types_dir}/${t}/available_instances" 2>/dev/null || printf '?')"
@@ -584,8 +612,8 @@ cmd_unload() {
     rmmod "${MOD_NAME}"
 
     local teardown_ok teardown_fail
-    teardown_ok="$(dmesg_since_line "${mark}" | grep -F 'M3.1 teardown CLEAN (WPR2_HI=0x00000000' | tail -n 1 || true)"
-    teardown_fail="$(dmesg_since_line "${mark}" | grep -F 'M3.1 teardown FAILED' | tail -n 1 || true)"
+    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 (GB202 )?teardown CLEAN \(WPR2_HI=0x00000000' | tail -n 1 || true)"
+    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 (GB202 )?teardown FAILED' | tail -n 1 || true)"
 
     if [[ -n "${teardown_ok}" ]]; then
         info "Verified clean GSP-RM teardown:"

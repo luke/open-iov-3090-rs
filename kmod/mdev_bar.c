@@ -211,9 +211,9 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
  * BAR0 & BAR1 trapped access handlers
  * ------------------------------------------------------------------------- */
 
-static bool phys_bar0_ro_safe(u32 off)
+static bool phys_bar0_ro_safe(bool is_v3, u32 off)
 {
-	/* Explicit allowlist of documented, side-effect-free GA102 identity, fuse,
+	/* Explicit allowlist of documented, side-effect-free identity, fuse,
 	 * strap, and capability registers (Astra #17). Never exposes physical MMU
 	 * fault registers (0x100c80..0x100cff), GSP falcons, WPR2, or other VMs. */
 	if (off <= 0x00000100u) /* NV_PMC_BOOT_0 / BOOT_42 / PMC identity */
@@ -224,7 +224,9 @@ static bool phys_bar0_ro_safe(u32 off)
 		return true;
 	if (off >= 0x00021000u && off < 0x00022000u) /* NV_FUSE / opt_* straps */
 		return true;
-	if (off >= 0x00022400u && off < 0x00022800u) /* NV_PTOP device/chip config */
+	if (off >= 0x00022400u && off < (is_v3 ? 0x00023000u : 0x00022800u)) /* NV_PTOP device/chip config (GB202 DEVICE_INFO2 at 0x22800..0x22d84) */
+		return true;
+	if (is_v3 && off == 0x00820434u) /* GB202 read-only NV_FUSE strap probed by WDDM */
 		return true;
 	if (off >= 0x00101000u && off < 0x00101200u) /* NV_PEXTDEV_BOOT_0 straps */
 		return true;
@@ -337,7 +339,7 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 			put_unaligned_le32(val, dst);
 			return;
 		}
-		if (phys_bar0_ro_safe(off)) {
+		if (phys_bar0_ro_safe(mdev_is_v3(m), off)) {
 			val = vgpu_rs_phys_read32(d, off);
 			put_unaligned_le32(val, dst);
 		}
@@ -399,7 +401,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 			}
 		}
 	}
-	if (count == 4 && (off == 0x00100cb0u || off == 0x00100cb8u)) {
+	if (count == 4 && off == 0x00100cb8u) {
 		bool admitted;
 		mutex_lock(&m->chan_lock);
 		admitted = mdev_hw_admitted_locked(m);
@@ -518,10 +520,13 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						   READ_ONCE(m->ce_reconcile_pending) == 0u,
 						   msecs_to_jiffies(2000));
 			mdev_mark_bar1_mapped_pts_dirty(m);
-			if (mdev_sync_all_vas(m) != 0) {
-				pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (MMU invalidate timeout)\n",
-						   m->vm_id, act.arg_u32);
-				goto doorbell_out;
+			{
+				int vas_rc = mdev_sync_all_vas(m);
+				if (vas_rc != 0) {
+					pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
+							   m->vm_id, act.arg_u32, vas_rc);
+					goto doorbell_out;
+				}
 			}
 			mutex_lock(&m->map_lock);
 			tlk_rc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
@@ -563,7 +568,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						bool rl_ok = false;
 						if (!ch->active || !ch->mirror_installed || ch->runlist_locked)
 							continue;
-						if (ch->work_token && cur_rl != 0u)
+						if (ch->token_bound && cur_rl != 0u)
 							continue;
 						/* On GB202 (per-runlist ChRAM), distinct runlists reuse the same
 						 * per-runlist ChID. Restrict the fallback STRICTLY to:
@@ -571,42 +576,22 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						 *    128-ChID bank on every runlist; NEVER firmware-assigned
 						 *    `!(flags & 0x200000)` channels, which require authoritative
 						 *    GSP-RM `GET_WORK_SUBMIT_TOKEN`), AND
-						 * 2. Strictly unique 1-to-1 engine->runlist mappings (reject all
-						 *    ambiguous multi-runlist classes such as COPY1..3/NVDEC/NVENC). */
+						 * 2. Silicon-verified 1-to-1 `NV_PTOP_DEVICE_INFO2` engine->runlist
+						 *    mappings (matching `spec_profile_engine_runlist_allowed`;
+						 *    SEC2/runlist 4, runlist 5, and >16 unconditionally denied). */
 						if (is_v3) {
-							bool eng_match = false;
+							u32 eng_rl = 0u;
 							if (!(ch->flags & 0x200000u))
 								continue;
-							switch (ch->eng_type) {
-							case 0x00u: /* NULL (default GR0) */
-							case 0x01u: /* GR0 */
-							case 0x09u: /* COPY0 / GRCE0 */
-								eng_match = (req_runlist == 0u);
-								break;
-							case 0x0du: /* COPY4 / LCE4 */
-								eng_match = (req_runlist == 13u);
-								break;
-							case 0x0eu: /* COPY5 / LCE5 */
-								eng_match = (req_runlist == 14u);
-								break;
-							case 0x0fu: /* COPY6 / LCE6 */
-								eng_match = (req_runlist == 15u);
-								break;
-							case 0x10u: /* COPY7 / LCE7 */
-								eng_match = (req_runlist == 16u);
-								break;
-							default:
-								eng_match = false;
-								break;
-							}
-							if (!eng_match)
+							if (!mdev_gb202_eng_to_runlist(ch->eng_type, ch->has_gr_obj, &eng_rl) ||
+							    req_runlist != eng_rl)
 								continue;
 						}
 						/* Strict Verus-proved profile-gated per-engine hardware runlist allowlist (Astra C4). */
 						rl_ok = (vgpu_profile_engine_runlist_v1(
 								m->parent->chip.profile_id,
 								req_runlist,
-								ch->work_token ? 1u : 0u,
+								ch->token_bound ? 1u : 0u,
 								(ch->is_ce_chan || ch->is_phys_ce) ? 1u : 0u,
 								ch->has_gr_obj ? 1u : 0u,
 								ch->is_nvdec_chan ? 1u : 0u,
@@ -621,6 +606,9 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						if (matched_gchid || matched_cid) {
 							u32 host_chid = matched_gchid ? (req_chid + vm_chid_off) : ch->cid;
 							u32 bound_host_tok;
+							u32 old_gtok = ch->guest_token;
+							u32 old_htok = ch->work_token;
+							bool had_old = false;
 							int irc;
 							if (is_v3 && host_chid >= 4096u)
 								continue;
@@ -628,16 +616,33 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 								? (0x40000000u | (req_runlist << 16) | (host_chid & 0xfffu))
 								: ((req_runlist << 16) | (host_chid & 0xffffu));
 							mutex_lock(&m->map_lock);
-							if (ch->guest_token && ch->guest_token != act.arg_u32)
-								(void)vgpu_tokenmap_remove(m->tmap, m->vm_id,
-											   m->generation,
-											   ch->guest_token);
+							if (ch->token_bound && old_gtok != act.arg_u32) {
+								u32 live_old = 0u;
+								if (vgpu_tokenmap_lookup(m->tmap, m->vm_id,
+											 m->generation,
+											 old_gtok, &live_old) == VGPU_OK &&
+								    live_old == old_htok) {
+									had_old = true;
+									(void)vgpu_tokenmap_remove(m->tmap, m->vm_id,
+												   m->generation,
+												   old_gtok);
+								}
+							}
 							irc = vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
 										   act.arg_u32, bound_host_tok);
+							if (irc != VGPU_OK && had_old) {
+								if (vgpu_tokenmap_insert(m->tmap, m->vm_id, m->generation,
+											 old_gtok, old_htok) != VGPU_OK) {
+									ch->guest_token = 0u;
+									ch->work_token = 0u;
+									ch->token_bound = false;
+								}
+							}
 							mutex_unlock(&m->map_lock);
 							if (irc == VGPU_OK) {
 								ch->guest_token = act.arg_u32;
 								ch->work_token = bound_host_tok;
+								ch->token_bound = true;
 								ch->runlist_locked = true;
 							}
 							break;
@@ -705,7 +710,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 					}
 					for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 						struct vgpu_guest_chan *ch = &m->chans[ci];
-						if (ch->active && ch->work_token == host_tok) {
+						if (ch->active && ch->token_bound && ch->work_token == host_tok) {
 							bool safe = false;
 							bool ce_touched_pt = false;
 							bool ce_did_phys = false;
@@ -932,7 +937,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 							mutex_lock(&m->chan_lock);
 							for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 								struct vgpu_guest_chan *ch = &m->chans[ci];
-								if (ch->active && ch->work_token == host_tok) {
+								if (ch->active && ch->token_bound && ch->work_token == host_tok) {
 									for (mi = 0; mi < rsem.miss_va_cnt; mi++)
 										mdev_mark_va_path_dirty(m, ch, rsem.miss_vas[mi]);
 									break;
@@ -1001,6 +1006,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						if (owns_pending && !canceled && !vm_blocked && pre_rc == 0 &&
 						    !m->mmu_flush_pending &&
 						    m->ce_reconcile_pending == 0u &&
+						    pch->token_bound &&
 						    pch->work_token == host_tok &&
 						    pch->submit.lifecycle == VGPU_CHAN_LC_ACTIVE &&
 						    pch->submit.incarnation == pre_ticket.incarnation &&
@@ -1167,6 +1173,7 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 						    m->chans[wait_ci].ce_dirty_state != 0u &&
 						    m->chans[wait_ci].submit.incarnation == wait_incarnation &&
 						    m->chans[wait_ci].ce_dirty_seq == wait_seq &&
+						    m->chans[wait_ci].token_bound &&
 						    m->chans[wait_ci].work_token == host_tok &&
 						    m->chans[wait_ci].ce_dirty_put == wait_put) {
 							struct vgpu_guest_chan *ch = &m->chans[wait_ci];

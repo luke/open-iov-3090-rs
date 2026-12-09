@@ -70,7 +70,17 @@
 #define VGPU_MDEV_BAR1_REBAR_SLOT_STRIDE (544ULL << 10) /* 512 KiB PT_SMALL + 32 KiB PT_BIG per VM */
 #define VGPU_MDEV_BAR1_REBAR_PD0_OFF     (13ULL << 20)  /* 12 x 4 KiB host VRAM PD0 pages */
 #define VGPU_MDEV_BAR1_REBAR_SCRATCH_OFF (14ULL << 20)  /* 2 MiB-aligned self-test scratch */
+/* On Blackwell GB202 (GMMU v3), BLACKWELL_USERMODE_A maps pBar1VF (64 KiB
+ * SMSKED_MESSAGE doorbell + PTIMER pages) bottom-up in guest BAR1 on Linux
+ * (pd0[0]) and top-down on Windows WDDM (pd0[127]). Keep both the lowest 8 MiB
+ * (pd0[0..3]) and highest 8 MiB (pd0[124..127]) trapped to mdev_bar_aperture_rw
+ * while EPT-mmapping [8 MiB .. bar1_mmap_size - 8 MiB) (240 MiB at 8 GiB ReBAR)
+ * directly to physical PF ReBAR BAR1. */
+#define VGPU_GB202_BAR1_TRAP_PREFIX     (8ULL << 20)
+#define VGPU_GB202_BAR1_TRAP_SUFFIX     (8ULL << 20)
 #define VGPU_MDEV_BAR3_SIZE             (32ULL << 20)
+#define VGPU_MDEV_MAX_CHANS             256u
+#define VGPU_FBHEAP_MAX_SLICES          16u
 #define VGPU_MDEV_CFG_SIZE         4096u
 #define VGPU_MDEV_MAX_IRQS         32u
 
@@ -278,9 +288,17 @@ struct vgpu_rs_mdev {
 	struct vgpu_bar1_scratch *bar1_scratch;
 	struct vgpu_vas_scratch *vas_scratch;
 	struct vgpu_ce_batch_state *ce_batch_state;
-	u64 inst_snap[128];
-	u64 ce_inst_snap[128];
-	u64 rpc_inst_snap[128];
+	u64 inst_snap[VGPU_MDEV_MAX_CHANS];
+	u64 ce_inst_snap[VGPU_MDEV_MAX_CHANS];
+	u64 rpc_inst_snap[VGPU_MDEV_MAX_CHANS];
+	struct {
+		u64 pa[64];
+		u64 dma[64];
+		u64 priv_dma[64];
+		u64 mirror_gen[64];
+		bool is_sys[64];
+		bool shadow_synced[64];
+	} vas_sync_done; /* chan_lock-protected scratch for mdev_sync_all_vas() */
 	u64 chan_inc_gen;
 	u64 mirror_epoch;
 	bool mmu_flush_pending;
@@ -321,6 +339,7 @@ struct vgpu_rs_mdev {
 		u32 eng_type;
 		u32 guest_token;
 		u32 work_token;
+		bool token_bound;
 		u64 gp_offset;
 		u64 gp_pb_ext_base; /* Hopper/Blackwell 57-bit PB upper VA bits [56:40] */
 		u32 gp_entries;
@@ -418,7 +437,7 @@ struct vgpu_rs_mdev {
 		u64 pd3_cache[4];
 		u32 pd3_cache_gen;
 		u32 pd3_cache_pdb_epoch;
-	} chans[256];
+	} chans[VGPU_MDEV_MAX_CHANS];
 	struct {
 		bool active;
 		u32 hc;
@@ -671,6 +690,7 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
 int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
+int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry);
 
 struct vgpu_ce_retry_sem {
 	bool needed;
@@ -854,6 +874,98 @@ static inline u64 mdev_bar0_size(const struct vgpu_rs_mdev *m)
 static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 {
 	return mdev_is_v3(m) ? VGPU_MDEV_PCFG_OFF_GB202 : VGPU_MDEV_PCFG_OFF;
+}
+
+extern bool vgpu_gb202_bar1_ept;
+
+static inline bool mdev_gb202_eng_to_runlist(u32 eng_type, bool allow_null_gr0,
+					     u32 *out_rl)
+{
+	u32 rl;
+
+	switch (eng_type) {
+	case 0x00u: /* NULL (only mapped to GR0 when caller confirms GR0) */
+		if (!allow_null_gr0)
+			return false;
+		rl = 0u;
+		break;
+	case 0x01u: /* GR0 */
+	case 0x09u: /* COPY0 / GRCE0 */
+		rl = 0u;
+		break;
+	case 0x0au: /* COPY1 / LCE1 */
+		rl = 1u;
+		break;
+	case 0x0bu: /* COPY2 / LCE2 */
+		rl = 2u;
+		break;
+	case 0x0cu: /* COPY3 / LCE3 */
+		rl = 3u;
+		break;
+	case 0x1cu: /* NVENC1 */
+		rl = 6u;
+		break;
+	case 0x1du: /* NVENC2 */
+		rl = 7u;
+		break;
+	case 0x3fu: /* NVENC3 */
+		rl = 8u;
+		break;
+	case 0x13u: /* NVDEC0 */
+		rl = 9u;
+		break;
+	case 0x14u: /* NVDEC1 */
+		rl = 10u;
+		break;
+	case 0x15u: /* NVDEC2 */
+		rl = 11u;
+		break;
+	case 0x16u: /* NVDEC3 */
+		rl = 12u;
+		break;
+	case 0x0du: /* COPY4 / LCE4 */
+		rl = 13u;
+		break;
+	case 0x0eu: /* COPY5 / LCE5 */
+		rl = 14u;
+		break;
+	case 0x0fu: /* COPY6 / LCE6 */
+		rl = 15u;
+		break;
+	case 0x10u: /* COPY7 / LCE7 */
+		rl = 16u;
+		break;
+	default:
+		return false;
+	}
+	*out_rl = rl;
+	return true;
+}
+
+static inline bool mdev_bar1_sparse_mmap_supported(void)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	return true;
+#else
+	return false;
+#endif
+}
+
+static inline u64 mdev_bar1_mmap_start(const struct vgpu_rs_mdev *m)
+{
+	return mdev_is_v3(m) ? VGPU_GB202_BAR1_TRAP_PREFIX : 0ULL;
+}
+
+static inline u64 mdev_bar1_mmap_end(const struct vgpu_rs_mdev *m,
+				     const struct vgpu_rs_dev *d)
+{
+	if (!d || !mdev_bar1_sparse_mmap_supported())
+		return 0ULL;
+	if (!mdev_is_v3(m))
+		return d->bar1_mmap_size;
+	if (!vgpu_gb202_bar1_ept || d->bar1_mmap_size <= VGPU_GB202_BAR1_TRAP_SUFFIX)
+		return 0ULL;
+	return d->bar1_mmap_size - VGPU_GB202_BAR1_TRAP_SUFFIX;
 }
 
 

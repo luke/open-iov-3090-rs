@@ -398,11 +398,35 @@ pub trait Bar1MirrorOps {
     fn note_mapped_2m(&mut self, gpa: u64);
 }
 
-/// Caller-owned heap scratch buffers for [`bar1_mirror_pd0_v1`] (zero stack bloat).
+/// Maximum PD0 slots supported by [`Bar1MirrorScratch`] staging (128 × 2 MiB = 256 MiB BAR1).
+pub const BAR1_MAX_PD0_SLOTS: usize = 128;
+
+/// Caller-owned heap scratch buffers for [`bar1_mirror_pd0_v1`] / [`bar1_mirror_pd0_v3`] (zero stack bloat).
 pub struct Bar1MirrorScratch {
     pub tmp_sml: [u64; 512],
     pub tmp_pt: [u64; 32],
     pub h_pt: [u64; 512],
+    pub staged_sml: [[u64; 512]; BAR1_MAX_PD0_SLOTS],
+    pub staged_pt: [[u64; 32]; BAR1_MAX_PD0_SLOTS],
+    pub staged_sml_present: [bool; BAR1_MAX_PD0_SLOTS],
+    pub staged_pt_present: [bool; BAR1_MAX_PD0_SLOTS],
+}
+
+#[cfg(test)]
+impl Bar1MirrorScratch {
+    #[must_use]
+    #[allow(clippy::large_stack_arrays)]
+    pub const fn zeroed() -> Self {
+        Self {
+            tmp_sml: [0; 512],
+            tmp_pt: [0; 32],
+            h_pt: [0; 512],
+            staged_sml: [[0; 512]; BAR1_MAX_PD0_SLOTS],
+            staged_pt: [[0; 32]; BAR1_MAX_PD0_SLOTS],
+            staged_sml_present: [false; BAR1_MAX_PD0_SLOTS],
+            staged_pt_present: [false; BAR1_MAX_PD0_SLOTS],
+        }
+    }
 }
 
 /// Output summary from [`bar1_mirror_pd0_v1`].
@@ -410,10 +434,17 @@ pub struct Bar1MirrorScratch {
 pub struct Bar1MirrorStats {
     /// `true` iff every guest PT read and host VRAM PT write succeeded (Astra #6).
     pub ok: bool,
+    /// `true` iff Pass-0 pre-scan or Pass-1 detected a v3 `SMSKED_MESSAGE` leaf in `[ept_slot_lo..ept_slot_hi)`.
+    pub smsked_in_ept: bool,
     pub changed: bool,
     pub has_mapped_vram: bool,
     pub vid_cnt: u32,
     pub sys_cnt: u32,
+}
+
+#[inline]
+fn is_v3_sys_leaf(pte: u64) -> bool {
+    matches!(decode_v3_leaf(pte), V3LeafTarget::Sys(_))
 }
 
 /// Mirror `pd0_slots` dual-PDE entries for one VM's physical BAR1 slot with
@@ -435,6 +466,7 @@ pub fn bar1_mirror_pd0_v1<O: Bar1MirrorOps>(
 ) -> Bar1MirrorStats {
     let mut stats = Bar1MirrorStats {
         ok: true,
+        smsked_in_ept: false,
         changed: false,
         has_mapped_vram: false,
         vid_cnt: 0,
@@ -1397,14 +1429,11 @@ fn mirror_pd2<O: VasMirrorOps>(
         2u8
     };
     let node = ops.pt_acquire(pd2_pa, pd2_sys, level, parent_hdl)?;
-    let hole_needs_check =
-        pd3_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD2) != 0;
     if !pd2_sys
         && node.gcopy_valid
         && !node.dirty
         && !node.child_dirty
         && !node.has_sys_desc
-        && !hole_needs_check
     {
         return Some((node.host_dma, node.has_sys_desc));
     }
@@ -1821,6 +1850,8 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
     sl: VramSlice,
     g_pd0: &[u64],
     pd0_slots: u32,
+    ept_slot_lo: u32,
+    ept_slot_hi: u32,
     pt_small_base: u64,
     pt_big_base: u64,
     pt_big_stride: u64,
@@ -1831,6 +1862,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
 ) -> Bar1MirrorStats {
     let mut stats = Bar1MirrorStats {
         ok: true,
+        smsked_in_ept: false,
         changed: false,
         has_mapped_vram: false,
         vid_cnt: 0,
@@ -1838,7 +1870,118 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
     };
     let inst_cnt = insts.len();
     let slots = usize::try_from(pd0_slots).unwrap_or(0);
+    if slots > BAR1_MAX_PD0_SLOTS {
+        stats.ok = false;
+        return stats;
+    }
+    let ept_lo = usize::try_from(ept_slot_lo).unwrap_or(0).min(slots);
+    let ept_hi = usize::try_from(ept_slot_hi).unwrap_or(0).min(slots);
 
+    // Pass 0: Stage EVERY guest PT_SMALL / PT_BIG page ONCE into `scratch.staged_*`
+    // for EPT-exposed slots `[ept_lo..ept_hi)` BEFORE mutating ANY live host VRAM
+    // page table, `pt_hash`, or `pd0_cache`. Trapped slots outside `[ept_lo..ept_hi)`
+    // are never exposed via EPT (every guest access traps through `mdev_bar_aperture_rw`),
+    // so they are skipped in Pass 0 and left invalid (`0`) in hardware PD0 in Pass 1.
+    // Pass 1 consumes ONLY this staged snapshot (zero second reads -> zero TOCTOU, Astra R3 #1).
+    let mut pi: usize = 0;
+    while pi < slots {
+        let in_ept = pi >= ept_lo && pi < ept_hi;
+        if let Some(sp) = scratch.staged_sml_present.get_mut(pi) {
+            *sp = false;
+        }
+        if let Some(pp) = scratch.staged_pt_present.get_mut(pi) {
+            *pp = false;
+        }
+        if !in_ept {
+            pi = pi.saturating_add(1);
+            continue;
+        }
+        let Some(idx_big) = pi.checked_mul(2) else {
+            break;
+        };
+        let Some(idx_sml) = idx_big.checked_add(1) else {
+            break;
+        };
+        let (Some(&g_big), Some(&g_sml)) = (g_pd0.get(idx_big), g_pd0.get(idx_sml)) else {
+            break;
+        };
+        match decode_v3_pde(g_sml, false) {
+            V3PdeTarget::Vid(s_pa) | V3PdeTarget::Sys(s_pa) => {
+                let s_sys = matches!(decode_v3_pde(g_sml, false), V3PdeTarget::Sys(_));
+                if !s_sys {
+                    ops.note_pt_bloom(s_pa);
+                }
+                let Some(dst_sml) = scratch.staged_sml.get_mut(pi) else {
+                    stats.ok = false;
+                    return stats;
+                };
+                if !ops.read_guest_u64s(s_pa, s_sys, dst_sml) {
+                    stats.ok = false;
+                    return stats;
+                }
+                if let Some(sp) = scratch.staged_sml_present.get_mut(pi) {
+                    *sp = true;
+                }
+                if in_ept {
+                    let mut k: usize = 0;
+                    while k < 512 {
+                        if let Some(&gp) = dst_sml.get(k)
+                            && is_v3_sys_leaf(gp)
+                        {
+                            stats.ok = false;
+                            stats.smsked_in_ept = true;
+                            return stats;
+                        }
+                        k = k.saturating_add(1);
+                    }
+                }
+            },
+            V3PdeTarget::Sparse | V3PdeTarget::Invalid => {},
+        }
+        match decode_v3_pd0_big(g_big) {
+            V3Pd0BigEntry::LeafSys(_) => {
+                if in_ept {
+                    stats.ok = false;
+                    stats.smsked_in_ept = true;
+                    return stats;
+                }
+            },
+            V3Pd0BigEntry::DirVid(b_pa) | V3Pd0BigEntry::DirSys(b_pa) => {
+                let b_sys = matches!(decode_v3_pd0_big(g_big), V3Pd0BigEntry::DirSys(_));
+                if !b_sys {
+                    ops.note_pt_bloom(b_pa);
+                }
+                let Some(dst_pt) = scratch.staged_pt.get_mut(pi) else {
+                    stats.ok = false;
+                    return stats;
+                };
+                if !ops.read_guest_u64s(b_pa, b_sys, dst_pt) {
+                    stats.ok = false;
+                    return stats;
+                }
+                if let Some(pp) = scratch.staged_pt_present.get_mut(pi) {
+                    *pp = true;
+                }
+                if in_ept {
+                    let mut j: usize = 0;
+                    while j < 32 {
+                        if let Some(&gp) = dst_pt.get(j)
+                            && is_v3_sys_leaf(gp)
+                        {
+                            stats.ok = false;
+                            stats.smsked_in_ept = true;
+                            return stats;
+                        }
+                        j = j.saturating_add(1);
+                    }
+                }
+            },
+            V3Pd0BigEntry::LeafVid(_) | V3Pd0BigEntry::Sparse | V3Pd0BigEntry::Invalid => {},
+        }
+        pi = pi.saturating_add(1);
+    }
+
+    // Pass 1: Publish strictly from the already-validated `scratch.staged_*` snapshot.
     let mut i: usize = 0;
     while i < slots {
         let Some(idx_big) = i.checked_mul(2) else {
@@ -1847,6 +1990,28 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
         let Some(idx_sml) = idx_big.checked_add(1) else {
             break;
         };
+        if i < ept_lo || i >= ept_hi {
+            if let Some(c) = pd0_cache.get_mut(idx_big)
+                && *c != 0
+            {
+                *c = 0;
+                stats.changed = true;
+            }
+            if let Some(c) = pd0_cache.get_mut(idx_sml)
+                && *c != 0
+            {
+                *c = 0;
+                stats.changed = true;
+            }
+            if let Some(h) = pt_hash.get_mut(idx_big) {
+                *h = 0;
+            }
+            if let Some(h) = pt_hash.get_mut(idx_sml) {
+                *h = 0;
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
         let (Some(&g_big), Some(&g_sml)) = (g_pd0.get(idx_big), g_pd0.get(idx_sml)) else {
             break;
         };
@@ -1859,40 +2024,23 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
         };
 
         let mut h_big: u64 = 0;
-        let mut g_sml_present = false;
-        let mut g_sml_sparse = false;
+        let g_sml_present = scratch.staged_sml_present.get(i).copied().unwrap_or(false);
+        let g_sml_sparse = matches!(decode_v3_pde(g_sml, false), V3PdeTarget::Sparse);
         let mut split_2m = false;
         let mut split_big_mask: u32 = 0;
-        let mut g_sml_hash: u64 = 0;
+        let g_sml_hash: u64 = if g_sml_present {
+            scratch
+                .staged_sml
+                .get(i)
+                .map_or(0, |tbl| fnv1a_u64s(tbl) ^ 0x5a5a_0001u64)
+        } else if g_sml_sparse {
+            0x5a5a_0009u64
+        } else {
+            0
+        };
         let mut big_pt_hash: u64 = 0;
 
-        // 1. Read guest 4 KiB PT_SMALL
-        match decode_v3_pde(g_sml, false) {
-            V3PdeTarget::Sparse => {
-                g_sml_sparse = true;
-                g_sml_hash = 0x5a5a_0009u64;
-            },
-            V3PdeTarget::Vid(s_pa) => {
-                ops.note_pt_bloom(s_pa);
-                if ops.read_guest_u64s(s_pa, false, &mut scratch.tmp_sml) {
-                    g_sml_present = true;
-                    g_sml_hash = fnv1a_u64s(&scratch.tmp_sml) ^ 0x5a5a_0001u64;
-                } else {
-                    stats.ok = false;
-                }
-            },
-            V3PdeTarget::Sys(s_pa) => {
-                if ops.read_guest_u64s(s_pa, true, &mut scratch.tmp_sml) {
-                    g_sml_present = true;
-                    g_sml_hash = fnv1a_u64s(&scratch.tmp_sml) ^ 0x5a5a_0001u64;
-                } else {
-                    stats.ok = false;
-                }
-            },
-            V3PdeTarget::Invalid => {},
-        }
-
-        // 2. 2 MiB leaf OR 64 KiB PT_BIG (VID_MEM only; split any leaf overlapping inst_base).
+        // 2. 2 MiB leaf OR 64 KiB PT_BIG (from staged snapshot; split any leaf overlapping inst_base).
         match decode_v3_pd0_big(g_big) {
             V3Pd0BigEntry::LeafVid(gpa) => {
                 if overlaps_any_inst(gpa, WIN_2M, insts, inst_cnt) {
@@ -1913,12 +2061,9 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
             V3Pd0BigEntry::Sparse => {
                 h_big = V3_CANONICAL_SPARSE_PDE;
             },
-            V3Pd0BigEntry::DirVid(b_pa) | V3Pd0BigEntry::DirSys(b_pa) => {
-                let b_sys = matches!(decode_v3_pd0_big(g_big), V3Pd0BigEntry::DirSys(_));
-                if !b_sys {
-                    ops.note_pt_bloom(b_pa);
-                }
-                if !ops.read_guest_u64s(b_pa, b_sys, &mut scratch.tmp_pt) {
+            V3Pd0BigEntry::DirVid(_) | V3Pd0BigEntry::DirSys(_) => {
+                let pt_present = scratch.staged_pt_present.get(i).copied().unwrap_or(false);
+                if !pt_present {
                     stats.ok = false;
                 } else if let Some(vram_pt_pa) = u64::try_from(i)
                     .ok()
@@ -1927,7 +2072,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                 {
                     let mut j: usize = 0;
                     while j < 32 {
-                        if let Some(&gp) = scratch.tmp_pt.get(j)
+                        if let Some(&gp) = scratch.staged_pt.get(i).and_then(|t| t.get(j))
                             && let V3LeafTarget::Vid(gpa) = decode_v3_leaf(gp)
                             && overlaps_any_inst(gpa, PAGE_64K, insts, inst_cnt)
                             && let Ok(shift) = u32::try_from(j)
@@ -1936,7 +2081,10 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                         }
                         j = j.saturating_add(1);
                     }
-                    big_pt_hash = fnv1a_u64s(&scratch.tmp_pt)
+                    big_pt_hash = scratch
+                        .staged_pt
+                        .get(i)
+                        .map_or(0, |t| fnv1a_u64s(t))
                         ^ 0xa5a5_0002u64
                         ^ (u64::from(split_big_mask) << 32);
                     let cached_hash = pt_hash.get(idx_big).copied().unwrap_or(0);
@@ -1944,7 +2092,12 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                     if cached_hash != big_pt_hash {
                         j = 0;
                         while j < 32 {
-                            let gp = scratch.tmp_pt.get(j).copied().unwrap_or(0);
+                            let gp = scratch
+                                .staged_pt
+                                .get(i)
+                                .and_then(|t| t.get(j))
+                                .copied()
+                                .unwrap_or(0);
                             let split_bit = u32::try_from(j)
                                 .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
                             let nv = if split_bit == 0 {
@@ -1982,7 +2135,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                             let split_bit = u32::try_from(j)
                                 .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
                             if split_bit == 0
-                                && let Some(&gp) = scratch.tmp_pt.get(j)
+                                && let Some(&gp) = scratch.staged_pt.get(i).and_then(|t| t.get(j))
                                 && let V3LeafTarget::Vid(gpa) = decode_v3_leaf(gp)
                                 && gpa.checked_add(PAGE_64K).is_some_and(|e| e <= sl.size)
                             {
@@ -2021,7 +2174,12 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                 if g_sml_present {
                     let mut j: usize = 0;
                     while j < 512 {
-                        let gp = scratch.tmp_sml.get(j).copied().unwrap_or(0);
+                        let gp = scratch
+                            .staged_sml
+                            .get(i)
+                            .and_then(|t| t.get(j))
+                            .copied()
+                            .unwrap_or(0);
                         let nv = match decode_v3_leaf(gp) {
                             V3LeafTarget::Vid(_) => {
                                 let r =
@@ -2055,16 +2213,17 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                 if split_2m {
                     let mut j: usize = 0;
                     while j < 512 {
-                        // Use the *guest* PT_SMALL leaf to determine precedence so a native
-                        // valid 4 KiB VID or SYS (e.g. SMSKED_MESSAGE) leaf preserves its
-                        // translation/physical hole (`0`) instead of being replaced by VRAM.
                         let keep_native = g_sml_present
-                            && scratch.tmp_sml.get(j).is_some_and(|&gp| {
-                                matches!(
-                                    decode_v3_leaf(gp),
-                                    V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
-                                )
-                            });
+                            && scratch
+                                .staged_sml
+                                .get(i)
+                                .and_then(|t| t.get(j))
+                                .is_some_and(|&gp| {
+                                    matches!(
+                                        decode_v3_leaf(gp),
+                                        V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
+                                    )
+                                });
                         if !keep_native {
                             let nv = u64::try_from(j)
                                 .ok()
@@ -2092,7 +2251,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                         let split_bit = u32::try_from(j)
                             .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
                         if split_bit != 0
-                            && let Some(&gp) = scratch.tmp_pt.get(j)
+                            && let Some(&gp) = scratch.staged_pt.get(i).and_then(|t| t.get(j))
                         {
                             let mut k: usize = 0;
                             while k < 16 {
@@ -2100,12 +2259,16 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                                     j.checked_mul(16).and_then(|b| b.checked_add(k))
                                 {
                                     let keep_native = g_sml_present
-                                        && scratch.tmp_sml.get(slot_idx).is_some_and(|&sgp| {
-                                            matches!(
-                                                decode_v3_leaf(sgp),
-                                                V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
-                                            )
-                                        });
+                                        && scratch
+                                            .staged_sml
+                                            .get(i)
+                                            .and_then(|t| t.get(slot_idx))
+                                            .is_some_and(|&sgp| {
+                                                matches!(
+                                                    decode_v3_leaf(sgp),
+                                                    V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
+                                                )
+                                            });
                                     if !keep_native {
                                         let nv = u64::try_from(k)
                                             .ok()
@@ -2149,7 +2312,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                 if g_sml_present {
                     let mut j: usize = 0;
                     while j < 512 {
-                        if let Some(&gp) = scratch.tmp_sml.get(j)
+                        if let Some(&gp) = scratch.staged_sml.get(i).and_then(|t| t.get(j))
                             && let V3LeafTarget::Vid(gpa) = decode_v3_leaf(gp)
                             && gpa.checked_add(PAGE_4K).is_some_and(|e| e <= sl.size)
                             && !overlaps_any_inst(gpa, PAGE_4K, insts, inst_cnt)
@@ -2180,7 +2343,7 @@ pub fn bar1_mirror_pd0_v3<O: Bar1MirrorOps>(
                         let split_bit = u32::try_from(j)
                             .map_or(0, |s| split_big_mask & 1u32.wrapping_shl(s));
                         if split_bit != 0
-                            && let Some(&gp) = scratch.tmp_pt.get(j)
+                            && let Some(&gp) = scratch.staged_pt.get(i).and_then(|t| t.get(j))
                             && let V3LeafTarget::Vid(base_gpa) = decode_v3_leaf(gp)
                         {
                             let mut k: u64 = 0;
@@ -2340,12 +2503,14 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         let mut native_sml_hdl: u64 = 0;
         let mut g_sml_sparse = false;
         let mut g_sml_loaded = false;
+        let mut native_sml_hash: u64 = 0x51a7_0003u64;
 
         // 1. 4 KiB PT_SMALL (always kept pure/unmutated so shared native PT_SMALL
         //    tables never pick up slot-specific large-page fallback PTEs).
         match decode_v3_pde(g_sml, false) {
             V3PdeTarget::Sparse => {
                 g_sml_sparse = true;
+                native_sml_hash = 0x51a7_0002u64;
                 h_sml = V3_CANONICAL_SPARSE_PDE;
             },
             V3PdeTarget::Vid(s_pa) | V3PdeTarget::Sys(s_pa) => {
@@ -2356,6 +2521,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                 }
                 native_sml_hdl = snode.hdl;
                 if !s_sys && snode.gcopy_valid && !snode.dirty && snode.hash_valid {
+                    native_sml_hash = snode.last_hash ^ 0x51a7_0001u64;
                     h_sml = v3_encode_sys_pde4k(snode.host_dma);
                 } else {
                     if !ops.pt_read_guest(snode.hdl, &mut scratch.g_sml) {
@@ -2363,6 +2529,7 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     }
                     g_sml_loaded = true;
                     let h = fnv1a_u64s(&scratch.g_sml);
+                    native_sml_hash = h ^ 0x51a7_0001u64;
                     if !snode.hash_valid || snode.last_hash != h {
                         let mut j: usize = 0;
                         while j < 512 {
@@ -2386,86 +2553,92 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
         // 2. 2 MiB leaf OR 64 KiB PT_BIG
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
-            // Only reuse cached 2 MiB leaf PDE when it was NOT previously split
-            // (`prev_big != 0`). Previously split slots (`prev_big == 0`) always
-            // rebuild their slot-private synthetic PT_SMALL from current native
-            // PT_SMALL state so updates to a shared PT_SMALL never leave a second
-            // sharing slot with stale synthetic entries.
             if !pd0_was_dirty && prev_big != 0 {
                 h_big = prev_big;
             } else {
                 let (nv_big, spl) =
                     mirror_vas_leaf_v3(ops, sl, g_big, WIN_2M, insts, vid_cnt, sys_cnt);
                 if spl {
-                    if native_sml_hdl != 0
-                        && !g_sml_loaded
-                        && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
-                    {
-                        return None;
-                    }
-                    // Always materialize a slot-private synthetic PT_SMALL node so shared
-                    // native PT_SMALL nodes are never mutated and every slot is rebuilt
-                    // cleanly from current guest state.
                     let synth_key = u64::try_from(i)
                         .ok()
                         .and_then(|v| v.checked_mul(16))
                         .and_then(|off| pd0_pa.checked_add(off))
                         .and_then(|v| v.checked_add(1));
-                    let synth_hdl = if let Some(sk) = synth_key
-                        && let Some(snode) = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)
+                    let snode_synth = if let Some(sk) = synth_key
+                        && let Some(sn) = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)
                     {
-                        h_sml = v3_encode_sys_pde4k(snode.host_dma);
-                        snode.hdl
+                        sn
                     } else {
                         return None;
                     };
-                    if let V3LeafTarget::Sys(base_gpa) = decode_v3_leaf(g_big) {
-                        let mut j: usize = 0;
-                        while j < 512 {
-                            let base_entry = if native_sml_hdl != 0 {
-                                ops.pt_read_host(native_sml_hdl, j)
-                            } else if g_sml_sparse {
-                                V3_CANONICAL_SPARSE_PTE
-                            } else {
-                                0u64
-                            };
-                            // Determine 4 KiB precedence from the *guest* PT_SMALL leaf so a
-                            // valid native leaf whose pin/relocation failed stays `0` (hole)
-                            // instead of being overwritten by the 2 MiB fallback.
-                            let native_valid = native_sml_hdl != 0
-                                && scratch.g_sml.get(j).is_some_and(|&gp| {
-                                    matches!(
-                                        decode_v3_leaf(gp),
-                                        V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
-                                    )
-                                });
-                            if native_valid {
-                                ops.pt_write_host(synth_hdl, j, base_entry);
-                            } else {
-                                let nv = u64::try_from(j)
-                                    .ok()
-                                    .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
-                                    .and_then(|gpa| ops.pin_gpa(gpa))
-                                    .and_then(|(hdma, _)| {
-                                        v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
-                                    })
-                                    .map_or(0, |hpte| {
-                                        *sys_cnt = sys_cnt.saturating_add(1);
-                                        hpte
-                                    });
-                                ops.pt_write_host(
-                                    synth_hdl,
-                                    j,
-                                    if nv != 0 { nv } else { base_entry },
-                                );
-                            }
-                            j = j.saturating_add(1);
+                    let synth_hdl = snode_synth.hdl;
+                    h_sml = v3_encode_sys_pde4k(snode_synth.host_dma);
+                    let want_2m_hash = g_big ^ native_sml_hash ^ 0x2020_0001u64;
+                    if !snode_synth.dirty
+                        && snode_synth.hash_valid
+                        && snode_synth.last_hash == want_2m_hash
+                    {
+                        h_big = 0;
+                    } else {
+                        if native_sml_hdl != 0
+                            && !g_sml_loaded
+                            && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
+                        {
+                            return None;
                         }
-                        ops.pt_finish(
-                            synth_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
-                        );
+                        if let V3LeafTarget::Sys(base_gpa) = decode_v3_leaf(g_big) {
+                            let mut j: usize = 0;
+                            while j < 512 {
+                                let base_entry = if native_sml_hdl != 0 {
+                                    ops.pt_read_host(native_sml_hdl, j)
+                                } else if g_sml_sparse {
+                                    V3_CANONICAL_SPARSE_PTE
+                                } else {
+                                    0u64
+                                };
+                                let native_valid = native_sml_hdl != 0
+                                    && scratch.g_sml.get(j).is_some_and(|&gp| {
+                                        matches!(
+                                            decode_v3_leaf(gp),
+                                            V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
+                                        )
+                                    });
+                                if native_valid {
+                                    ops.pt_write_host(synth_hdl, j, base_entry);
+                                } else {
+                                    let nv = u64::try_from(j)
+                                        .ok()
+                                        .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
+                                        .and_then(|gpa| ops.pin_gpa(gpa))
+                                        .and_then(|(hdma, _)| {
+                                            v3_build_sys_leaf_sanitized(g_big, hdma, PAGE_4K)
+                                        })
+                                        .map_or(0, |hpte| {
+                                            *sys_cnt = sys_cnt.saturating_add(1);
+                                            hpte
+                                        });
+                                    ops.pt_write_host(
+                                        synth_hdl,
+                                        j,
+                                        if nv != 0 { nv } else { base_entry },
+                                    );
+                                }
+                                j = j.saturating_add(1);
+                            }
+                            ops.pt_finish(
+                                synth_hdl,
+                                node.hdl,
+                                pd0_sys,
+                                false,
+                                true,
+                                want_2m_hash,
+                                true,
+                                false,
+                                true,
+                            );
+                        }
+                        h_big = 0;
                     }
-                    h_big = 0;
                 } else {
                     h_big = nv_big;
                 }
@@ -2481,48 +2654,12 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                     if b_sys {
                         node_has_sys_desc = true;
                     }
+                    let mut big_done = false;
                     if !b_sys && bnode.gcopy_valid && !bnode.dirty && bnode.hash_valid {
-                        h_big = v3_encode_sys_pde_big(bnode.host_dma);
-                    } else {
-                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
-                            return None;
-                        }
-                        let mut any_split = false;
-                        let mut j: usize = 0;
-                        while j < 32 {
-                            let gp = scratch.g_big.get(j).copied().unwrap_or(0);
-                            let (nv, spl) = mirror_vas_leaf_v3(
-                                ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
-                            );
-                            if let Some(dst) = scratch.tmp_big.get_mut(j) {
-                                *dst = nv;
-                            }
-                            if spl {
-                                any_split = true;
-                            }
-                            j = j.saturating_add(1);
-                        }
-                        if !any_split {
-                            j = 0;
-                            while j < 32 {
-                                let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
-                                ops.pt_write_host(bnode.hdl, j, nv);
-                                j = j.saturating_add(1);
-                            }
-                            ops.pt_finish(
-                                bnode.hdl, node.hdl, b_sys, false, true, 0, true, false, true,
-                            );
+                        if (bnode.last_hash & 1u64) != 0 {
                             h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                            big_done = true;
                         } else {
-                            ops.pt_finish(
-                                bnode.hdl, node.hdl, b_sys, false, true, 0, false, false, false,
-                            );
-                            if native_sml_hdl != 0
-                                && !g_sml_loaded
-                                && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
-                            {
-                                return None;
-                            }
                             let synth_key = u64::try_from(i)
                                 .ok()
                                 .and_then(|v| v.checked_mul(16))
@@ -2530,105 +2667,212 @@ fn mirror_pd0_v3<O: VasMirrorOps>(
                                 .and_then(|v| v.checked_add(1));
                             let sk = synth_key?;
                             let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
-                            let synth_hdl = snode.hdl;
-                            h_sml = v3_encode_sys_pde4k(snode.host_dma);
-
-                            // Rebuild every 4 KiB entry of the slot-private synthetic table
-                            // from (native PT_SMALL or 0/sparse) + current 64 KiB windows so
-                            // valid-to-sparse or unsupported-aperture transitions never retain
-                            // stale translations and shared native PT_SMALL is never mutated.
-                            j = 0;
-                            while j < 32 {
-                                let gp = scratch.g_big.get(j).copied().unwrap_or(0);
-                                let mut s: usize = 0;
-                                while s < 16 {
-                                    if let Some(idx) =
-                                        j.checked_mul(16).and_then(|b| b.checked_add(s))
-                                    {
-                                        let base_entry = if native_sml_hdl != 0 {
-                                            ops.pt_read_host(native_sml_hdl, idx)
-                                        } else if g_sml_sparse {
-                                            V3_CANONICAL_SPARSE_PTE
-                                        } else {
-                                            0u64
-                                        };
-                                        let native_valid = native_sml_hdl != 0
-                                            && scratch.g_sml.get(idx).is_some_and(|&sgp| {
-                                                matches!(
-                                                    decode_v3_leaf(sgp),
-                                                    V3LeafTarget::Vid(_) | V3LeafTarget::Sys(_)
-                                                )
-                                            });
-                                        if native_valid {
-                                            ops.pt_write_host(synth_hdl, idx, base_entry);
-                                        } else if (gp & 1u64) == 0 {
-                                            let out = if v3_pte_is_sparse(gp) && base_entry == 0 {
-                                                V3_CANONICAL_SPARSE_PTE
-                                            } else {
-                                                base_entry
-                                            };
-                                            ops.pt_write_host(synth_hdl, idx, out);
-                                        } else {
-                                            let nv = match v3_pte_ap(gp) {
-                                                Some(Ap::Sys) => {
-                                                    if let V3LeafTarget::Sys(bg) =
-                                                        decode_v3_leaf(gp)
-                                                    {
-                                                        u64::try_from(s)
-                                                            .ok()
-                                                            .and_then(|v| {
-                                                                bg.checked_add(
-                                                                    v.wrapping_mul(PAGE_4K),
-                                                                )
-                                                            })
-                                                            .and_then(|gpa| ops.pin_gpa(gpa))
-                                                            .and_then(|(hdma, _)| {
-                                                                v3_build_sys_leaf_sanitized(
-                                                                    gp, hdma, PAGE_4K,
-                                                                )
-                                                            })
-                                                            .map_or(0, |hpte| {
-                                                                *sys_cnt =
-                                                                    sys_cnt.saturating_add(1);
-                                                                hpte
-                                                            })
-                                                    } else {
-                                                        0
-                                                    }
-                                                },
-                                                Some(Ap::Fb) => u64::try_from(s)
-                                                    .ok()
-                                                    .and_then(|sub| v3_synth_4k_from_large(gp, sub))
-                                                    .map_or(0, |sub_gp| {
-                                                        let r = v3_translate_vas_vid_leaf(
-                                                            sl,
-                                                            sub_gp,
-                                                            PAGE_4K,
-                                                            insts,
-                                                            insts.len(),
-                                                        );
-                                                        if r != 0 {
-                                                            *vid_cnt = vid_cnt.saturating_add(1);
-                                                        }
-                                                        r
-                                                    }),
-                                                None => 0,
-                                            };
-                                            ops.pt_write_host(
-                                                synth_hdl,
-                                                idx,
-                                                if nv != 0 { nv } else { base_entry },
-                                            );
-                                        }
-                                    }
-                                    s = s.saturating_add(1);
-                                }
-                                j = j.saturating_add(1);
+                            let want_synth = bnode.last_hash ^ native_sml_hash ^ 0x6464_0001u64;
+                            if !snode.dirty && snode.hash_valid && snode.last_hash == want_synth {
+                                h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                                h_big = 0;
+                                big_done = true;
                             }
-                            ops.pt_finish(
-                                synth_hdl, node.hdl, pd0_sys, false, true, 0, false, false, true,
-                            );
-                            h_big = 0;
+                        }
+                    }
+                    if !big_done {
+                        if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
+                            return None;
+                        }
+                        let b_raw = fnv1a_u64s(&scratch.g_big);
+                        let b_tag_nosplit = b_raw.wrapping_shl(1) | 1u64;
+                        let b_tag_split = b_raw.wrapping_shl(1);
+                        if !bnode.dirty && bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
+                            h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                        } else {
+                            let mut any_split = false;
+                            let mut reuse_split = false;
+                            if !bnode.dirty && bnode.hash_valid && bnode.last_hash == b_tag_split {
+                                any_split = true;
+                                reuse_split = true;
+                            } else {
+                                let mut j: usize = 0;
+                                while j < 32 {
+                                    let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                                    let (nv, spl) = mirror_vas_leaf_v3(
+                                        ops, sl, gp, PAGE_64K, insts, vid_cnt, sys_cnt,
+                                    );
+                                    if let Some(dst) = scratch.tmp_big.get_mut(j) {
+                                        *dst = nv;
+                                    }
+                                    if spl {
+                                        any_split = true;
+                                    }
+                                    j = j.saturating_add(1);
+                                }
+                            }
+                            if !any_split {
+                                let mut j: usize = 0;
+                                while j < 32 {
+                                    let nv = scratch.tmp_big.get(j).copied().unwrap_or(0);
+                                    ops.pt_write_host(bnode.hdl, j, nv);
+                                    j = j.saturating_add(1);
+                                }
+                                ops.pt_finish(
+                                    bnode.hdl,
+                                    node.hdl,
+                                    b_sys,
+                                    false,
+                                    true,
+                                    b_tag_nosplit,
+                                    true,
+                                    false,
+                                    true,
+                                );
+                                h_big = v3_encode_sys_pde_big(bnode.host_dma);
+                            } else {
+                                if !reuse_split {
+                                    ops.pt_finish(
+                                        bnode.hdl,
+                                        node.hdl,
+                                        b_sys,
+                                        false,
+                                        true,
+                                        b_tag_split,
+                                        true,
+                                        false,
+                                        false,
+                                    );
+                                }
+                                let synth_key = u64::try_from(i)
+                                    .ok()
+                                    .and_then(|v| v.checked_mul(16))
+                                    .and_then(|off| pd0_pa.checked_add(off))
+                                    .and_then(|v| v.checked_add(1));
+                                let sk = synth_key?;
+                                let snode = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
+                                let synth_hdl = snode.hdl;
+                                h_sml = v3_encode_sys_pde4k(snode.host_dma);
+                                let want_synth = b_tag_split ^ native_sml_hash ^ 0x6464_0001u64;
+                                if !snode.dirty && snode.hash_valid && snode.last_hash == want_synth
+                                {
+                                    // Unchanged split 64 KiB PT_BIG + native PT_SMALL -> reuse cached synth table.
+                                } else {
+                                    if native_sml_hdl != 0
+                                        && !g_sml_loaded
+                                        && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
+                                    {
+                                        return None;
+                                    }
+                                    // Rebuild every 4 KiB entry of the slot-private synthetic table
+                                    // from (native PT_SMALL or 0/sparse) + current 64 KiB windows so
+                                    // valid-to-sparse or unsupported-aperture transitions never retain
+                                    // stale translations and shared native PT_SMALL is never mutated.
+                                    let mut j: usize = 0;
+                                    while j < 32 {
+                                        let gp = scratch.g_big.get(j).copied().unwrap_or(0);
+                                        let mut s: usize = 0;
+                                        while s < 16 {
+                                            if let Some(idx) =
+                                                j.checked_mul(16).and_then(|b| b.checked_add(s))
+                                            {
+                                                let base_entry = if native_sml_hdl != 0 {
+                                                    ops.pt_read_host(native_sml_hdl, idx)
+                                                } else if g_sml_sparse {
+                                                    V3_CANONICAL_SPARSE_PTE
+                                                } else {
+                                                    0u64
+                                                };
+                                                let native_valid = native_sml_hdl != 0
+                                                    && scratch.g_sml.get(idx).is_some_and(|&sgp| {
+                                                        matches!(
+                                                            decode_v3_leaf(sgp),
+                                                            V3LeafTarget::Vid(_)
+                                                                | V3LeafTarget::Sys(_)
+                                                        )
+                                                    });
+                                                if native_valid {
+                                                    ops.pt_write_host(synth_hdl, idx, base_entry);
+                                                } else if (gp & 1u64) == 0 {
+                                                    let out = if v3_pte_is_sparse(gp)
+                                                        && base_entry == 0
+                                                    {
+                                                        V3_CANONICAL_SPARSE_PTE
+                                                    } else {
+                                                        base_entry
+                                                    };
+                                                    ops.pt_write_host(synth_hdl, idx, out);
+                                                } else {
+                                                    let nv = match v3_pte_ap(gp) {
+                                                        Some(Ap::Sys) => {
+                                                            if let V3LeafTarget::Sys(bg) =
+                                                                decode_v3_leaf(gp)
+                                                            {
+                                                                u64::try_from(s)
+                                                                    .ok()
+                                                                    .and_then(|v| {
+                                                                        bg.checked_add(
+                                                                            v.wrapping_mul(PAGE_4K),
+                                                                        )
+                                                                    })
+                                                                    .and_then(|gpa| {
+                                                                        ops.pin_gpa(gpa)
+                                                                    })
+                                                                    .and_then(|(hdma, _)| {
+                                                                        v3_build_sys_leaf_sanitized(
+                                                                            gp, hdma, PAGE_4K,
+                                                                        )
+                                                                    })
+                                                                    .map_or(0, |hpte| {
+                                                                        *sys_cnt = sys_cnt
+                                                                            .saturating_add(1);
+                                                                        hpte
+                                                                    })
+                                                            } else {
+                                                                0
+                                                            }
+                                                        },
+                                                        Some(Ap::Fb) => u64::try_from(s)
+                                                            .ok()
+                                                            .and_then(|sub| {
+                                                                v3_synth_4k_from_large(gp, sub)
+                                                            })
+                                                            .map_or(0, |sub_gp| {
+                                                                let r = v3_translate_vas_vid_leaf(
+                                                                    sl,
+                                                                    sub_gp,
+                                                                    PAGE_4K,
+                                                                    insts,
+                                                                    insts.len(),
+                                                                );
+                                                                if r != 0 {
+                                                                    *vid_cnt =
+                                                                        vid_cnt.saturating_add(1);
+                                                                }
+                                                                r
+                                                            }),
+                                                        None => 0,
+                                                    };
+                                                    ops.pt_write_host(
+                                                        synth_hdl,
+                                                        idx,
+                                                        if nv != 0 { nv } else { base_entry },
+                                                    );
+                                                }
+                                            }
+                                            s = s.saturating_add(1);
+                                        }
+                                        j = j.saturating_add(1);
+                                    }
+                                    ops.pt_finish(
+                                        synth_hdl,
+                                        node.hdl,
+                                        pd0_sys,
+                                        false,
+                                        true,
+                                        want_synth,
+                                        true,
+                                        false,
+                                        true,
+                                    );
+                                }
+                                h_big = 0;
+                            }
                         }
                     }
                 },
@@ -2764,14 +3008,11 @@ fn mirror_pd2_v3<O: VasMirrorOps>(
         2u8
     };
     let node = ops.pt_acquire(pd2_pa, pd2_sys, level, parent_hdl)?;
-    let hole_needs_check =
-        pd3_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD2) != 0;
     if !pd2_sys
         && node.gcopy_valid
         && !node.dirty
         && !node.child_dirty
         && !node.has_sys_desc
-        && !hole_needs_check
     {
         return Some((node.host_dma, node.has_sys_desc));
     }
@@ -2840,14 +3081,11 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
         3u8
     };
     let node = ops.pt_acquire(pd3_pa, pd3_sys, level, parent_hdl)?;
-    let hole_needs_check =
-        pd4_is_shadow_hole && ops.pt_read_host(node.hdl, SHADOW_VA_HOLE_PD3) != 0;
     if !pd3_sys
         && node.gcopy_valid
         && !node.dirty
         && !node.child_dirty
         && !node.has_sys_desc
-        && !hole_needs_check
     {
         return Some((node.host_dma, node.has_sys_desc));
     }
@@ -3078,11 +3316,7 @@ mod tests {
 
         let mut pd0_cache = [0u64; 8];
         let mut pt_hash = [0u64; 8];
-        let mut scratch = Bar1MirrorScratch {
-            tmp_sml: [0; 512],
-            tmp_pt: [0; 32],
-            h_pt: [0; 512],
-        };
+        let mut scratch = alloc::boxed::Box::new(Bar1MirrorScratch::zeroed());
         let st = bar1_mirror_pd0_v1(
             &mut backend,
             sl,
@@ -3097,6 +3331,7 @@ mod tests {
             &mut scratch,
         );
         assert!(st.ok);
+        assert!(!st.smsked_in_ept);
 
         // Slot 0 & 1 MUST point to slot host PT_BIG pool, NEVER raw guest addresses!
         let h0_pa = ((pd0_cache[0] >> 4) & 0x1fff_ffffu64) << 8;
@@ -3586,15 +3821,13 @@ mod tests {
         let g_pd0 = [v3_encode_vram_pde_big(0x40_0000), 0u64];
         let mut pd0_cache = [0u64; 2];
         let mut pt_hash = [0u64; 2];
-        let mut scratch = Bar1MirrorScratch {
-            tmp_sml: [0; 512],
-            tmp_pt: [0; 32],
-            h_pt: [0; 512],
-        };
+        let mut scratch = alloc::boxed::Box::new(Bar1MirrorScratch::zeroed());
         let st = bar1_mirror_pd0_v3(
             &mut backend,
             sl,
             &g_pd0,
+            1,
+            0,
             1,
             0x2_0000_0000,
             0x2_0100_0000,
@@ -3605,6 +3838,7 @@ mod tests {
             &mut scratch,
         );
         assert!(st.ok);
+        assert!(!st.smsked_in_ept);
         assert!(st.has_mapped_vram);
         assert_eq!(backend.vram_writes.len(), 2);
         // Big PT slot 0 cleared because split; slot 1 relocated
@@ -3681,27 +3915,34 @@ mod tests {
             vram_writes: Vec::new(),
             fail_write: false,
         };
-        // Native PT_SMALL has a valid 4 KiB VID mapping at slot 3 AND a valid
-        // 4 KiB SYS (SMSKED_MESSAGE) mapping at slot 5!
+        // Native PT_SMALL has a valid 4 KiB VID mapping at slot 3; slot 1 (trapped, outside
+        // `[ept_lo..ept_hi)`) has an SMSKED_MESSAGE leaf that must be allowed and left unmirrored.
         let mut pt_sml = alloc::vec![0u64; 512];
         pt_sml[3] = native_4k_pa | 1u64;
-        pt_sml[5] = 0x5u64 | (0xfu64 << 8) | 0x0000_0000_00bb_0000u64;
         backend.guest_mem.insert((pt_sml_pa, false), pt_sml);
-        // PD0[0]: big = 2 MiB VRAM leaf overlapping inst_base (forces split_2m),
-        //         small = native PT_SMALL with valid VID at slot 3 & SYS at slot 5.
-        let g_pd0 = [inst_base | 1u64, v3_encode_vram_pde4k(pt_sml_pa)];
+        let pt_trapped_pa = 0x2_0000u64;
+        let mut pt_trapped = alloc::vec![0u64; 512];
+        pt_trapped[5] = 0x5u64 | (0xfu64 << 8) | 0x0000_0000_00bb_0000u64;
+        backend.guest_mem.insert((pt_trapped_pa, false), pt_trapped);
+        // PD0[0] (in EPT [0..1)): big = 2 MiB VRAM leaf overlapping inst_base (forces split_2m),
+        //         small = native PT_SMALL with valid VID at slot 3.
+        // PD0[1] (trapped, outside [0..1)): SMSKED_MESSAGE small PT -> allowed & left invalid in hw PD0.
+        let g_pd0 = [
+            inst_base | 1u64,
+            v3_encode_vram_pde4k(pt_sml_pa),
+            0u64,
+            v3_encode_vram_pde4k(pt_trapped_pa),
+        ];
         let insts = [inst_base];
-        let mut pd0_cache = [0u64; 2];
-        let mut pt_hash = [0u64; 2];
-        let mut scratch = Bar1MirrorScratch {
-            tmp_sml: [0; 512],
-            tmp_pt: [0; 32],
-            h_pt: [0; 512],
-        };
+        let mut pd0_cache = [0u64; 4];
+        let mut pt_hash = [0u64; 4];
+        let mut scratch = alloc::boxed::Box::new(Bar1MirrorScratch::zeroed());
         let st = bar1_mirror_pd0_v3(
             &mut backend,
             sl,
             &g_pd0,
+            2,
+            0,
             1,
             0x2_0000_0000,
             0x2_0100_0000,
@@ -3712,6 +3953,7 @@ mod tests {
             &mut scratch,
         );
         assert!(st.ok);
+        assert!(!st.smsked_in_ept);
         assert_eq!(backend.vram_writes.len(), 1);
         let written = &backend.vram_writes[0].1;
         // Slot 0 (inst_base): excluded -> 0
@@ -3720,8 +3962,163 @@ mod tests {
         assert_eq!(written[1] & 0x0000_00ff_ffff_f000u64, sl.base + inst_base + PAGE_4K);
         // Slot 3: native 4 KiB VID PT_SMALL entry MUST win over synthesized 2 MiB leaf!
         assert_eq!(written[3] & 0x0000_00ff_ffff_f000u64, sl.base + native_4k_pa);
-        // Slot 5: native 4 KiB SYS (SMSKED_MESSAGE) leaf MUST stay 0 (physical hole), NEVER VRAM!
-        assert_eq!(written[5], 0);
+        // Trapped PD0[1] outside [ept_lo..ept_hi) MUST stay invalid (0) in hw PD0!
+        assert_eq!(pd0_cache[2], 0);
+        assert_eq!(pd0_cache[3], 0);
+    }
+
+    #[test]
+    fn v3_bar1_smsked_in_ept_aborts_before_any_vram_write() {
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        let pt_sml_0_pa = 0x1_0000u64;
+        let pt_sml_1_pa = 0x2_0000u64;
+        let mut backend = RecBar1Backend {
+            guest_mem: BTreeMap::new(),
+            vram_writes: Vec::new(),
+            fail_write: false,
+        };
+        // Slot 0: ordinary valid 4 KiB VID page (would otherwise write host PT_SMALL)
+        let mut pt_sml_0 = alloc::vec![0u64; 512];
+        pt_sml_0[0] = 0x55_0000u64 | 1u64;
+        backend.guest_mem.insert((pt_sml_0_pa, false), pt_sml_0);
+        // Slot 1 (inside EPT window [1..2)): contains SMSKED_MESSAGE leaf!
+        let mut pt_sml_1 = alloc::vec![0u64; 512];
+        pt_sml_1[7] = 0x5u64 | (0xfu64 << 8) | 0x0000_0000_00bb_0000u64;
+        backend.guest_mem.insert((pt_sml_1_pa, false), pt_sml_1);
+
+        let g_pd0 = [
+            0u64,
+            v3_encode_vram_pde4k(pt_sml_0_pa),
+            0u64,
+            v3_encode_vram_pde4k(pt_sml_1_pa),
+        ];
+        let mut pd0_cache = [0u64; 4];
+        let mut pt_hash = [0u64; 4];
+        let mut scratch = alloc::boxed::Box::new(Bar1MirrorScratch::zeroed());
+        let st = bar1_mirror_pd0_v3(
+            &mut backend,
+            sl,
+            &g_pd0,
+            2,
+            0,
+            2,
+            0x2_0000_0000,
+            0x2_0100_0000,
+            0x100,
+            &[],
+            &mut pd0_cache,
+            &mut pt_hash,
+            &mut scratch,
+        );
+        assert!(!st.ok);
+        assert!(st.smsked_in_ept);
+        assert!(
+            backend.vram_writes.is_empty(),
+            "Pass-0 pre-scan MUST abort before mutating ANY live host VRAM page table"
+        );
+        assert_eq!(pd0_cache, [0u64; 4]);
+        assert_eq!(pt_hash, [0u64; 4]);
+
+        // Ordinary (non-SMSKED) 4 KiB SYS leaf inside EPT window [0..2) MUST ALSO abort with 0 writes!
+        let mut pt_sml_1_sys = alloc::vec![0u64; 512];
+        pt_sml_1_sys[3] = 0x5u64 | 0x0000_0000_00cc_0000u64; // ordinary SYS_COH (KIND=0)
+        backend.guest_mem.insert((pt_sml_1_pa, false), pt_sml_1_sys);
+        let st_sys = bar1_mirror_pd0_v3(
+            &mut backend,
+            sl,
+            &g_pd0,
+            2,
+            0,
+            2,
+            0x2_0000_0000,
+            0x2_0100_0000,
+            0x100,
+            &[],
+            &mut pd0_cache,
+            &mut pt_hash,
+            &mut scratch,
+        );
+        assert!(!st_sys.ok && st_sys.smsked_in_ept);
+        assert_eq!(backend.vram_writes.len(), 0);
+    }
+
+    #[test]
+    fn v3_bar1_staged_snapshot_reads_each_table_once_preventing_toctou() {
+        struct MutatingOnceBackend {
+            guest_mem: BTreeMap<(u64, bool), Vec<u64>>,
+            reads: BTreeMap<(u64, bool), usize>,
+            vram_writes: Vec<(u64, Vec<u64>)>,
+        }
+        impl Bar1MirrorOps for MutatingOnceBackend {
+            fn read_guest_u64s(&mut self, pa: u64, is_sys: bool, dst: &mut [u64]) -> bool {
+                let cnt = self.reads.entry((pa, is_sys)).or_insert(0);
+                *cnt += 1;
+                let Some(src) = self.guest_mem.get_mut(&(pa, is_sys)) else {
+                    return false;
+                };
+                if src.len() < dst.len() {
+                    return false;
+                }
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s;
+                }
+                // Simulate concurrent guest mutation injecting SMSKED_MESSAGE immediately
+                // after the first read — a single-read staged mirror must NEVER observe it!
+                src[0] = 0x5u64 | (0xfu64 << 8) | 0x0000_0000_00bb_0000u64;
+                true
+            }
+            fn write_vram_u64s(&mut self, vram_pa: u64, src: &[u64]) -> bool {
+                self.vram_writes.push((vram_pa, src.to_vec()));
+                true
+            }
+            fn note_pt_bloom(&mut self, _pa: u64) {}
+            fn note_mapped_4k(&mut self, _gpa: u64) {}
+            fn note_mapped_2m(&mut self, _gpa: u64) {}
+        }
+
+        let sl = VramSlice { base: 0x1_0000_0000, size: 0x4000_0000 };
+        let pt0_pa = 0x1_0000u64;
+        let pt1_pa = 0x2_0000u64;
+        let mut backend = MutatingOnceBackend {
+            guest_mem: BTreeMap::new(),
+            reads: BTreeMap::new(),
+            vram_writes: Vec::new(),
+        };
+        let mut t0 = alloc::vec![0u64; 512];
+        t0[0] = 0x40_0000u64 | 1u64;
+        let mut t1 = alloc::vec![0u64; 512];
+        t1[0] = 0x50_0000u64 | 1u64;
+        backend.guest_mem.insert((pt0_pa, true), t0);
+        backend.guest_mem.insert((pt1_pa, true), t1);
+
+        let g_pd0 = [
+            0u64,
+            v3_encode_sys_pde4k(pt0_pa),
+            0u64,
+            v3_encode_sys_pde4k(pt1_pa),
+        ];
+        let mut pd0_cache = [0u64; 4];
+        let mut pt_hash = [0u64; 4];
+        let mut scratch = alloc::boxed::Box::new(Bar1MirrorScratch::zeroed());
+        let st = bar1_mirror_pd0_v3(
+            &mut backend,
+            sl,
+            &g_pd0,
+            2,
+            0,
+            2,
+            0x2_0000_0000,
+            0x2_0100_0000,
+            0x100,
+            &[],
+            &mut pd0_cache,
+            &mut pt_hash,
+            &mut scratch,
+        );
+        assert!(st.ok && !st.smsked_in_ept);
+        assert_eq!(backend.reads[&(pt0_pa, true)], 1, "slot 0 must be read exactly once");
+        assert_eq!(backend.reads[&(pt1_pa, true)], 1, "slot 1 must be read exactly once");
+        assert_eq!(backend.vram_writes.len(), 2);
     }
 
     #[test]

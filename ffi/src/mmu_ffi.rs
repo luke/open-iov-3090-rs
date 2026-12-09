@@ -305,7 +305,7 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v1(
     let Ok(icnt) = usize::try_from(inst_cnt) else {
         return VGPU_ERR_INVAL;
     };
-    if icnt > 128 {
+    if icnt > 256 {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: `ops` validated non-null and aligned.
@@ -611,7 +611,7 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd3_v1(
     let Ok(icnt) = usize::try_from(inst_cnt) else {
         return VGPU_ERR_INVAL;
     };
-    if icnt > 128 {
+    if icnt > 256 {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: `ops` validated non-null and aligned.
@@ -869,18 +869,24 @@ pub extern "C" fn vgpu_gmmu_build_vid_leaf_v3(
     .unwrap_or(0)
 }
 
-/// Execute physical BAR1 PD0 mirroring for GB202 GMMU V3 with Verus-proved Astra C1 exclusion.
+/// Execute physical BAR1 PD0 mirroring for GB202 GMMU V3 with Pass-0 `SMSKED_MESSAGE`
+/// EPT pre-scan and Verus-proved Astra C1 exclusion.
+///
+/// Returns `VGPU_ERR_UNSUPPORTED` (`-EOPNOTSUPP`) before any host VRAM page-table write
+/// if an `SMSKED_MESSAGE` leaf falls inside `[ept_slot_lo..ept_slot_hi)`.
 ///
 /// # Safety
 /// All non-null pointers must be valid, aligned, and sized for `pd0_slots * 2` u64s.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3(
+pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3_ept(
     ops: *const VgpuBar1MirrorOpsC,
     slice_base: u64,
     slice_size: u64,
     g_pd0: *const u64,
     pd0_slots: u32,
+    ept_slot_lo: u32,
+    ept_slot_hi: u32,
     pt_small_base: u64,
     pt_big_base: u64,
     pt_big_stride: u64,
@@ -903,6 +909,7 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3(
         || !scratch.is_aligned()
         || out_stats.is_null()
         || !out_stats.is_aligned()
+        || ept_slot_lo > ept_slot_hi
     {
         return VGPU_ERR_INVAL;
     }
@@ -912,13 +919,13 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3(
     let Some(u64_len) = usize::try_from(pd0_slots).ok().and_then(|s| s.checked_mul(2)) else {
         return VGPU_ERR_INVAL;
     };
-    if u64_len > 512 {
+    if pd0_slots > 128 || u64_len > 256 {
         return VGPU_ERR_INVAL;
     }
     let Ok(icnt) = usize::try_from(inst_cnt) else {
         return VGPU_ERR_INVAL;
     };
-    if icnt > 128 {
+    if icnt > 256 {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: `ops` validated non-null and aligned.
@@ -964,6 +971,8 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3(
         },
         g_pd0_sl,
         pd0_slots,
+        ept_slot_lo,
+        ept_slot_hi,
         pt_small_base,
         pt_big_base,
         pt_big_stride,
@@ -982,7 +991,13 @@ pub unsafe extern "C" fn vgpu_bar1_mirror_pd0_v3(
     unsafe {
         ptr::write(out_stats, out);
     }
-    if st.ok { VGPU_OK } else { VGPU_ERR_PRI }
+    if st.smsked_in_ept {
+        crate::VGPU_ERR_UNSUPPORTED
+    } else if st.ok {
+        VGPU_OK
+    } else {
+        VGPU_ERR_PRI
+    }
 }
 
 /// Mirror a 2-entry GB202 57-bit PD4 VAS root through `PD3 -> PD2 -> PD1 -> PD0 -> PT_BIG/PT_SMALL`.
@@ -1020,7 +1035,7 @@ pub unsafe extern "C" fn vgpu_vas_mirror_pd4_v3(
     let Ok(icnt) = usize::try_from(inst_cnt) else {
         return VGPU_ERR_INVAL;
     };
-    if icnt > 128 {
+    if icnt > 256 {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: `ops` validated non-null and aligned.

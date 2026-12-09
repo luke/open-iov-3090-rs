@@ -7,12 +7,16 @@
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
+bool vgpu_gb202_bar1_ept = true;
+module_param_named(gb202_bar1_ept, vgpu_gb202_bar1_ept, bool, 0444);
+MODULE_PARM_DESC(gb202_bar1_ept, "Expose sparse [8M..248M) native ReBAR EPT BAR1 on GB202 (set 0 for fully trapped BAR1 fallback; default 1)");
+
 static struct vgpu_rs_dev *g_mdev_parent_dev;
 /* -------------------------------------------------------------------------
- * mdev type definitions (1/2/4/8 GiB real RTX 3090 VRAM slices, up to 24 VMs)
+ * mdev type definitions (1/2/4/8 GiB real VRAM slices, bounded by FbHeap)
  * ------------------------------------------------------------------------- */
 
-#define VGPU_MDEV_MAX_VMS 24u
+#define VGPU_MDEV_MAX_VMS VGPU_FBHEAP_MAX_SLICES
 
 static struct vgpu_mdev_type_desc g_mdev_types[4] = {
 	{
@@ -21,7 +25,7 @@ static struct vgpu_mdev_type_desc g_mdev_types[4] = {
 			.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)",
 		},
 		.vram_bytes = 1ULL << 30,
-		.max_instances = 20,
+		.max_instances = VGPU_FBHEAP_MAX_SLICES,
 	},
 	{
 		.mtype = {
@@ -1137,7 +1141,7 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 	 * while preserving adjacent unrelated translations and the immutable host
 	 * shadow subtree (Astra PR #4 Round-3 #2). */
 	if (cleared_upper_dir || cleared_ptes > 0ULL) {
-		m->pt_mirror_gen++;
+		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 		list_for_each_entry(pt, &m->pt_list, lnode) {
 			if (!pt->priv_vas_installed)
 				continue;
@@ -1665,12 +1669,9 @@ static int vgpu_fill_region_info(struct vgpu_rs_mdev *m, struct vfio_region_info
 	case VFIO_PCI_BAR1_REGION_INDEX:
 		info->size = VGPU_MDEV_BAR1_SIZE;
 		info->flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
-		if (d && d->bar1_hw_ready && m->bar1_slot < d->bar1_max_slots)
+		if (d && d->bar1_hw_ready && m->bar1_slot < d->bar1_max_slots &&
+		    mdev_bar1_mmap_end(m, d) > mdev_bar1_mmap_start(m))
 			info->flags |= VFIO_REGION_INFO_FLAG_MMAP | VFIO_REGION_INFO_FLAG_CAPS;
-#else
-		(void)d;
-#endif
 		return 0;
 	case VFIO_PCI_BAR3_REGION_INDEX:
 		info->size = VGPU_MDEV_BAR3_SIZE;
@@ -1705,7 +1706,10 @@ static int vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 	if (rc)
 		return rc;
 	if (info->index == VFIO_PCI_BAR1_REGION_INDEX &&
-	    d && d->bar1_hw_ready && m->bar1_slot < d->bar1_max_slots) {
+	    d && d->bar1_hw_ready && m->bar1_slot < d->bar1_max_slots &&
+	    mdev_bar1_mmap_end(m, d) > mdev_bar1_mmap_start(m)) {
+		u64 mmap_start = mdev_bar1_mmap_start(m);
+		u64 mmap_end = mdev_bar1_mmap_end(m, d);
 		struct {
 			struct vfio_region_info_cap_sparse_mmap hdr;
 			struct vfio_region_sparse_mmap_area area;
@@ -1718,8 +1722,8 @@ static int vgpu_vfio_get_region_info_caps(struct vfio_device *vdev,
 				.nr_areas = 1,
 			},
 			.area = {
-				.offset = 0ULL,
-				.size = d->bar1_mmap_size,
+				.offset = mmap_start,
+				.size = mmap_end - mmap_start,
 			},
 		};
 		rc = vfio_info_add_capability(caps, &sparse.hdr.header, sizeof(sparse));
@@ -2253,11 +2257,12 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 						mdev_detach_chan_shadow_locked(m, ch, true);
 						mutex_lock(&m->map_lock);
-						if (ch->guest_token)
+						if (ch->token_bound) {
 							vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
 									     ch->guest_token);
-						if (ch->work_token)
 							vgpu_tokenmap_remove_by_host(m->tmap, ch->work_token);
+							ch->token_bound = false;
+						}
 						mutex_unlock(&m->map_lock);
 						(void)vgpu_chan_submit_deactivate(&ch->submit);
 						ch->pending_submit_seq = 0ULL;
@@ -2489,11 +2494,14 @@ static int vgpu_vfio_mmap(struct vfio_device *vdev, struct vm_area_struct *vma)
 	phys_addr_t phys_base;
 	unsigned long pfn;
 
+	u64 mmap_start = mdev_bar1_mmap_start(m);
+	u64 mmap_end = mdev_bar1_mmap_end(m, d);
+
 	if (region != VFIO_PCI_BAR1_REGION_INDEX || !d || !d->bar1_hw_ready ||
-	    m->bar1_slot >= d->bar1_max_slots)
+	    m->bar1_slot >= d->bar1_max_slots || mmap_end <= mmap_start)
 		return -EINVAL;
-	if (off >= d->bar1_mmap_size || len == 0 ||
-	    len > d->bar1_mmap_size - off)
+	if (off < mmap_start || off >= mmap_end || len == 0 ||
+	    len > mmap_end - off)
 		return -EINVAL;
 	if ((vma->vm_flags & VM_SHARED) == 0)
 		return -EINVAL;
@@ -2541,25 +2549,37 @@ static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
 	struct vgpu_rs_mdev *m;
-	u32 active = 0;
+	u32 active_type = 0, used_vm_ids, type_rem, slot_rem_vm, heap_avail = 0u;
 
-	if (!d)
+	if (!d || !td->vram_bytes)
 		return 0;
 	mutex_lock(&d->mdev_lock);
 	list_for_each_entry(m, &d->mdev_list, list) {
 		if (m->type_desc == td)
-			active++;
+			active_type++;
 	}
+	used_vm_ids = (u32)bitmap_weight(&d->vm_id_bitmap, VGPU_MDEV_MAX_VMS);
 	mutex_unlock(&d->mdev_lock);
-	return active >= td->max_instances ? 0 : td->max_instances - active;
+
+	mutex_lock(&d->heap_lock);
+	if (d->fbheap)
+		heap_avail = vgpu_fbheap_avail_slices_v1(d->fbheap, td->vram_bytes);
+	mutex_unlock(&d->heap_lock);
+
+	type_rem = active_type >= td->max_instances ? 0u : td->max_instances - active_type;
+	slot_rem_vm = used_vm_ids >= VGPU_MDEV_MAX_VMS ? 0u : VGPU_MDEV_MAX_VMS - used_vm_ids;
+	return min3(type_rem, slot_rem_vm, heap_avail);
 }
 
 static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 {
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
+	struct vgpu_rs_dev *d = g_mdev_parent_dev;
+	const char *chip = (d && d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
+			   ? "GB202" : "GA102";
 
-	return sysfs_emit(buf, "framebuffer=%lluM, max_instance=%u, chip=GA102\n",
-			  td->vram_bytes >> 20, td->max_instances);
+	return sysfs_emit(buf, "framebuffer=%lluM, max_instance=%u, chip=%s\n",
+			  td->vram_bytes >> 20, td->max_instances, chip);
 }
 
 static int vgpu_mdev_probe(struct mdev_device *mdev)
@@ -2997,6 +3017,25 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		return -EBUSY;
 
 	g_mdev_parent_dev = d;
+	if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
+		g_mdev_types[0].mtype.pretty_name = "RTX 5090 1GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
+		g_mdev_types[1].mtype.pretty_name = "RTX 5090 2GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[1].max_instances = 14;
+		g_mdev_types[2].mtype.pretty_name = "RTX 5090 4GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[2].max_instances = 7;
+		g_mdev_types[3].mtype.pretty_name = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[3].max_instances = 3;
+	} else {
+		g_mdev_types[0].mtype.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
+		g_mdev_types[1].mtype.pretty_name = "RTX 3090 2GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[1].max_instances = 10;
+		g_mdev_types[2].mtype.pretty_name = "RTX 3090 4GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[2].max_instances = 5;
+		g_mdev_types[3].mtype.pretty_name = "RTX 3090 8GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[3].max_instances = 2;
+	}
 	mutex_lock(&g_singleton_lock);
 	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
 	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));

@@ -53,8 +53,12 @@ pub const RPC_FN_GSP_RM_ALLOC: u32 = 103;
 pub const NV_ERR_GENERIC: u32 = 0x1f;
 pub const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 
-/// Maximum channel `inst_base` snapshot entries checked for Astra C1 exclusion.
-pub const RPC_MAX_CHAN_INSTS: usize = 128;
+/// Legacy v1 channel `inst_base` snapshot capacity (128).
+pub const RPC_MAX_CHAN_INSTS_V1: usize = 128;
+
+/// Current v2 channel `inst_base` snapshot capacity (matches `VGPU_MDEV_MAX_CHANS = 256`
+/// so snapshots never truncate live channels).
+pub const RPC_MAX_CHAN_INSTS: usize = 256;
 
 /// Static per-mdev immutable context passed to [`mdev_handle_rpc_v1`].
 #[derive(Debug, Clone, Copy)]
@@ -199,10 +203,16 @@ pub trait RpcMedOps {
     fn pin_contig_or_dma(&mut self, gpa: u64, sz: u64) -> Option<u64>;
 
     /// Snapshot active channel `inst_base` GPAs into `out`, returning count.
-    fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize;
+    fn snapshot_insts(&mut self, out: &mut [u64]) -> usize;
 
     /// Apply `UPDATE_BAR_PDE` (`fn = 70`) host state & hardware BAR1 sync/revoke.
     fn on_update_bar_pde(&mut self, bar_type: u32, entry: u64, shift: u64);
+
+    /// Checked `UPDATE_BAR_PDE` (`fn = 70`): returns `true` iff hardware BAR1 sync/revoke succeeded.
+    fn on_update_bar_pde_checked(&mut self, bar_type: u32, entry: u64, shift: u64) -> bool {
+        self.on_update_bar_pde(bar_type, entry, shift);
+        true
+    }
 
     /// Apply `UNLOADING_GUEST_DRIVER` (`fn = 47`) checked teardown; returns `true` on clean completion.
     fn on_unload_guest(&mut self) -> bool;
@@ -471,7 +481,7 @@ fn translate_mem_desc<O: RpcMedOps>(cfg: &RpcVmCfg, ops: &mut O, desc: &mut [u8]
 fn translate_ctx_buf<O: RpcMedOps>(
     cfg: &RpcVmCfg,
     ops: &mut O,
-    insts: &[u64; RPC_MAX_CHAN_INSTS],
+    insts: &[u64],
     inst_cnt: usize,
     gpa: u64,
     esz: u64,
@@ -1245,7 +1255,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
 fn handle_rm_control<O: RpcMedOps>(
     cfg: &RpcVmCfg,
     ops: &mut O,
-    inst_snap: &mut [u64; RPC_MAX_CHAN_INSTS],
+    inst_snap: &mut [u64],
     rpc_seq: u32,
     req: &[u8],
     tx: &mut [u8],
@@ -2090,15 +2100,29 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
 
-    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0107) && ctrl_st == 0 {
+    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0107) && ctrl_ok {
         ops.ctrl_query_unbound_tokens();
     }
-    if (cmd == 0xc36f_0108 || cmd == 0xc36f_0301) && rsp_slice.len() >= 28 && ctrl_st == 0 {
-        let host_tok = rd_u32(rsp_slice, 24).unwrap_or(0);
-        if let Some(guest_tok) = ops.ctrl_bind_work_token(hc, ho, host_tok) {
-            if guest_tok != host_tok {
-                let _ = wr_u32(rsp_slice, 24, guest_tok);
+    if cmd == 0xc36f_0108 || cmd == 0xc36f_0301 {
+        if ctrl_ok {
+            if let Some(host_tok) = rd_u32(rsp_slice, 24) {
+                if let Some(guest_tok) = ops.ctrl_bind_work_token(hc, ho, host_tok) {
+                    if guest_tok != host_tok {
+                        let _ = wr_u32(rsp_slice, 24, guest_tok);
+                    }
+                } else {
+                    let _ = wr_u32(rsp_slice, 12, NV_ERR_GENERIC);
+                    let _ = wr_u32(rsp_slice, 24, 0);
+                }
+            } else {
+                let _ = wr_u32(rsp_slice, 12, NV_ERR_GENERIC);
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, rsp_slice);
+                return;
             }
+        } else if rpc_res == 0 && rsp_slice.len() < 16 {
+            // Outer rpc_res == 0 but reply truncated before inner status word (16 B): fail closed.
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, rsp_slice);
+            return;
         }
     }
 
@@ -2339,11 +2363,38 @@ fn handle_unset_page_dir<O: RpcMedOps>(
     }
 }
 
-/// Top-level GSP-RM guest RPC mediator (`replaces guest_handle_one_rpc`).
+/// Legacy v1 Rust GSP-RM guest RPC mediator enforcing the 128-entry `inst_snap` contract.
 pub fn mdev_handle_rpc_v1<O: RpcMedOps>(
     cfg: &RpcVmCfg,
     ops: &mut O,
+    inst_snap: &mut [u64; RPC_MAX_CHAN_INSTS_V1],
+    fn_num: u32,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    mdev_handle_rpc_slice(cfg, ops, inst_snap.as_mut_slice(), fn_num, rpc_seq, req, tx, rsp);
+}
+
+/// Current v2 Rust GSP-RM guest RPC mediator enforcing the full 256-entry `inst_snap` contract.
+pub fn mdev_handle_rpc_v2<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
     inst_snap: &mut [u64; RPC_MAX_CHAN_INSTS],
+    fn_num: u32,
+    rpc_seq: u32,
+    req: &[u8],
+    tx: &mut [u8],
+    rsp: &mut [u8],
+) {
+    mdev_handle_rpc_slice(cfg, ops, inst_snap.as_mut_slice(), fn_num, rpc_seq, req, tx, rsp);
+}
+
+fn mdev_handle_rpc_slice<O: RpcMedOps>(
+    cfg: &RpcVmCfg,
+    ops: &mut O,
+    inst_snap: &mut [u64],
     fn_num: u32,
     rpc_seq: u32,
     req: &[u8],
@@ -2358,12 +2409,14 @@ pub fn mdev_handle_rpc_v1<O: RpcMedOps>(
             ops.post_reply(fn_num, 0, rpc_seq, req);
         }
         RPC_FN_UPDATE_BAR_PDE => {
-            if let (Some(bt), Some(entry), Some(shift)) =
-                (rd_u32(req, 0), rd_u64(req, 8), rd_u64(req, 16))
-            {
-                ops.on_update_bar_pde(bt, entry, shift);
+            let mut res = NV_ERR_GENERIC;
+            if let (Some(bt), Some(entry)) = (rd_u32(req, 0), rd_u64(req, 8)) {
+                let shift = rd_u64(req, 16).unwrap_or(0);
+                if ops.on_update_bar_pde_checked(bt, entry, shift) {
+                    res = 0;
+                }
             }
-            ops.post_reply(fn_num, 0, rpc_seq, req);
+            ops.post_reply(fn_num, res, rpc_seq, req);
         }
         RPC_FN_UNLOAD_GUEST => {
             // Propagate checked teardown/drain status to the guest (Astra R8 #4).
@@ -2486,7 +2539,7 @@ mod tests {
         fn pin_contig_or_dma(&mut self, gpa: u64, _sz: u64) -> Option<u64> {
             0x2_0000_0000u64.checked_add(gpa)
         }
-        fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+        fn snapshot_insts(&mut self, out: &mut [u64]) -> usize {
             if self.inst_base != 0 {
                 if let Some(s) = out.first_mut() {
                     *s = self.inst_base;
@@ -2594,7 +2647,7 @@ mod tests {
         let mut rsp = [0u8; 2048];
 
         // 1. GET_GSP_STATIC_INFO patches slice fb_length & carveouts.
-        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GET_GSP_STATIC_INFO, 1, &[], &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GET_GSP_STATIC_INFO, 1, &[], &mut tx, &mut rsp);
         assert_eq!(ops.last_res, 0);
         assert_eq!(ops.last_len, 1656);
         assert_eq!(rd_u64(&ops.last_rsp, 1224), Some(0x8000_0000));
@@ -2609,7 +2662,7 @@ mod tests {
         let _ = wr_u32(&mut req, 24, 3); // bar_cnt = 3
         let _ = wr_u32(&mut req, 60, 8192); // host 8 GiB MiB
         let _ = wr_u64(&mut req, 64, 8192u64 << 20);
-        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 2, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 2, &req, &mut tx, &mut rsp);
         assert_eq!(ops.last_res, 0);
         assert_eq!(rd_u32(&ops.last_rsp, 60), Some(256));
         assert_eq!(rd_u64(&ops.last_rsp, 64), Some(0x1000_0000));
@@ -2630,7 +2683,7 @@ mod tests {
         let mut req = [0u8; 36];
         let _ = wr_u32(&mut req, 0, 0xc1a1_0001);
         let _ = wr_u32(&mut req, 12, 0x0000);
-        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &req, &mut tx, &mut rsp);
         assert_eq!(ops.last_res, NV_ERR_GENERIC);
         assert_eq!(ops.host_calls, 0);
 
@@ -2644,7 +2697,7 @@ mod tests {
         let _ = wr_u64(&mut preq, 72, 0x0010_0000); // overlaps inst_base!
         let _ = wr_u64(&mut preq, 72 + 16, 0x1000);
         let _ = wr_u32(&mut preq, 72 + 24, 0); // FBMEM
-        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 4, &preq, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 4, &preq, &mut tx, &mut rsp);
         assert_eq!(ops.last_res, NV_ERR_GENERIC);
         assert_eq!(ops.host_calls, 0);
     }
@@ -2692,7 +2745,7 @@ mod tests {
         fn pin_contig_or_dma(&mut self, gpa: u64, _size: u64) -> Option<u64> {
             Some(gpa)
         }
-        fn snapshot_insts(&mut self, _out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
+        fn snapshot_insts(&mut self, _out: &mut [u64]) -> usize {
             0
         }
         fn on_update_bar_pde(&mut self, _bar_type: u32, _entry: u64, _shift: u64) {}
@@ -2805,7 +2858,7 @@ mod tests {
                 last_sgl_ok: false,
                 last_sgl_st: 0,
             };
-            mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_FREE, 10, &free_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_FREE, 10, &free_req, &mut tx, &mut rsp);
             assert_eq!(ops.free_commits, expect_commit);
         }
 
@@ -2830,7 +2883,7 @@ mod tests {
                 last_sgl_ok: false,
                 last_sgl_st: 0,
             };
-            mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &eng_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &eng_req, &mut tx, &mut rsp);
             assert_eq!(ops.engine_posts, expect_post);
         }
 
@@ -2849,7 +2902,7 @@ mod tests {
             last_sgl_ok: true,
             last_sgl_st: 0,
         };
-        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 12, &sgl_req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 12, &sgl_req, &mut tx, &mut rsp);
         assert_eq!(ops.sgl_finishes, 1);
         assert!(!ops.last_sgl_ok);
         assert_ne!(ops.last_sgl_st, 0);
@@ -2893,9 +2946,13 @@ mod tests {
                 fn pin_contig_or_dma(&mut self, g: u64, _s: u64) -> Option<u64> {
                     Some(g)
                 }
-                fn snapshot_insts(&mut self, out: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize {
-                    out[0] = self.inst_base;
-                    1
+                fn snapshot_insts(&mut self, out: &mut [u64]) -> usize {
+                    if let Some(slot) = out.first_mut() {
+                        *slot = self.inst_base;
+                        1
+                    } else {
+                        0
+                    }
                 }
                 fn on_update_bar_pde(&mut self, _t: u32, _e: u64, _s: u64) {}
                 fn on_unload_guest(&mut self) -> bool { true }
@@ -3010,7 +3067,7 @@ mod tests {
                 inst_base: 0x0005_0000,
                 replied_res: 0,
             };
-            mdev_handle_rpc_v1(
+            mdev_handle_rpc_v2(
                 &cfg,
                 &mut gops,
                 &mut insts,
@@ -3050,7 +3107,7 @@ mod tests {
                 inst_base: 0x0009_0000,
                 replied_res: 0,
             };
-            mdev_handle_rpc_v1(&cfg, &mut dops, &mut insts, RPC_FN_GSP_RM_CONTROL, 14, &dup_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut dops, &mut insts, RPC_FN_GSP_RM_CONTROL, 14, &dup_req, &mut tx, &mut rsp);
             assert_eq!(dops.golden_tries, 0);
             assert_eq!(dops.golden_recs, 0);
             assert_ne!(dops.replied_res, 0);
@@ -3081,7 +3138,7 @@ mod tests {
                 inst_base: 0x0009_0000,
                 replied_res: 0,
             };
-            mdev_handle_rpc_v1(&cfg, &mut cops, &mut insts, RPC_FN_GSP_RM_CONTROL, 15, &cap_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut cops, &mut insts, RPC_FN_GSP_RM_CONTROL, 15, &cap_req, &mut tx, &mut rsp);
             assert_eq!(cops.golden_recs, 2);
             assert_eq!(cops.golden_aborts, 1);
             assert!(cops.last_abort_fw_vis, "ambiguous transport failure must mark golden buffers firmware-visible/quarantined");
@@ -3129,7 +3186,7 @@ mod tests {
                 fn is_internal_handle(&mut self, _: u32) -> bool { false }
                 fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(0x8000_0000 + g) }
                 fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(0x8000_0000 + g) }
-                fn snapshot_insts(&mut self, _: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize { 0 }
+                fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
                 fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
                 fn on_unload_guest(&mut self) -> bool { self.unload_ok }
                 fn alloc_root_has_slot(&mut self) -> bool { true }
@@ -3158,7 +3215,7 @@ mod tests {
             let mut ch_rsp = [0u8; 512];
             let mut uops = R8Ops { unload_ok: false, replied_res: 0, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 0, outer_res: 0, inner_status: 0 };
             let req47 = [0u8; 32];
-            mdev_handle_rpc_v1(&cfg, &mut uops, &mut insts, RPC_FN_UNLOAD_GUEST, 20, &req47, &mut ch_tx, &mut ch_rsp);
+            mdev_handle_rpc_v2(&cfg, &mut uops, &mut insts, RPC_FN_UNLOAD_GUEST, 20, &req47, &mut ch_tx, &mut ch_rsp);
             assert_eq!(uops.replied_res, NV_ERR_GENERIC, "failed RPC 47 unload must return NV_ERR_GENERIC");
 
             let mut ch_req = [0u8; 32 + 296];
@@ -3175,7 +3232,7 @@ mod tests {
             // Cover lengths 0, 19, 20 (ok), 64, 327 -> all MUST reach host_raw_rpc and reject with NV_ERR_GENERIC + 0 commits (Astra R9 #10).
             for &bad_len in &[0usize, 19, 20, 64, 327] {
                 let mut chops = R8Ops { unload_ok: true, replied_res: 0, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: bad_len, outer_res: 0, inner_status: 0 };
-                mdev_handle_rpc_v1(&cfg, &mut chops, &mut insts, RPC_FN_GSP_RM_ALLOC, 21, &ch_req, &mut ch_tx, &mut ch_rsp);
+                mdev_handle_rpc_v2(&cfg, &mut chops, &mut insts, RPC_FN_GSP_RM_ALLOC, 21, &ch_req, &mut ch_tx, &mut ch_rsp);
                 assert_eq!(chops.host_rpc_calls, 1, "short channel ALLOC len={bad_len} must reach host_raw_rpc");
                 assert_eq!(chops.chan_commits, 0);
                 assert_eq!(chops.replied_res, NV_ERR_GENERIC, "short channel ALLOC len={bad_len} must reject");
@@ -3183,7 +3240,7 @@ mod tests {
             }
             // Inner error (0x1f): preserves outer=0 / inner=0x1f with 0 commits AND original guest desc0=0x4000 (no host DMA leak!).
             let mut rej_ops = R8Ops { unload_ok: true, replied_res: 99, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, outer_res: 0, inner_status: 0x1f };
-            mdev_handle_rpc_v1(&cfg, &mut rej_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 22, &ch_req, &mut ch_tx, &mut ch_rsp);
+            mdev_handle_rpc_v2(&cfg, &mut rej_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 22, &ch_req, &mut ch_tx, &mut ch_rsp);
             assert_eq!(rej_ops.host_rpc_calls, 1);
             assert_eq!(rej_ops.chan_commits, 0);
             assert_eq!(rej_ops.replied_res, 0);
@@ -3191,14 +3248,14 @@ mod tests {
             assert_eq!(rej_ops.replied_desc0_addr, 0x4000, "inner error must not leak host-translated desc0");
             // Outer error (0x1f): preserves outer=0x1f with 0 commits AND original guest desc0=0x4000 (no host DMA leak!).
             let mut outer_ops = R8Ops { unload_ok: true, replied_res: 99, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, outer_res: 0x1f, inner_status: 0x1f };
-            mdev_handle_rpc_v1(&cfg, &mut outer_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 23, &ch_req, &mut ch_tx, &mut ch_rsp);
+            mdev_handle_rpc_v2(&cfg, &mut outer_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 23, &ch_req, &mut ch_tx, &mut ch_rsp);
             assert_eq!(outer_ops.host_rpc_calls, 1);
             assert_eq!(outer_ops.chan_commits, 0);
             assert_eq!(outer_ops.replied_res, 0x1f);
             assert_eq!(outer_ops.replied_desc0_addr, 0x4000, "outer error must not leak host-translated desc0");
             // Length 328 with inner=0: commits cleanly and forwards success with restored guest desc0=0x4000!
             let mut ok_ops = R8Ops { unload_ok: true, replied_res: 99, replied_inner: 0, replied_desc0_addr: 0, chan_commits: 0, host_rpc_calls: 0, rsp_len: 328, outer_res: 0, inner_status: 0 };
-            mdev_handle_rpc_v1(&cfg, &mut ok_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 24, &ch_req, &mut ch_tx, &mut ch_rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ok_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 24, &ch_req, &mut ch_tx, &mut ch_rsp);
             assert_eq!(ok_ops.host_rpc_calls, 1);
             assert_eq!(ok_ops.chan_commits, 1);
             assert_eq!(ok_ops.replied_res, 0);
@@ -3305,7 +3362,7 @@ mod tests {
             fn is_internal_handle(&mut self, _: u32) -> bool { false }
             fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(0x8000_0000 + g) }
             fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(0x8000_0000 + g) }
-            fn snapshot_insts(&mut self, _: &mut [u64; RPC_MAX_CHAN_INSTS]) -> usize { 0 }
+            fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
             fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
             fn on_unload_guest(&mut self) -> bool { true }
             fn alloc_root_has_slot(&mut self) -> bool { true }
@@ -3404,7 +3461,7 @@ mod tests {
         let _ = wr_u32(&mut req, 32 + 20, 0x0020_0120);
         let _ = wr_u32(&mut req, 32 + 128, 0x0c); // COPY1 -> unshadowed
         let mut ops = ShOps::base();
-        mdev_handle_rpc_v1(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 1, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 1, &req, &mut tx, &mut rsp);
         assert_eq!(ops.tx_flags & 0x0040_0080, 0x0040_0080);
         assert_eq!(ops.rsp_flags, 0x0020_0120);
         assert!(!ops.last_commit_shadowed);
@@ -3415,7 +3472,7 @@ mod tests {
         let _ = wr_u32(&mut req, 8, 0x3002);
         let _ = wr_u32(&mut req, 32 + 128, 0x0b); // COPY0 -> shadowed
         let mut ops2 = ShOps::base();
-        mdev_handle_rpc_v1(&cfg_vm2, &mut ops2, &mut insts, RPC_FN_GSP_RM_ALLOC, 2, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg_vm2, &mut ops2, &mut insts, RPC_FN_GSP_RM_ALLOC, 2, &req, &mut tx, &mut rsp);
         assert_eq!(ops2.tx_gp_off, 0x00ff_e000_0000);
         assert_eq!(ops2.tx_gp_ent, 2048);
         assert_eq!(ops2.tx_userd_dma, 0x9999_0000);
@@ -3429,19 +3486,19 @@ mod tests {
 
         // 3. Definite firmware rejection frees shadow immediately (definitely_rejected=true).
         let mut ops3 = ShOps { inner_st: 0x1f, ..ShOps::base() };
-        mdev_handle_rpc_v1(&cfg, &mut ops3, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops3, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &req, &mut tx, &mut rsp);
         assert_eq!(ops3.abort_calls, 1);
         assert!(ops3.last_abort_def_rej);
 
         // 4a. Ambiguous transport failure retains shadow (definitely_rejected=false).
         let mut ops4 = ShOps { raw_mode: 1, last_abort_def_rej: true, ..ShOps::base() };
-        mdev_handle_rpc_v1(&cfg, &mut ops4, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops4, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &req, &mut tx, &mut rsp);
         assert_eq!(ops4.abort_calls, 1);
         assert!(!ops4.last_abort_def_rej);
 
         // 4b. Pre-submit cancellation (NeverSubmitted) frees shadow immediately with ZERO ambiguity!
         let mut ops4b = ShOps { raw_mode: 2, ..ShOps::base() };
-        mdev_handle_rpc_v1(&cfg, &mut ops4b, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &req, &mut tx, &mut rsp);
+        mdev_handle_rpc_v2(&cfg, &mut ops4b, &mut insts, RPC_FN_GSP_RM_ALLOC, 4, &req, &mut tx, &mut rsp);
         assert_eq!(ops4b.abort_calls, 1);
         assert!(ops4b.last_abort_def_rej);
         assert_eq!(ops4b.raw_calls, 0);
@@ -3467,7 +3524,7 @@ mod tests {
             let _ = wr_u32(&mut eng_req, 8, 0x4001);
             let _ = wr_u32(&mut eng_req, 12, cls);
             let mut ops5 = ShOps { rsp_len: 64, ..ShOps::base() };
-            mdev_handle_rpc_v1(&cfg, &mut ops5, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &eng_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops5, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &eng_req, &mut tx, &mut rsp);
             if expect_ok {
                 assert_eq!(ops5.replied_res, 0, "class 0x{cls:x} should be allowed on shadowed chan");
                 assert_eq!(ops5.raw_calls, 1);
@@ -3485,7 +3542,7 @@ mod tests {
             let _ = wr_u32(&mut bad_ch_req, 4, 0x2001); // ordinary parent
             let _ = wr_u32(&mut bad_ch_req, 12, bad_chan_cls);
             let mut ops5b = ShOps::base();
-            mdev_handle_rpc_v1(&cfg, &mut ops5b, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &bad_ch_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops5b, &mut insts, RPC_FN_GSP_RM_ALLOC, 5, &bad_ch_req, &mut tx, &mut rsp);
             assert_eq!(ops5b.replied_res, NV_ERR_GENERIC, "unsupported channel 0x{bad_chan_cls:x} must reject");
             assert_eq!(ops5b.prep_calls, 0);
             assert_eq!(ops5b.raw_calls, 0);
@@ -3499,7 +3556,7 @@ mod tests {
             let _ = wr_u64(&mut bad_req, 32 + desc_off + 8, bad_sz);
             let _ = wr_u32(&mut bad_req, 32 + desc_off + 16, 1); // SYSMEM
             let mut ops6 = ShOps::base();
-            mdev_handle_rpc_v1(&cfg, &mut ops6, &mut insts, RPC_FN_GSP_RM_ALLOC, 6, &bad_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops6, &mut insts, RPC_FN_GSP_RM_ALLOC, 6, &bad_req, &mut tx, &mut rsp);
             assert_eq!(ops6.replied_res, NV_ERR_GENERIC, "over-capacity desc @{desc_off} sz={bad_sz} must reject");
             assert_eq!(rd_u32(&rsp, 16), Some(NV_ERR_GENERIC), "inner status must also be stamped on desc reject");
             assert_eq!(ops6.raw_calls, 0, "over-capacity desc @{desc_off} must issue ZERO firmware calls");
@@ -3548,7 +3605,7 @@ mod tests {
             ];
             for (name, ctrl_req) in bad_cases {
                 let mut ops7 = ShOps { vas_cb_ok: true, ..ShOps::base() };
-                mdev_handle_rpc_v1(&cfg, &mut ops7, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &ctrl_req, &mut tx, &mut rsp);
+                mdev_handle_rpc_v2(&cfg, &mut ops7, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &ctrl_req, &mut tx, &mut rsp);
                 assert_eq!(ops7.replied_res, NV_ERR_GENERIC, "0x90f1_0106 {name} must reject");
                 assert_eq!(rd_u32(&rsp, 12), Some(NV_ERR_GENERIC), "inner CONTROL status must be stamped for {name}");
                 assert_eq!(ops7.vas_cb_calls, 0, "{name} must NOT invoke mirror callback");
@@ -3569,7 +3626,7 @@ mod tests {
                 ],
             );
             let mut ops7_ok = ShOps { rsp_len: 256, vas_cb_ok: true, ..ShOps::base() };
-            mdev_handle_rpc_v1(&cfg, &mut ops7_ok, &mut insts, RPC_FN_GSP_RM_CONTROL, 8, &good_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops7_ok, &mut insts, RPC_FN_GSP_RM_CONTROL, 8, &good_req, &mut tx, &mut rsp);
             assert_eq!(ops7_ok.replied_res, 0);
             assert_eq!(ops7_ok.vas_cb_calls, 1);
             assert_eq!(ops7_ok.raw_calls, 1);
@@ -3587,7 +3644,7 @@ mod tests {
             // Windows WDDM 572.83 canonical empty-range PDE update (`lo=1, hi=0`, `ap=1`, `pa=0` in slice):
             let wddm_req = mk_vas_req(0x1000, 1, 0, &[(0x0, 4096, 1, 29)]);
             let mut ops7_wddm = ShOps { rsp_len: 256, vas_cb_ok: true, ..ShOps::base() };
-            mdev_handle_rpc_v1(&cfg, &mut ops7_wddm, &mut insts, RPC_FN_GSP_RM_CONTROL, 9, &wddm_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&cfg, &mut ops7_wddm, &mut insts, RPC_FN_GSP_RM_CONTROL, 9, &wddm_req, &mut tx, &mut rsp);
             assert_eq!(ops7_wddm.replied_res, 0);
             assert_eq!(ops7_wddm.vas_cb_calls, 1);
             assert_eq!(ops7_wddm.raw_calls, 1);
@@ -3610,7 +3667,7 @@ mod tests {
             let mut tops = ShOps { rsp_len: 64, ..ShOps::base() };
             let mut gb_cfg = cfg;
             gb_cfg.profile = SupportedProfile::Gb202Rtx5090;
-            mdev_handle_rpc_v1(&gb_cfg, &mut tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 10, &tsg_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&gb_cfg, &mut tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 10, &tsg_req, &mut tx, &mut rsp);
             assert_eq!(tops.tsg_commits, 1);
             assert_eq!(tops.tsg_eng, 0x0d);
 
@@ -3632,7 +3689,7 @@ mod tests {
             let _ = wr_u64(&mut inh_req, 32 + 176, 0x200);
             let _ = wr_u32(&mut inh_req, 32 + 184, 0);
             let mut inh_ops = ShOps { tsg_eng: 0x0d, ..ShOps::base() };
-            mdev_handle_rpc_v1(&gb_cfg, &mut inh_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &inh_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&gb_cfg, &mut inh_ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 11, &inh_req, &mut tx, &mut rsp);
             assert_eq!(inh_ops.replied_res, 0);
             assert_eq!(inh_ops.prep_calls, 1, "TSG-inherited CE channel must prepare shadow");
             assert_eq!(inh_ops.commits, 1);
@@ -3642,11 +3699,103 @@ mod tests {
             // Full TSG tracking table MUST reject 0xa06c before forwarding to firmware,
             // stamping BOTH outer RPC result and inner RM status at offset 16.
             let mut full_tops = ShOps { rsp_len: 64, tsg_has_slot: false, ..ShOps::base() };
-            mdev_handle_rpc_v1(&gb_cfg, &mut full_tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 12, &tsg_req, &mut tx, &mut rsp);
+            mdev_handle_rpc_v2(&gb_cfg, &mut full_tops, &mut insts, RPC_FN_GSP_RM_ALLOC, 12, &tsg_req, &mut tx, &mut rsp);
             assert_eq!(full_tops.replied_res, NV_ERR_GENERIC);
             assert_eq!(rd_u32(&rsp, 16), Some(NV_ERR_GENERIC), "inner RM status at +16 must also be NV_ERR_GENERIC");
             assert_eq!(full_tops.raw_calls, 0, "full TSG table must fail closed with zero firmware calls");
             assert_eq!(full_tops.tsg_commits, 0);
+        }
+
+        // 9. Work-submit-token query (0xc36f0108) must NOT bind on outer rpc_res != 0
+        //    even if inner status == 0, and must fail closed on a truncated < 28 B success reply.
+        {
+            struct TokCtrlOps {
+                rpc_res: u32,
+                rsp_len: usize,
+                bind_calls: u32,
+                replied_res: u32,
+                replied_inner: u32,
+            }
+            impl RpcMedOps for TokCtrlOps {
+                fn post_reply(&mut self, _: u32, res: u32, _: u32, payload: &[u8]) {
+                    self.replied_res = res;
+                    self.replied_inner = rd_u32(payload, 12).unwrap_or(0xdead);
+                }
+                fn host_raw_rpc(&mut self, _: u32, _: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                    let n = self.rsp_len.min(rsp.len());
+                    for b in rsp.iter_mut().take(n) {
+                        *b = 0;
+                    }
+                    if n >= 28 {
+                        let _ = wr_u32(rsp, 24, 0x4000_0007);
+                    }
+                    Some((self.rpc_res, n))
+                }
+                fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
+                fn remap_handle_in(&mut self, gh: u32) -> Option<u32> { Some(gh) }
+                fn is_internal_handle(&mut self, _: u32) -> bool { false }
+                fn pin_gpa(&mut self, _: u64) -> Option<u64> { None }
+                fn pin_contig_or_dma(&mut self, _: u64, _: u64) -> Option<u64> { None }
+                fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
+                fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
+                fn on_unload_guest(&mut self) -> bool { true }
+                fn alloc_root_has_slot(&mut self) -> bool { true }
+                fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
+                fn alloc_chan_has_slot(&mut self) -> bool { true }
+                fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) {}
+                fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
+                fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::EmulateOk }
+                fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
+                fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+                fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
+                fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
+                fn ctrl_golden_promote_abort(&mut self, _: bool) {}
+                fn ctrl_sync_vas(&mut self, _: bool) {}
+                fn ctrl_query_unbound_tokens(&mut self) {}
+                fn ctrl_bind_work_token(&mut self, _: u32, _: u32, tok: u32) -> Option<u32> {
+                    self.bind_calls += 1;
+                    Some(tok)
+                }
+                fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
+                fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn unset_pd_commit(&mut self, _: u32, _: u32) {}
+            }
+
+            let mut creq = [0u8; 28];
+            let _ = wr_u32(&mut creq, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut creq, 4, 0x5c00_0001);
+            let _ = wr_u32(&mut creq, 8, 0xc36f_0108);
+            let _ = wr_u32(&mut creq, 16, 4);
+
+            // Outer rpc_res != 0 with inner status == 0 MUST NOT bind token!
+            let mut fail_ops = TokCtrlOps { rpc_res: NV_ERR_GENERIC, rsp_len: 28, bind_calls: 0, replied_res: 0, replied_inner: 0 };
+            mdev_handle_rpc_v2(&cfg, &mut fail_ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 13, &creq, &mut tx, &mut rsp);
+            assert_eq!(fail_ops.bind_calls, 0, "failed outer RPC must never mutate TokenMap");
+            assert_eq!(fail_ops.replied_res, NV_ERR_GENERIC);
+
+            // Truncated < 28 B reply (24 B) with both statuses 0 MUST fail closed!
+            let mut short_ops = TokCtrlOps { rpc_res: 0, rsp_len: 24, bind_calls: 0, replied_res: 0, replied_inner: 0 };
+            mdev_handle_rpc_v2(&cfg, &mut short_ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 14, &creq, &mut tx, &mut rsp);
+            assert_eq!(short_ops.bind_calls, 0);
+            assert_eq!(short_ops.replied_res, NV_ERR_GENERIC);
+            assert_eq!(short_ops.replied_inner, NV_ERR_GENERIC);
+
+            // Truncated 15 B (< 16 B) and 16 B (inner status present, token missing) replies
+            // with outer rpc_res == 0 MUST BOTH fail closed with NV_ERR_GENERIC!
+            let mut short15 = TokCtrlOps { rpc_res: 0, rsp_len: 15, bind_calls: 0, replied_res: 0, replied_inner: 0 };
+            mdev_handle_rpc_v2(&cfg, &mut short15, &mut insts, RPC_FN_GSP_RM_CONTROL, 15, &creq, &mut tx, &mut rsp);
+            assert_eq!(short15.bind_calls, 0);
+            assert_eq!(short15.replied_res, NV_ERR_GENERIC);
+
+            let mut short16 = TokCtrlOps { rpc_res: 0, rsp_len: 16, bind_calls: 0, replied_res: 0, replied_inner: 0 };
+            mdev_handle_rpc_v2(&cfg, &mut short16, &mut insts, RPC_FN_GSP_RM_CONTROL, 16, &creq, &mut tx, &mut rsp);
+            assert_eq!(short16.bind_calls, 0);
+            assert_eq!(short16.replied_res, NV_ERR_GENERIC);
+            assert_eq!(short16.replied_inner, NV_ERR_GENERIC);
         }
     }
 }

@@ -46,7 +46,7 @@ pub const CE_BATCH_MAX_DIRTY_PAGES: usize = 256;
 pub const CE_BATCH_MAX_MISS_VAS: usize = 64;
 
 /// Maximum channel `inst_base` entries checked for Astra C1 exclusion.
-pub const CE_MAX_CHAN_INSTS: usize = 128;
+pub const CE_MAX_CHAN_INSTS: usize = 256;
 
 /// Bloom filter hit flags returned by [`CeScanOps::test_bloom`].
 pub const CE_BLOOM_PT: u32 = 1 << 0;

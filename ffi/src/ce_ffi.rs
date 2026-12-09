@@ -5,22 +5,19 @@
 #![allow(unsafe_code, missing_docs)]
 
 use core::ffi::c_void;
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 use core::ptr;
 use core::slice;
 
 use vgpu_core::arch::{VGPU_PROFILE_GA102_RTX3090, profile_from_id};
-use vgpu_core::ce_precopy::{
-    ce_plan_phys_vid, is_ce_class, precopy_entries_all_valid, precopy_monotonic_valid,
-    precopy_remap_fill_kind,
-};
+use vgpu_core::ce_precopy::precopy_monotonic_valid;
 use vgpu_core::ce_shadow::{CeShadowRing, ReserveStatus};
 use vgpu_core::types::VramSlice;
 use vgpu_hw::mdev_ce::{
     CE_BATCH_MAX_DIRTY_PAGES, CE_BATCH_MAX_MISS_VAS, CE_COMPLETION_PB_DW, CE_MAX_CHAN_INSTS,
     CE_RESTORE_PB_DW, CeBatchState, CeChanRegs, CeFailReason, CeScanOps, CeWalkResult,
-    ce_build_completion_pb, ce_build_completion_pb_slot, ce_build_sem_restore_pb,
-    ce_scan_pb_v1, ce_validate_and_rebuild_gpe_reserved, ce_validate_and_rebuild_gpe_reserved_slot,
+    ce_build_completion_pb_slot, ce_build_sem_restore_pb, ce_scan_pb_v1,
+    ce_validate_and_rebuild_gpe_reserved_slot,
 };
 
 use crate::{VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_OK};
@@ -299,28 +296,6 @@ impl CeScanOps for CCeOps {
     }
 }
 
-/// Check whether `cls16` is a GA102 Copy Engine class (`0xc0b5..=0xc9b5`).
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_ce_is_class_v1(cls16: u32) -> u32 {
-    u32::from(is_ce_class(cls16))
-}
-
-/// Verus-proved whole-buffer pre-copy safety check (Astra Finding #2):
-/// returns `1` iff `len >= 8 && len % 8 == 0` and EVERY 8-byte word has
-/// `(word & 7) != 0` (rejecting any `0x0` invalid or `0x8` sparse unmap).
-///
-/// # Safety
-/// If `len > 0`, `data` must point to `len` readable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_ce_precopy_entries_valid_v1(data: *const u8, len: usize) -> u32 {
-    if data.is_null() || len == 0 {
-        return 0;
-    }
-    // SAFETY: Caller guarantees `data` points to `len` readable bytes.
-    let bytes = unsafe { slice::from_raw_parts(data, len) };
-    u32::from(precopy_entries_all_valid(bytes))
-}
-
 /// Verus-proved monotonic pre-copy safety check (Astra Finding #2 + GA102 16-byte
 /// PD0 pairs): returns `1` iff `new_data` installs at least one valid PTE/PDE and
 /// every `0x0` word only overwrites an already-`0x0` word in `old_data` (never
@@ -344,81 +319,17 @@ pub unsafe extern "C" fn vgpu_ce_precopy_monotonic_valid_v1(
     u32::from(precopy_monotonic_valid(old_bytes, new_bytes))
 }
 
-/// Verus-proved REMAP constant-fill pre-copy validation (`0 = unsafe`, `1 = 4B`, `2 = 8B`).
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_ce_precopy_remap_kind_v1(
-    remap_comp: u32,
-    remap_ca: u32,
-    dst_span: u64,
-) -> u32 {
-    match precopy_remap_fill_kind(remap_comp, remap_ca, dst_span) {
-        Some(k) => u32::from(k),
-        None => 0,
-    }
-}
-
-/// Verus-proved physical CE VID relocation with Astra C1 `inst_base` exclusion on writes.
-///
-/// # Safety
-/// If `inst_cnt > 0`, `insts` must point to `inst_cnt` readable `u64`s.
-/// `out_h_pa` must be non-null and aligned.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_ce_plan_phys_vid_v1(
-    slice_base: u64,
-    slice_size: u64,
-    g_pa: u64,
-    span: u64,
-    is_dst: u32,
-    insts: *const u64,
-    inst_cnt: u32,
-    out_h_pa: *mut u64,
-) -> i32 {
-    if out_h_pa.is_null() || !out_h_pa.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let Ok(ic) = usize::try_from(inst_cnt) else {
-        return VGPU_ERR_INVAL;
-    };
-    let inst_slice: &[u64] = if ic == 0 {
-        &[]
-    } else if insts.is_null() || !insts.is_aligned() {
-        return VGPU_ERR_INVAL;
-    } else {
-        // SAFETY: Caller guarantees `insts` points to `ic` readable `u64`s.
-        unsafe { slice::from_raw_parts(insts, ic) }
-    };
-    let sl = VramSlice {
-        base: slice_base,
-        size: slice_size,
-    };
-    if let Some(h) = ce_plan_phys_vid(sl, g_pa, span, is_dst != 0, inst_slice, ic) {
-        // SAFETY: `out_h_pa` validated non-null and aligned.
-        unsafe { ptr::write(out_h_pa, h) };
-        VGPU_OK
-    } else {
-        // SAFETY: `out_h_pa` validated non-null and aligned.
-        unsafe { ptr::write(out_h_pa, 0) };
-        VGPU_ERR_DENIED
-    }
-}
-
 /// Required byte size for a caller-allocated `struct vgpu_ce_batch_state`.
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_ce_batch_size_v1() -> usize {
     size_of::<CeBatchState>()
 }
 
-/// Required alignment for a caller-allocated `struct vgpu_ce_batch_state`.
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_ce_batch_align_v1() -> usize {
-    align_of::<CeBatchState>()
-}
-
 /// Initialize a caller-allocated `CeBatchState` in place (tiny stack frame).
 ///
 /// # Safety
-/// `storage` must point to at least `vgpu_ce_batch_size_v1()` writable bytes
-/// aligned to `vgpu_ce_batch_align_v1()`. `regs` must be non-null and aligned.
+/// `storage` must point to at least `vgpu_ce_batch_size_v1()` writable aligned bytes.
+/// `regs` must be non-null and aligned.
 /// If `inst_cnt > 0`, `insts` must point to `inst_cnt` readable `u64`s.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -759,12 +670,6 @@ pub extern "C" fn vgpu_ce_shadow_size_v1() -> usize {
     size_of::<CeShadowRing>()
 }
 
-/// Alignment in bytes of opaque [`CeShadowRing`] storage.
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_ce_shadow_align_v1() -> usize {
-    align_of::<CeShadowRing>()
-}
-
 /// Initialize opaque [`CeShadowRing`] storage in place.
 ///
 /// # Safety
@@ -994,49 +899,6 @@ pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
     VGPU_OK
 }
 
-/// Validate a guest GPFIFO entry and rebuild a host GPE pointing strictly to
-/// the reservation-relative shadow PB subspan `(rel_off_dw, host_dw)` inside
-/// the currently active `Reserved` reservation `res_id` of `storage`.
-///
-/// # Safety
-/// `storage` must point to an initialized `CeShadowRing`; `out_gpe0` and `out_gpe1`
-/// must be non-null and aligned.
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_v1(
-    storage: *const c_void,
-    res_id: u64,
-    guest_gpe0: u32,
-    guest_gpe1: u32,
-    rel_off_dw: u32,
-    host_dw: u32,
-    out_gpe0: *mut u32,
-    out_gpe1: *mut u32,
-) -> i32 {
-    let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null()
-        || !ptr.is_aligned()
-        || out_gpe0.is_null()
-        || !out_gpe0.is_aligned()
-        || out_gpe1.is_null()
-        || !out_gpe1.is_aligned()
-    {
-        return VGPU_ERR_INVAL;
-    }
-    // SAFETY: Caller guarantees `storage` points to an initialized `CeShadowRing`.
-    let ring = unsafe { &*ptr };
-    let Some((g0, g1)) = ce_validate_and_rebuild_gpe_reserved(
-        ring, res_id, guest_gpe0, guest_gpe1, rel_off_dw, host_dw,
-    ) else {
-        return VGPU_ERR_DENIED;
-    };
-    // SAFETY: `out_gpe0` validated non-null and aligned.
-    unsafe { ptr::write(out_gpe0, g0) };
-    // SAFETY: `out_gpe1` validated non-null and aligned.
-    unsafe { ptr::write(out_gpe1, g1) };
-    VGPU_OK
-}
-
 /// Slot-aware reservation-bound GPFIFO entry rebuild (`slot < 256` inside `SHADOW_VA_HOLE`).
 ///
 /// # Safety
@@ -1075,44 +937,6 @@ pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_slot_v1(
     unsafe { ptr::write(out_gpe0, g0) };
     // SAFETY: `out_gpe1` validated non-null and aligned.
     unsafe { ptr::write(out_gpe1, g1) };
-    VGPU_OK
-}
-
-/// Emit the 9-dword host-generated `NVC56F` completion trailer (`SYS_MEMBAR` +
-/// 64-bit WFI semaphore release to canonical `SHADOW_COMP_VA`) into `out_pb`.
-/// `SEM_EXECUTE` is strictly the final word with zero trailing commands so
-/// observing `submit_seq` guarantees GA102 has finished fetching the entire lease.
-///
-/// # Safety
-/// `out_pb` must point to at least `out_cap_dw` writable aligned `u32` words.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_ce_shadow_build_comp_pb_v1(
-    out_pb: *mut u32,
-    out_cap_dw: u32,
-    submit_seq: u64,
-    out_written_dw: *mut u32,
-) -> i32 {
-    let Ok(cap) = usize::try_from(out_cap_dw) else {
-        return VGPU_ERR_INVAL;
-    };
-    if out_pb.is_null()
-        || !out_pb.is_aligned()
-        || out_written_dw.is_null()
-        || !out_written_dw.is_aligned()
-        || cap < CE_COMPLETION_PB_DW
-    {
-        return VGPU_ERR_INVAL;
-    }
-    // SAFETY: Caller guarantees `out_pb` points to `out_cap_dw` writable aligned `u32` words.
-    let buf = unsafe { slice::from_raw_parts_mut(out_pb, cap) };
-    let Some(n) = ce_build_completion_pb(buf, submit_seq) else {
-        return VGPU_ERR_DENIED;
-    };
-    let Ok(n_u32) = u32::try_from(n) else {
-        return VGPU_ERR_INVAL;
-    };
-    // SAFETY: `out_written_dw` validated non-null and aligned.
-    unsafe { ptr::write(out_written_dw, n_u32) };
     VGPU_OK
 }
 

@@ -666,7 +666,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		   ch->ho == 0x2u && (ch->flags & 0x200000u)) {
 		/* GA102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
 		 * On GB202, leave unbound until the first doorbell so the hardware-selected runlist +
-		 * bit-30 RUNLIST_DOORBELL_ENABLE is bound & locked via vgpu_policy_engine_runlist_v1. */
+		 * bit-30 RUNLIST_DOORBELL_ENABLE is bound & locked via vgpu_profile_engine_runlist_v1. */
 		u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
 		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
 		u32 guest_tok = 0x00010000u | (guest_chid & 0xffffu);

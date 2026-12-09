@@ -3,13 +3,13 @@
 
 #![allow(unsafe_code)]
 
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 use core::ptr;
 
 use vgpu_core::arch::{SupportedProfile, profile_from_id};
 use vgpu_core::handles::{HandleMap, MapError, TokenMap};
 use vgpu_core::types::{Generation, OwnerKey, VmId};
-use vgpu_hw::guest_boot::{GuestBar0Model, GuestBootState, GuestTrapAction};
+use vgpu_hw::guest_boot::{GuestBar0Model, GuestTrapAction};
 use vgpu_hw::rpc_codec::{RpcHeader, encode_record};
 
 use crate::{
@@ -156,27 +156,6 @@ unsafe fn bar0_ref<'a>(p: *const VgpuGuestBar0) -> Result<&'a VgpuGuestBar0, i32
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_guest_bar0_storage_size() -> usize {
     size_of::<VgpuGuestBar0>()
-}
-
-/// Initializes a caller-allocated [`VgpuGuestBar0`] for a VM with `fb_bytes` VRAM.
-///
-/// # Safety
-/// `storage` must point to at least [`vgpu_guest_bar0_storage_size`] aligned writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_guest_bar0_init(storage: *mut VgpuGuestBar0, fb_bytes: u64) -> i32 {
-    if storage.is_null() || !storage.is_aligned() || fb_bytes == 0 {
-        return VGPU_ERR_INVAL;
-    }
-    let val = VgpuGuestBar0 {
-        magic: VGPU_GUEST_BAR0_MAGIC,
-        model: GuestBar0Model::new(fb_bytes),
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: Caller guarantees writable aligned storage for `VgpuGuestBar0`.
-    unsafe {
-        ptr::write(storage, val);
-    }
-    VGPU_OK
 }
 
 /// Initializes a caller-allocated [`VgpuGuestBar0`] for a VM with `fb_bytes` VRAM
@@ -356,26 +335,6 @@ pub unsafe extern "C" fn vgpu_guest_bar0_raise_nonstall(
         Err(rc) => return rc,
     };
     i32::from(s.model.raise_nonstall_mask(leaf0_mask, leaf1_mask))
-}
-
-/// Returns current guest boot FSM state (`0=Idle, 1=FwsecDone, 2=BooterDone, 3=QueueReady, 4=Unloading`).
-///
-/// # Safety
-/// `g` must be initialized.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_guest_bar0_state(g: *const VgpuGuestBar0) -> u32 {
-    #[allow(unsafe_code)]
-    // SAFETY: `bar0_ref` validates null, alignment, and magic.
-    let Ok(s) = (unsafe { bar0_ref(g) }) else {
-        return 0;
-    };
-    match s.model.state() {
-        GuestBootState::Idle => 0,
-        GuestBootState::FwsecDone => 1,
-        GuestBootState::BooterDone => 2,
-        GuestBootState::QueueReady => 3,
-        GuestBootState::Unloading => 4,
-    }
 }
 
 /// Returns current `PBUS_BAR0_WINDOW` (`0x1700`) value.
@@ -624,12 +583,6 @@ impl VgpuTokenMap {
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_tokenmap_storage_size() -> usize {
     size_of::<VgpuTokenMap>()
-}
-
-/// Returns alignment for [`VgpuTokenMap`].
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_tokenmap_storage_align() -> usize {
-    align_of::<VgpuTokenMap>()
 }
 
 /// Initializes a caller-allocated [`VgpuTokenMap`].

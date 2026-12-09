@@ -38,14 +38,14 @@ use vgpu_ffi::{
     VgpuWprLayout, vgpu_allowlist_decide, vgpu_bar1_mirror_pd0_v1, vgpu_bar1_mirror_pd0_v3_ept,
     vgpu_bar1_scratch_size, vgpu_boot_booter_load, vgpu_boot_check_clean,
     vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
-    vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout, vgpu_ce_batch_align_v1,
+    vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
     vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1, vgpu_ce_guard_init,
     vgpu_ce_guard_step, vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
     vgpu_fbheap_build, vgpu_fbheap_init, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
     vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
     vgpu_mdev_handle_rpc_v2,
-    vgpu_ce_shadow_build_comp_pb_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
-    vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_v1, vgpu_ce_shadow_reserve_v1,
+    vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
+    vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_slot_v1, vgpu_ce_shadow_reserve_v1,
     vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
     vgpu_pci_candidate_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
     vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
@@ -743,14 +743,14 @@ fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs(
     unsafe {
         assert_eq!(vgpu_ce_shadow_reserve_v1(ring, 16 + 9, 2, 1, &raw mut res1), VGPU_OK);
         assert_eq!(
-            vgpu_ce_shadow_build_comp_pb_v1(comp_pb.as_mut_ptr(), 9, 1, &raw mut comp_dw),
+            vgpu_ce_shadow_build_comp_pb_slot_v1(comp_pb.as_mut_ptr(), 9, 1, 0, &raw mut comp_dw),
             VGPU_OK
         );
         assert_eq!(comp_dw, 9);
         assert_eq!(comp_pb[3], 0x2005_0017);
         assert_eq!(comp_pb[8], 0x0110_0001); // SEM_EXECUTE is the final word!
         assert_eq!(
-            vgpu_ce_shadow_rebuild_gpe_v1(ring, res1.res_id, 0, 0, 16, comp_dw, &raw mut g0, &raw mut g1),
+            vgpu_ce_shadow_rebuild_gpe_slot_v1(ring, res1.res_id, 0, 0, 0, 16, comp_dw, &raw mut g0, &raw mut g1),
             VGPU_OK
         );
         assert_eq!((g1 >> 10) & 0x001f_ffff, 9); // Final GPE length == 9 dwords -> ends on SEM_EXECUTE!
@@ -782,7 +782,7 @@ fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs(
         assert_eq!(restore_dw, 5);
         assert_eq!(restore_pb, [0x2004_0017, 0x1111_2220, 0x0000_00aa, 0xdead_beef, 0xcafe_babe]);
         assert_eq!(
-            vgpu_ce_shadow_rebuild_gpe_v1(ring, res2.res_id, 0, 0, 0, restore_dw, &raw mut g0, &raw mut g1),
+            vgpu_ce_shadow_rebuild_gpe_slot_v1(ring, res2.res_id, 0, 0, 0, 0, restore_dw, &raw mut g0, &raw mut g1),
             VGPU_OK
         );
         assert_eq!((g1 >> 10) & 0x001f_ffff, 5);
@@ -915,8 +915,6 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
 
     // 1. CE batch init: accept 129 and 256, fail closed on 257 (no silent clipping).
     let ce_sz = vgpu_ce_batch_size_v1();
-    let ce_al = vgpu_ce_batch_align_v1();
-    assert!(ce_al <= 16);
     let mut ce_buf = vec![0u128; ce_sz.div_ceil(16)];
     let regs = VgpuCeChanRegsC {
         carry_non_ce_skip: 0,

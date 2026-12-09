@@ -1,10 +1,7 @@
-//! Shared hardware and execution-backend trait contracts.
+//! Shared hardware trait contracts.
 //!
-//! This module is the stable boundary enabling parallel development across
-//! `vgpu-core` (Verus proofs), host bring-up (`Mmio`/`Dma`/`Clock`/`GspQueue`),
-//! guest emulation, and both channel execution flavors (`Forward` vs `Verbatim`).
-
-use vgpu_core::types::{OwnerKey, VramSlice};
+//! This module is the stable boundary connecting `vgpu-core` (Verus proofs),
+//! host bring-up (`Mmio`/`Dma`/`Clock`/`GspQueue`), and guest emulation.
 
 /// Error returned by hardware or channel operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,88 +77,4 @@ pub trait GspQueue {
     fn submit(&mut self, record: &[u8]) -> Result<(), HwError>;
     /// Pop the next status queue record into `out`, returning its byte length if present.
     fn poll_status(&mut self, out: &mut [u8]) -> Result<Option<usize>, HwError>;
-}
-
-/// Which channel execution flavor is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendFlavor {
-    /// Flavor 1: forward guest `0xc56f`/`0xc7c0`/`0xc7b5`/`PROMOTE_CTX` directly to GSP-RM.
-    Forward,
-    /// Flavor 2: host-built `USER + DENY_PHYS_CE` verbatim lanes copying guest GPFIFO 1:1.
-    Verbatim,
-}
-
-/// Parameters describing a guest channel allocation request (already bounds-checked).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChannelCreateReq {
-    /// Owning VM and generation.
-    pub owner: OwnerKey,
-    /// Owning VM's VRAM slice.
-    pub slice: VramSlice,
-    /// Guest RM handle of the channel object.
-    pub guest_chan_handle: u32,
-    /// Guest RM handle of the parent TSG / VAS.
-    pub guest_vas_handle: u32,
-    /// Host mirror VAS handle on GSP-RM.
-    pub host_vas_handle: u32,
-    /// Guest GPFIFO base VA (in the mirrored VAS).
-    pub gpfifo_va: u64,
-    /// Guest GPFIFO entry count.
-    pub gpfifo_entries: u32,
-    /// Guest USERD offset inside the slice (already computed using GA10x bit-23 rule).
-    pub guest_userd_slice_off: u64,
-    /// True for compute/GR (`0xc7c0`), false for virtual CE (`0xc7b5`).
-    pub is_gr: bool,
-}
-
-/// Handle returned when a channel is created on a [`ChannelBackend`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BackendChannelId {
-    /// Backend-internal channel slot index.
-    pub slot: u16,
-    /// Host work-submit token (for `0xBB0090` doorbell).
-    pub host_token: u32,
-}
-
-/// One guest GPFIFO submission burst (for Flavor 2 verbatim replay or diagnostics).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GpfifoEntry {
-    /// Raw 64-bit GPFIFO word from guest memory.
-    pub raw: u64,
-}
-
-/// Unified channel execution trait implemented by both **Flavor 1** (RM-forwarded)
-/// and **Flavor 2** (verbatim host lanes) so both share the exact same verified
-/// core, VRAM slice allocator, mirror VAS, and guest RPC front-end.
-pub trait ChannelBackend {
-    /// Identify which execution flavor this backend implements.
-    fn flavor(&self) -> BackendFlavor;
-
-    /// Allocate and bind a channel on the host GPU for `req`.
-    fn create_channel(&mut self, req: &ChannelCreateReq) -> Result<BackendChannelId, HwError>;
-
-    /// Handle a guest doorbell ring (`0xBB0090` / `0x810090`) for `chan`,
-    /// providing the guest's current `gp_put` and (for Flavor 2) newly queued entries.
-    fn on_doorbell(
-        &mut self,
-        owner: OwnerKey,
-        chan: BackendChannelId,
-        guest_gp_put: u32,
-        entries: &[GpfifoEntry],
-    ) -> Result<(), HwError>;
-
-    /// Poll for completed work; returns the retired `guest_gp_get` if a burst retired.
-    fn poll_retirement(
-        &mut self,
-        owner: OwnerKey,
-        chan: BackendChannelId,
-    ) -> Result<Option<u32>, HwError>;
-
-    /// Preempt and quiesce the channel during VM teardown.
-    /// Must confirm quiescence before returning `Ok(())`, else return `QuarantineRequired`.
-    fn preempt_and_destroy(
-        &mut self,
-        owner: OwnerKey,
-        chan: BackendChannelId,
-    ) -> Result<(), HwError>;
 }

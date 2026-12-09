@@ -3,7 +3,7 @@
 //! `GET_GSP_STATIC_INFO`, `NV01_ROOT`/`NV01_DEVICE_0`/`NV20_SUBDEVICE_0`,
 //! `FB_GET_FB_REGION_INFO`, `FREE`).
 
-use core::mem::{align_of, size_of};
+use core::mem::size_of;
 use core::ptr;
 
 use vgpu_core::fbheap::{BLOCK_SIZE, BlockState, FbHeap, FbHeapError, MAX_SLICES, ScrubTicket, SliceHandle};
@@ -219,13 +219,6 @@ fn scrub_ticket_from_c(t: VgpuScrubTicket) -> Result<ScrubTicket, i32> {
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_fbheap_storage_size() -> usize {
     size_of::<VgpuFbHeap>()
-}
-
-/// Returns the required alignment in bytes for [`VgpuFbHeap`].
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub extern "C" fn vgpu_fbheap_storage_align() -> usize {
-    align_of::<VgpuFbHeap>()
 }
 
 /// Returns the exact number of contiguous `slice_bytes` slices currently allocatable

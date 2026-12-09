@@ -201,18 +201,6 @@ int32_t vgpu_phys_ce_plan(
     struct vgpu_phys_ce_plan *out_plan
 );
 
-int32_t vgpu_ce_check_dma(
-    uint64_t                  slice_base,
-    uint64_t                  slice_size,
-    uint64_t                  guest_src,
-    uint64_t                  guest_dst,
-    uint64_t                  line_len,
-    uint64_t                  line_cnt,
-    uint64_t                  src_pitch,
-    uint64_t                  dst_pitch,
-    struct vgpu_phys_ce_plan *out_plan
-);
-
 int32_t vgpu_allowlist_decide(
     uint32_t                        mode,
     uint32_t                        kind,
@@ -498,16 +486,6 @@ int32_t vgpu_boot_teardown_dma(
     const struct vgpu_brom_params  *unload_brom
 );
 
-int32_t vgpu_boot_submit_rpc(
-    struct vgpu_host_boot       *ctx,
-    const struct vgpu_mmio_ops  *mmio,
-    const struct vgpu_clock_ops *clock,
-    const struct vgpu_queue_ops *queue,
-    uint32_t                     function,
-    const uint8_t               *payload,
-    size_t                       payload_len
-);
-
 int32_t vgpu_rpc_decode_record(
     const uint8_t *raw,
     size_t         raw_len,
@@ -583,7 +561,6 @@ struct vgpu_fb_region_info {
 };
 
 size_t  vgpu_fbheap_storage_size(void);
-size_t  vgpu_fbheap_storage_align(void);
 int32_t vgpu_fbheap_init(struct vgpu_fbheap *storage);
 int32_t vgpu_fbheap_note_rm_alloc(struct vgpu_fbheap *h, uint64_t base, uint64_t size);
 int32_t vgpu_fbheap_build(struct vgpu_fbheap *h, uint64_t fb_length, uint64_t usable_base, uint64_t usable_size);
@@ -686,7 +663,6 @@ struct vgpu_guest_trap_action {
 };
 
 size_t  vgpu_guest_bar0_storage_size(void);
-int32_t vgpu_guest_bar0_init(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes);
 int32_t vgpu_guest_bar0_init_profile(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, uint32_t profile_id);
 int32_t vgpu_guest_bar0_mark_gb202_halted(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_reset(struct vgpu_guest_bar0 *g);
@@ -695,7 +671,6 @@ int32_t vgpu_guest_bar0_write32(struct vgpu_guest_bar0 *g, uint32_t off, uint32_
 int32_t vgpu_guest_bar0_mark_queue_ready(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_raise_gsp_irq(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_raise_nonstall(struct vgpu_guest_bar0 *g, uint32_t leaf0_mask, uint32_t leaf1_mask);
-uint32_t vgpu_guest_bar0_state(const struct vgpu_guest_bar0 *g);
 uint32_t vgpu_guest_bar0_window(const struct vgpu_guest_bar0 *g);
 
 size_t  vgpu_handlemap_storage_size(void);
@@ -706,7 +681,6 @@ int32_t vgpu_handlemap_remove(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t
 size_t  vgpu_handlemap_purge_owner(struct vgpu_handlemap *m, uint32_t vm_id, uint64_t generation);
 
 size_t  vgpu_tokenmap_storage_size(void);
-size_t  vgpu_tokenmap_storage_align(void);
 int32_t vgpu_tokenmap_init(struct vgpu_tokenmap *storage);
 int32_t vgpu_tokenmap_insert(struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_token, uint32_t host_token);
 int32_t vgpu_tokenmap_lookup(const struct vgpu_tokenmap *m, uint32_t vm_id, uint64_t generation, uint32_t guest_token, uint32_t *out_host_token);
@@ -759,7 +733,6 @@ int32_t vgpu_rpc_encode_reply(
 struct vgpu_release_fsm;
 
 size_t   vgpu_release_storage_size(void);
-size_t   vgpu_release_storage_align(void);
 int32_t  vgpu_release_init(struct vgpu_release_fsm *storage, uint32_t vm_id, uint64_t generation, uint64_t slice_base, uint64_t slice_size);
 int32_t  vgpu_release_step(struct vgpu_release_fsm *rel, uint32_t op, uint32_t ok);
 #define VGPU_REL_STATE_ACTIVE            0u
@@ -798,7 +771,6 @@ struct vgpu_doorbell_ticket {
     uint32_t vm_quarantined;
 };
 
-int32_t  vgpu_chan_submit_init(struct vgpu_chan_submit_state *st);
 int32_t  vgpu_chan_submit_begin_prepare(struct vgpu_chan_submit_state *st, uint64_t next_incarnation);
 int32_t  vgpu_chan_submit_publish_active(struct vgpu_chan_submit_state *st, uint32_t inst_protected, uint32_t mirror_installed, uint32_t flush_ok);
 int32_t  vgpu_chan_submit_note_flushed(struct vgpu_chan_submit_state *st, uint64_t new_epoch);
@@ -833,7 +805,6 @@ struct vgpu_pending_fence {
 struct vgpu_fence_queue;
 
 size_t   vgpu_fence_queue_storage_size(void);
-size_t   vgpu_fence_queue_storage_align(void);
 uint32_t vgpu_fence_queue_capacity(void);
 int32_t  vgpu_fence_queue_init(struct vgpu_fence_queue *storage);
 int32_t  vgpu_fence_queue_reset(struct vgpu_fence_queue *q);
@@ -894,13 +865,8 @@ struct vgpu_bar1_slot {
 int32_t vgpu_bar1_layout_v1(uint64_t bar1_phys_len, uint64_t pool_bytes, uint32_t mode_cap, struct vgpu_bar1_layout *out);
 int32_t vgpu_bar1_slot_v1(const struct vgpu_bar1_layout *layout, uint32_t slot, uint64_t pd0_base_pa, uint64_t pool_base_pa, struct vgpu_bar1_slot *out);
 
-uint32_t vgpu_policy_internal_ctrl_v1(uint32_t cmd);
-uint32_t vgpu_policy_deferred_icmd_v1(uint32_t icmd);
 uint32_t vgpu_policy_foreign_root_v1(uint32_t gh, uint32_t is_internal, uint32_t host_client, uint32_t owned_in_map);
-uint32_t vgpu_policy_engine_runlist_v1(uint32_t req_runlist, uint32_t has_work_token, uint32_t is_ce, uint32_t has_gr, uint32_t is_nvdec, uint32_t is_nvenc);
 uint32_t vgpu_profile_engine_runlist_v1(uint32_t profile_id, uint32_t req_runlist, uint32_t has_work_token, uint32_t is_ce, uint32_t has_gr, uint32_t is_nvdec, uint32_t is_nvenc);
-int32_t  vgpu_build_vid_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, uint32_t force_ro, uint32_t vol_policy, uint64_t *out_hpte);
-int32_t  vgpu_build_sys_leaf_v1(uint64_t gpte, uint64_t hdma, uint64_t leaf_bytes, uint64_t *out_hpte);
 
 /* -------------------------------------------------------------------------
  * Phase 3 C-TCB shrink exports: GA102 5-level GMMU V2 Walker, Physical BAR1
@@ -929,7 +895,6 @@ struct vgpu_walk_result {
 
 int32_t  vgpu_gmmu_walk_v1(uint32_t root_kind, uint64_t root_val, uint32_t root_is_sys, uint64_t va, uint32_t dirty_path_only, void *ctx, vgpu_read_guest_mem_fn read_fn, struct vgpu_walk_result *out_res);
 uint32_t vgpu_gmmu_decode_pde_v1(uint64_t entry, uint32_t is_big_pt, uint64_t *out_pa);
-int32_t  vgpu_ga102_va_indices_v1(uint64_t va, uint16_t *out_idx);
 
 struct vgpu_bar1_mirror_ops {
     void                  *ctx;
@@ -1010,8 +975,6 @@ int32_t  vgpu_vas_mirror_pd3_v1(
     struct vgpu_vas_scratch *scratch,
     struct vgpu_vas_mirror_result *out_res
 );
-uint64_t vgpu_translate_bar1_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
-uint64_t vgpu_translate_vas_leaf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes, const uint64_t *insts, uint32_t inst_cnt);
 uint8_t  vgpu_vas_mirror_node_level_v1(uint64_t va, uint8_t geom_level);
 
 /* GB202 6-level 57-bit GMMU V3 Walker, BAR1 Mirror, & Channel VAS Mirror */
@@ -1019,7 +982,6 @@ int32_t  vgpu_gmmu_walk_v3(uint32_t root_kind, uint64_t root_val, uint32_t root_
 uint32_t vgpu_gmmu_decode_pde_v3(uint64_t entry, uint32_t is_big_pt, uint64_t *out_pa);
 uint64_t vgpu_gmmu_encode_vram_pde4k_v3(uint64_t vram_pa);
 uint64_t vgpu_gmmu_encode_vram_pde_big_v3(uint64_t vram_pa);
-uint64_t vgpu_gmmu_build_vid_leaf_v3(uint64_t slice_base, uint64_t slice_size, uint64_t gpte, uint64_t leaf_bytes);
 int32_t  vgpu_bar1_mirror_pd0_v3_ept(
     const struct vgpu_bar1_mirror_ops *ops,
     uint64_t slice_base, uint64_t slice_size,
@@ -1136,13 +1098,8 @@ struct vgpu_ce_batch_summary {
 };
 
 struct vgpu_ce_batch_state;
-uint32_t vgpu_ce_is_class_v1(uint32_t cls16);
-uint32_t vgpu_ce_precopy_entries_valid_v1(const uint8_t *data, size_t len);
 uint32_t vgpu_ce_precopy_monotonic_valid_v1(const uint8_t *old_data, const uint8_t *new_data, size_t len);
-uint32_t vgpu_ce_precopy_remap_kind_v1(uint32_t remap_comp, uint32_t remap_ca, uint64_t dst_span);
-int32_t  vgpu_ce_plan_phys_vid_v1(uint64_t slice_base, uint64_t slice_size, uint64_t g_pa, uint64_t span, uint32_t is_dst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_h_pa);
 size_t   vgpu_ce_batch_size_v1(void);
-size_t   vgpu_ce_batch_align_v1(void);
 int32_t  vgpu_ce_batch_init_v1(struct vgpu_ce_batch_state *storage, const struct vgpu_ce_chan_regs *regs, uint32_t is_ce_chan, uint32_t fence_pending, uint64_t slice_base, uint64_t slice_size, const uint64_t *insts, uint32_t inst_cnt);
 int32_t  vgpu_ce_batch_set_profile_v1(struct vgpu_ce_batch_state *storage, uint32_t profile_id);
 uint32_t vgpu_ce_batch_carry_skip_v1(const struct vgpu_ce_batch_state *storage);
@@ -1265,19 +1222,6 @@ struct vgpu_rpc_med_ops {
     uint32_t (*alloc_tsg_has_slot)(void *ctx);
 };
 
-int32_t  vgpu_mdev_handle_rpc_v1(
-    const struct vgpu_rpc_vm_cfg *cfg,
-    const struct vgpu_rpc_med_ops *ops,
-    uint64_t *inst_snap,
-    uint32_t fn_num,
-    uint32_t rpc_seq,
-    const uint8_t *req,
-    size_t req_len,
-    uint8_t *tx,
-    size_t tx_cap,
-    uint8_t *rsp,
-    size_t rsp_cap
-);
 typedef uint32_t (*vgpu_rpc_update_bar_pde_checked_fn)(void *ctx, uint32_t bar_type, uint64_t entry, uint64_t shift);
 int32_t  vgpu_mdev_handle_rpc_v2(
     const struct vgpu_rpc_vm_cfg *cfg,
@@ -1295,15 +1239,6 @@ int32_t  vgpu_mdev_handle_rpc_v2(
     size_t rsp_cap
 );
 uint32_t vgpu_rpc_guest_work_token_v1(uint32_t flags, uint32_t host_tok);
-int32_t  vgpu_rpc_patch_static_info_v1(uint8_t *buf, size_t len, uint64_t slice_size);
-uint32_t vgpu_rpc_patch_pci_bar1_v1(uint8_t *buf, size_t len, uint64_t guest_bar1_bytes);
-int32_t  vgpu_rpc_validate_root_handle_v1(uint32_t hc, uint32_t handle_prefix, uint32_t is_internal, uint32_t *out_host_hc);
-int32_t  vgpu_rpc_remap_chan_upg_v1(uint32_t cflags, uint32_t vm_id, uint32_t *out_host_cflags);
-int32_t  vgpu_rpc_remap_chan_chid_v1(uint32_t chid, uint32_t vm_id, uint32_t *out_host_chid);
-int32_t  vgpu_rpc_validate_fb_buf_v1(uint64_t slice_base, uint64_t slice_size, uint64_t gpa, uint64_t esz, uint32_t check_inst, const uint64_t *insts, uint32_t inst_cnt, uint64_t *out_hfb);
-uint32_t vgpu_rpc_chan_requests_phys_ce_v1(uint32_t guest_flags, uint32_t eng_type);
-int32_t  vgpu_rpc_enforce_chan_flags_v1(uint32_t guest_flags, uint32_t is_shadowed, uint32_t *out_host_flags, uint32_t *out_phys_ce_allowed);
-uint32_t vgpu_rpc_is_tracked_alloc_class_v1(uint32_t hcls);
 uint32_t vgpu_profile_is_tracked_alloc_v1(uint32_t profile_id, uint32_t hcls);
 #define VGPU_ALLOC_KIND_OTHER        0u
 #define VGPU_ALLOC_KIND_ENGINE_GR    1u
@@ -1354,7 +1289,6 @@ struct vgpu_ce_shadow_stats {
 };
 
 size_t   vgpu_ce_shadow_size_v1(void);
-size_t   vgpu_ce_shadow_align_v1(void);
 int32_t  vgpu_ce_shadow_init_v1(void *storage, uint32_t pb_cap_dw, uint32_t gpe_cap, uint32_t guest_gpe_cap);
 int32_t  vgpu_ce_shadow_reserve_v1(void *storage, uint32_t need_dw, uint32_t need_gpes, uint32_t guest_put_after, struct vgpu_ce_shadow_reservation *out_res);
 int32_t  vgpu_ce_shadow_seal_v1(void *storage);
@@ -1363,9 +1297,7 @@ int32_t  vgpu_ce_shadow_publish_v1(void *storage, uint64_t vm_gen, uint64_t chan
 int32_t  vgpu_ce_shadow_retire_v1(void *storage, uint64_t vm_gen, uint64_t chan_inc, uint64_t completed_seq, struct vgpu_ce_shadow_retire *out_summary);
 int32_t  vgpu_ce_shadow_reset_isolated_v1(void *storage, uint32_t hw_isolated);
 int32_t  vgpu_ce_shadow_stats_v1(const void *storage, struct vgpu_ce_shadow_stats *out_stats);
-int32_t  vgpu_ce_shadow_rebuild_gpe_v1(const void *storage, uint64_t res_id, uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t rel_off_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
 int32_t  vgpu_ce_shadow_rebuild_gpe_slot_v1(const void *storage, uint64_t res_id, uint32_t slot, uint32_t guest_gpe0, uint32_t guest_gpe1, uint32_t rel_off_dw, uint32_t host_dw, uint32_t *out_gpe0, uint32_t *out_gpe1);
-int32_t  vgpu_ce_shadow_build_comp_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t *out_written_dw);
 int32_t  vgpu_ce_shadow_build_comp_pb_slot_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint64_t submit_seq, uint32_t slot, uint32_t *out_written_dw);
 int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_dw, uint32_t restore_sem_lo, uint32_t restore_sem_hi, uint32_t restore_sem_pay_lo, uint32_t restore_sem_pay_hi, uint32_t *out_written_dw);
 
@@ -1522,14 +1454,6 @@ int32_t  vgpu_wpr_encode_libos_args_v3(
     uint64_t  gsp_args_pa,
     uint8_t  *out,
     size_t    out_cap
-);
-int32_t  vgpu_wpr_encode_system_info_ex(
-    const struct vgpu_system_info_params *params,
-    uint32_t                              pci_config_mirror_base,
-    uint64_t                              sys_timer_offset_ns,
-    uint8_t                              *out,
-    size_t                                out_cap,
-    size_t                               *out_len
 );
 int32_t  vgpu_wpr_encode_gb202_system_info(
     const struct vgpu_system_info_params     *params,

@@ -14,13 +14,11 @@ use vgpu_hw::ga102::{FWSEC_CMD_FRTS, FWSEC_CMD_SB, WprLayout, decode_hsfw_fuse_v
 use vgpu_hw::gb202::{
     GB202_GSP_SIG_SECTION, encode_gb202_wpr_meta, encode_gsp_fmc_boot_params, parse_fmc_elf,
 };
-use vgpu_hw::gtrace::GtraceRing;
 use vgpu_hw::rpc_codec::decode_record;
 use vgpu_hw::wpr::{
     BootloaderOffsets, Gb202SystemInfoExt, GspSystemInfoParams, WPR_META_SIZE, WprSysmemAddrs,
     encode_default_registry, encode_gb202_registry, encode_gb202_system_info, encode_gsp_args,
-    encode_gsp_fw_wpr_meta, encode_gsp_system_info, encode_gsp_system_info_ex, encode_libos_args,
-    encode_libos_args_v3,
+    encode_gsp_fw_wpr_meta, encode_gsp_system_info, encode_libos_args, encode_libos_args_v3,
 };
 
 use crate::{
@@ -999,66 +997,7 @@ pub unsafe extern "C" fn vgpu_boot_teardown_dma(
         unload_dma,
         unload_size,
         &ul_p,
-        Option::<&mut GtraceRing<1>>::None,
     ) {
-        Ok(()) => VGPU_OK,
-        Err(e) => map_hw_error(e),
-    }
-}
-
-/// Submits a framed host RPC on the GSP command queue using the boot FSM's
-/// monotonic `tx_seq` counter and rings the doorbell (`0x110c00`).
-///
-/// # Safety
-/// `ctx`, `mmio`, `clock`, `queue` must be valid; `payload` readable for `payload_len` bytes.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_boot_submit_rpc(
-    ctx: *mut VgpuHostBoot,
-    mmio: *const VgpuMmioOps,
-    clock: *const VgpuClockOps,
-    queue: *const VgpuQueueOps,
-    function: u32,
-    payload: *const u8,
-    payload_len: usize,
-) -> i32 {
-    if payload_len > 0 && payload.is_null() {
-        return VGPU_ERR_INVAL;
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
-    let fsm = match unsafe { fsm_mut(ctx) } {
-        Ok(f) => f,
-        Err(rc) => return rc,
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `CMmio::from_ptr` validates callbacks.
-    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
-        Ok(m) => m,
-        Err(rc) => return rc,
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `CClock::from_ptr` validates callbacks.
-    let c_clock = match unsafe { CClock::from_ptr(clock) } {
-        Ok(c) => c,
-        Err(rc) => return rc,
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `CQueue::from_ptr` validates callbacks.
-    let mut c_queue = match unsafe { CQueue::from_ptr(queue) } {
-        Ok(q) => q,
-        Err(rc) => return rc,
-    };
-    let slice = if payload_len == 0 {
-        &[]
-    } else {
-        #[allow(unsafe_code)]
-        // SAFETY: Checked non-null when `payload_len > 0`.
-        unsafe {
-            core::slice::from_raw_parts(payload, payload_len)
-        }
-    };
-    match fsm.submit_rpc(&mut c_mmio, &c_clock, &mut c_queue, function, slice) {
         Ok(()) => VGPU_OK,
         Err(e) => map_hw_error(e),
     }
@@ -1428,68 +1367,6 @@ pub unsafe extern "C" fn vgpu_gb202_encode_fmc_boot_params(
     }
 }
 
-/// Encodes the 928-byte `GspSystemInfo` (`fn 72`) payload with explicit
-/// `pci_config_mirror_base` (`0x88000` GA102 / `0x92000` GB202) and
-/// `sys_timer_offset_ns`.
-///
-/// # Safety
-/// `params` must be valid and aligned; `out` writable for `out_cap` bytes.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_wpr_encode_system_info_ex(
-    params: *const VgpuSystemInfoParams,
-    pci_config_mirror_base: u32,
-    sys_timer_offset_ns: u64,
-    out: *mut u8,
-    out_cap: usize,
-    out_len: *mut usize,
-) -> i32 {
-    if params.is_null() || !params.is_aligned() || out.is_null() || out_cap == 0 {
-        return VGPU_ERR_INVAL;
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: `params` verified non-null and aligned.
-    let p = unsafe { ptr::read(params) };
-    let rust_p = GspSystemInfoParams {
-        gpu_phys_addr: p.gpu_phys_addr,
-        gpu_phys_fb_addr: p.gpu_phys_fb_addr,
-        gpu_phys_inst_addr: p.gpu_phys_inst_addr,
-        nv_domain_bus_device_func: p.nv_domain_bus_device_func,
-        max_user_va: p.max_user_va,
-        pci_device_id: p.pci_device_id,
-        pci_sub_device_id: p.pci_sub_device_id,
-        pci_revision_id: p.pci_revision_id,
-        cl_pdb_properties: p.cl_pdb_properties,
-        b_gpu_behind_bridge: p.b_gpu_behind_bridge,
-        b_flr_supported: p.b_flr_supported,
-        chipset_l1ss_enable: p.chipset_l1ss_enable,
-        b_upstream_l0s_unsupported: p.b_upstream_l0s_unsupported,
-        b_upstream_l1_unsupported: p.b_upstream_l1_unsupported,
-        upstream_address_valid: p.upstream_address_valid,
-        fhb_bus_info: p.fhb_bus_info,
-        chipset_id_info: p.chipset_id_info,
-        b_is_primary: p.b_is_primary,
-        pcie_config_reg_link_cap: p.pcie_config_reg_link_cap,
-        host_page_size: p.host_page_size,
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: Caller guarantees writable slice.
-    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
-    match encode_gsp_system_info_ex(&rust_p, pci_config_mirror_base, sys_timer_offset_ns, dst) {
-        Ok(n) => {
-            if !out_len.is_null() && out_len.is_aligned() {
-                #[allow(unsafe_code)]
-                // SAFETY: `out_len` verified non-null and aligned.
-                unsafe {
-                    ptr::write(out_len, n);
-                }
-            }
-            VGPU_OK
-        }
-        Err(e) => map_hw_error(e),
-    }
-}
-
 /// **Stage 3d (GB202 Blackwell):** Boots GSP-FMC via FSP Chain-of-Trust EMEM channel 0.
 ///
 /// # Safety
@@ -1608,13 +1485,7 @@ pub unsafe extern "C" fn vgpu_boot_teardown_gb202(
     // SAFETY: Caller guarantees `rx_buf` writable for `rx_buf_len` bytes.
     let rx = unsafe { core::slice::from_raw_parts_mut(rx_buf, rx_buf_len) };
 
-    match fsm.teardown_gb202(
-        &mut c_mmio,
-        &mut c_clock,
-        &mut c_queue,
-        rx,
-        Option::<&mut GtraceRing<1>>::None,
-    ) {
+    match fsm.teardown_gb202(&mut c_mmio, &mut c_clock, &mut c_queue, rx) {
         Ok(()) => VGPU_OK,
         Err(e) => map_hw_error(e),
     }

@@ -53,14 +53,11 @@ pub const RPC_FN_GSP_RM_ALLOC: u32 = 103;
 pub const NV_ERR_GENERIC: u32 = 0x1f;
 pub const NV_ERR_NOT_SUPPORTED: u32 = 0x56;
 
-/// Legacy v1 channel `inst_base` snapshot capacity (128).
-pub const RPC_MAX_CHAN_INSTS_V1: usize = 128;
-
 /// Current v2 channel `inst_base` snapshot capacity (matches `VGPU_MDEV_MAX_CHANS = 256`
 /// so snapshots never truncate live channels).
 pub const RPC_MAX_CHAN_INSTS: usize = 256;
 
-/// Static per-mdev immutable context passed to [`mdev_handle_rpc_v1`].
+/// Static per-mdev immutable context passed to [`mdev_handle_rpc_v2`].
 #[derive(Debug, Clone, Copy)]
 pub struct RpcVmCfg {
     pub profile: SupportedProfile,
@@ -2361,20 +2358,6 @@ fn handle_unset_page_dir<O: RpcMedOps>(
         }
         ops.post_reply(RPC_FN_UNSET_PAGE_DIR, rpc_res, rpc_seq, rsp_slice);
     }
-}
-
-/// Legacy v1 Rust GSP-RM guest RPC mediator enforcing the 128-entry `inst_snap` contract.
-pub fn mdev_handle_rpc_v1<O: RpcMedOps>(
-    cfg: &RpcVmCfg,
-    ops: &mut O,
-    inst_snap: &mut [u64; RPC_MAX_CHAN_INSTS_V1],
-    fn_num: u32,
-    rpc_seq: u32,
-    req: &[u8],
-    tx: &mut [u8],
-    rsp: &mut [u8],
-) {
-    mdev_handle_rpc_slice(cfg, ops, inst_snap.as_mut_slice(), fn_num, rpc_seq, req, tx, rsp);
 }
 
 /// Current v2 Rust GSP-RM guest RPC mediator enforcing the full 256-entry `inst_snap` contract.

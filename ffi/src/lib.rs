@@ -15,16 +15,13 @@ use core::ptr;
 use vgpu_core::allowlist::{
     Action, EffectiveDecision, PolicyMode, decide_alloc_class, decide_rm_control, decide_rpc_fn,
 };
-use vgpu_core::ce_guard::{
-    CeGuard, CeHit, CeMode, CeVerdict, plan_phys_ce_pitched_copy, plan_phys_ce_vid_copy,
-};
+use vgpu_core::ce_guard::{CeGuard, CeHit, CeMode, CeVerdict, plan_phys_ce_vid_copy};
 use vgpu_core::kind::sanitize_kind;
 use vgpu_core::leaf::{VolPolicy, build_vid_leaf, vid_leaf_in_slice};
 use vgpu_core::range::{page_span_count, range_ok};
 use vgpu_core::types::{VramSlice, slice_ok, window_in_host_va_hole};
 
 use vgpu_hw::ga102::{WprLayout, compute_wpr_layout};
-use vgpu_hw::gtrace::GtraceRing;
 use vgpu_hw::host_boot::{HostBootFsm, HostBootState, InitDoneCtx};
 use vgpu_hw::traits::{Clock, GspQueue, HwError, Mmio};
 
@@ -933,62 +930,6 @@ pub unsafe extern "C" fn vgpu_phys_ce_plan(
     VGPU_OK
 }
 
-/// Validates and relocates a 2D pitched guest physical-mode CE VID->VID DMA
-/// transfer (`line_cnt` lines of `line_len` bytes with strides `src_pitch` /
-/// `dst_pitch`) against `[slice_base, slice_base + slice_size)` (SPEC I4).
-///
-/// Rejects `line_len == 0`, `line_cnt == 0`, invalid slices, arithmetic
-/// overflow in `(line_cnt - 1) * pitch + line_len`, or any line extending past
-/// the slice. On any refusal, zeroes `*out_plan` (`host_src = 0, host_dst = 0`)
-/// so no authorization is produced on failure.
-///
-/// # Safety
-/// If `out_plan` is non-null, it must be valid for aligned writes of `VgpuPhysCePlan`.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "C" fn vgpu_ce_check_dma(
-    slice_base: u64,
-    slice_size: u64,
-    guest_src: u64,
-    guest_dst: u64,
-    line_len: u64,
-    line_cnt: u64,
-    src_pitch: u64,
-    dst_pitch: u64,
-    out_plan: *mut VgpuPhysCePlan,
-) -> i32 {
-    if out_plan.is_null() || !out_plan.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let sl = VramSlice {
-        base: slice_base,
-        size: slice_size,
-    };
-    let Some((host_src, host_dst)) = plan_phys_ce_pitched_copy(
-        sl, guest_src, guest_dst, line_len, line_cnt, src_pitch, dst_pitch,
-    ) else {
-        #[allow(unsafe_code)]
-        // SAFETY: `out_plan` was checked non-null and aligned above.
-        unsafe {
-            ptr::write(
-                out_plan,
-                VgpuPhysCePlan {
-                    host_src: 0,
-                    host_dst: 0,
-                },
-            );
-        }
-        return VGPU_ERR_DENIED;
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `out_plan` was checked non-null and aligned above.
-    unsafe {
-        ptr::write(out_plan, VgpuPhysCePlan { host_src, host_dst });
-    }
-    VGPU_OK
-}
-
 /// Evaluates the deny-by-default guest RPC / RM_ALLOC / RM_CONTROL allow-list
 /// under `mode` (`VGPU_POLICY_*`) and `kind` (`VGPU_ALLOW_KIND_*`) (SPEC I6).
 ///
@@ -1307,7 +1248,6 @@ pub unsafe extern "C" fn vgpu_boot_preboot_rpcs(
         &mut c_queue,
         sys_slice,
         reg_slice,
-        Option::<&mut GtraceRing<1>>::None,
     ) {
         Ok(()) => VGPU_OK,
         Err(err) => map_hw_error(err),
@@ -1430,7 +1370,6 @@ pub unsafe extern "C" fn vgpu_boot_wait_init_done(
             app_version,
             libos_args_dma,
         },
-        Option::<&mut GtraceRing<1>>::None,
     ) {
         Ok(()) => VGPU_OK,
         Err(err) => map_hw_error(err),
@@ -1475,12 +1414,7 @@ pub unsafe extern "C" fn vgpu_boot_teardown(
         Ok(q) => q,
         Err(rc) => return rc,
     };
-    match fsm.teardown(
-        &mut c_mmio,
-        &mut c_clock,
-        &mut c_queue,
-        Option::<&mut GtraceRing<1>>::None,
-    ) {
+    match fsm.teardown(&mut c_mmio, &mut c_clock, &mut c_queue) {
         Ok(()) => VGPU_OK,
         Err(err) => map_hw_error(err),
     }

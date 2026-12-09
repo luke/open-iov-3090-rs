@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-dkms:
+    name: Build Rust staticlib & publish DKMS pre-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain (tests & clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run workspace tests
+        run: cargo test --locked
+
+      - name: Run Clippy (all targets, deny warnings)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Validate shell scripts syntax
+        run: bash -n scripts/*.sh
+
+      - name: Install nightly Rust toolchain (no_std staticlib)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+          components: rust-src
+
+      - name: Run panic-never TCB_SYMS link gate & negative controls
+        run: make -C kmod rust-obj-check
+
+      - name: Build prebuilt Rust kernel object (vgpu_rs_rust.o_shipped)
+        run: make -C kmod rust-obj
+
+      - name: Package DKMS source bundle & checksums
+        id: pkg
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          PKG_DIR="vgpu_rs-${VER}"
+          OUT_DIR="dist"
+
+          rm -rf "${OUT_DIR}" "${PKG_DIR}"
+          mkdir -p "${OUT_DIR}" "${PKG_DIR}/include" "${PKG_DIR}/scripts"
+
+          sed -E "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${VER}\"/" kmod/dkms.conf > "${PKG_DIR}/dkms.conf"
+          cp kmod/Kbuild "${PKG_DIR}/"
+          cp \
+            kmod/vgpu_rs_kmod.c \
+            kmod/mdev_vfio.c \
+            kmod/mdev_mmu.c \
+            kmod/mdev_ce.c \
+            kmod/mdev_rpc.c \
+            kmod/mdev_bar.c \
+            kmod/vgpu_rs_ce_shadow.c \
+            kmod/vgpu_rs_kmod.h \
+            kmod/vgpu_rs_mdev_internal.h \
+            kmod/vgpu_rs_ce_shadow.h \
+            kmod/vgpu_rs_fault_test.h \
+            kmod/vgpu_rs_rust.o_shipped \
+            "${PKG_DIR}/"
+          cp include/vgpu_rs.h "${PKG_DIR}/vgpu_rs.h"
+          cp include/vgpu_rs.h "${PKG_DIR}/include/vgpu_rs.h"
+          cp scripts/vgpu-rs-ctl.sh "${PKG_DIR}/scripts/vgpu-rs-ctl.sh"
+          chmod +x "${PKG_DIR}/scripts/vgpu-rs-ctl.sh"
+          cp LICENSE README.md "${PKG_DIR}/"
+
+          # Verify no fault-injection C source snuck into the production DKMS tarball
+          test ! -e "${PKG_DIR}/vgpu_rs_fault_hooks.c"
+
+          TARBALL="${OUT_DIR}/vgpu_rs-${VER}-dkms.tar.gz"
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_DIR}"
+          cp kmod/vgpu_rs_rust.o_shipped "${OUT_DIR}/vgpu_rs_rust-${VER}.o_shipped"
+
+          (
+            cd "${OUT_DIR}"
+            sha256sum "vgpu_rs-${VER}-dkms.tar.gz" "vgpu_rs_rust-${VER}.o_shipped" > SHA256SUMS
+          )
+          cat "${OUT_DIR}/SHA256SUMS"
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "ver=${VER}" >> "${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pkg.outputs.tag }}"
+          VER="${{ steps.pkg.outputs.ver }}"
+
+          PRERELEASE_FLAG=""
+          if [[ "${TAG}" == *-* || "${TAG}" == v0.* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          cat > /tmp/release_notes.md <<EOF
+          > **Experimental Pre-release** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
+
+          ### Highlights
+          - **Supported GPUs (firmware \`570.144\`):** NVIDIA GeForce RTX 3090 (**GA102**, 24 GiB) and GeForce RTX 5090 (**GB202**, 32 GiB), both with native 8 GiB PF ReBAR EPT BAR1.
+          - **Supported Guests:** Unmodified Linux NVIDIA \`570.144\` and Windows Server 2022 \`572.83\` WDDM (concurrent dual-OS supported on both GA102 and GB202).
+          - **Host Requirements:** Linux \`x86_64\` kernel \`>= 6.13\` with \`vfio-mdev\` headers and DKMS (no nightly Rust toolchain needed when installing the DKMS tarball).
+
+          ### Quick DKMS Install (No Nightly Rust Required)
+          \`\`\`bash
+          curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/vgpu_rs-${VER}-dkms.tar.gz"
+          curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/SHA256SUMS"
+          sha256sum -c --ignore-missing SHA256SUMS
+
+          sudo tar -xzf "vgpu_rs-${VER}-dkms.tar.gz" -C /usr/src/
+          sudo dkms add -m vgpu_rs -v "${VER}"
+          sudo dkms build -m vgpu_rs -v "${VER}"
+          sudo dkms install -m vgpu_rs -v "${VER}"
+          \`\`\`
+
+          *(Hosts with UEFI Secure Boot enabled must enroll a MOK key for DKMS signing or disable Secure Boot before loading \`vgpu_rs.ko\`.)*
+          EOF
+
+          gh release create "${TAG}" \
+            dist/vgpu_rs-${VER}-dkms.tar.gz \
+            dist/vgpu_rs_rust-${VER}.o_shipped \
+            dist/SHA256SUMS \
+            --title "open-iov-3090-rs ${TAG}" \
+            --notes-file /tmp/release_notes.md \
+            --generate-notes \
+            ${PRERELEASE_FLAG}

@@ -135,7 +135,7 @@ jobs:
             dist/vgpu_rs-${VER}-dkms.tar.gz \
             dist/vgpu_rs_rust-${VER}.o_shipped \
             dist/SHA256SUMS \
-            --title "open-iov-3090-rs ${TAG}" \
+            --title "open-iov-rs ${TAG}" \
             --notes-file /tmp/release_notes.md \
             --generate-notes \
             ${PRERELEASE_FLAG}

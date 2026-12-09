@@ -1,6 +1,6 @@
 # Windows Guest vGPU Bringup — Verified Live Results (`feat/windows-guest`)
 
-Full production bringup of **Windows Server 2022 Evaluation (Desktop Experience)** running the **unmodified NVIDIA Game Ready / WDDM `572.83` (`nvlddmkm.sys`)** driver concurrently alongside **Ubuntu 24.04 Linux (`nvidia-open 570.144`)** on a single **NVIDIA GeForce RTX 3090 (GA102, firmware `570.144`)** via `open-iov-3090-rs` (`vgpu_rs.ko`).
+Full production bringup of **Windows Server 2022 Evaluation (Desktop Experience)** running the **unmodified NVIDIA Game Ready / WDDM `572.83` (`nvlddmkm.sys`)** driver concurrently alongside **Ubuntu 24.04 Linux (`nvidia-open 570.144`)** on a single **NVIDIA GeForce RTX 3090 (GA102, firmware `570.144`)** via `open-iov-rs` (`vgpu_rs.ko`).
 
 ---
 

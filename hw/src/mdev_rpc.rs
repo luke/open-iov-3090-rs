@@ -129,6 +129,7 @@ pub struct ChanAllocCommit {
     pub userd_is_sys: bool,
     pub is_shadowed: bool,
     pub shadow_hdl: u64,
+    pub host_inst_dma: u64,
 }
 
 /// VAS reserved PDE level descriptor (`0x90f10106`).
@@ -260,6 +261,13 @@ pub trait RpcMedOps {
     /// so committed TSG allocations are never silently dropped on table exhaustion.
     fn alloc_tsg_has_slot(&mut self) -> bool {
         true
+    }
+
+    /// Allocate a host-owned DMA copy of a `0FB` guest channel instance block
+    /// (with PDB `+0x200..+0x208` zeroed) so the guest cannot forge hardware PDBs
+    /// in guest sysmem.
+    fn alloc_host_inst(&mut self, _gpa: u64, _sz: u64) -> Option<u64> {
+        None
     }
 
     /// Commit newly allocated channel, enforce Astra C1 `inst_base` protection,
@@ -504,15 +512,21 @@ fn handle_static_info<O: RpcMedOps>(
     req: &[u8],
     rsp: &mut [u8],
 ) {
+    let is_r580_zero_fb = cfg.profile == SupportedProfile::Gb10DgxSpark;
+    let min_len = if is_r580_zero_fb {
+        crate::rm_client::GSP_STATIC_INFO_R580_SIZE
+    } else {
+        STATIC_INFO_MIN_LEN
+    };
     let rsp_len = if let Some(len) = ops.copy_static_info_snapshot(rsp) {
-        if len >= STATIC_INFO_MIN_LEN && len <= rsp.len() {
+        if len >= min_len && len <= rsp.len() {
             len
         } else {
             let Some((res, len2)) = ops.host_raw_rpc(RPC_FN_GET_GSP_STATIC_INFO, req, rsp) else {
                 ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
                 return;
             };
-            if res != 0 || len2 < STATIC_INFO_MIN_LEN || len2 > rsp.len() {
+            if res != 0 || len2 < min_len || len2 > rsp.len() {
                 let err = if res != 0 { res } else { NV_ERR_GENERIC };
                 let slice = rsp.get(..len2.min(rsp.len())).unwrap_or(&[]);
                 ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, slice);
@@ -525,7 +539,7 @@ fn handle_static_info<O: RpcMedOps>(
             ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
             return;
         };
-        if res != 0 || len2 < STATIC_INFO_MIN_LEN || len2 > rsp.len() {
+        if res != 0 || len2 < min_len || len2 > rsp.len() {
             let err = if res != 0 { res } else { NV_ERR_GENERIC };
             let slice = rsp.get(..len2.min(rsp.len())).unwrap_or(&[]);
             ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, slice);
@@ -538,7 +552,7 @@ fn handle_static_info<O: RpcMedOps>(
         ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
         return;
     };
-    if !patch_gsp_static_info(rsp_slice, cfg.slice.size) {
+    if !is_r580_zero_fb && !patch_gsp_static_info(rsp_slice, cfg.slice.size) {
         ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
         return;
     }
@@ -708,6 +722,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
     let mut saved_userd_off0: u64 = 0;
     let mut patched_cflags = false;
     let mut shadow_hdl: u64 = 0;
+    let mut host_inst_dma: u64 = 0;
     let mut saved_descs = [[0u8; 24]; 6];
 
     if kind == AllocClassKind::Root && tx_slice.len() >= 32 {
@@ -936,6 +951,16 @@ fn handle_rm_alloc<O: RpcMedOps>(
                     }
                 }
 
+                let saved_inst_base = saved_descs
+                    .first()
+                    .and_then(|d| rd_u64(d, 0))
+                    .unwrap_or(0);
+                let saved_inst_sz = saved_descs
+                    .first()
+                    .and_then(|d| rd_u64(d, 8))
+                    .unwrap_or(0);
+                let is_zero_fb = cfg.profile == SupportedProfile::Gb10DgxSpark;
+
                 k = 0;
                 while k < 6 {
                     let Some(&rel) = CHAN_DESC_OFFS.get(k) else {
@@ -1003,6 +1028,38 @@ fn handle_rm_alloc<O: RpcMedOps>(
                             ops.alloc_chan_abort_shadow(shadow_hdl, true);
                             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                             return;
+                        }
+                    } else if is_zero_fb && shadow_hdl == 0 && (k == 0 || k == 2) {
+                        // On 0FB unified-sysmem GPUs, channel instanceMem/ramfcMem live in guest
+                        // RAM; always back them with a host-owned coherent DMA copy so the guest
+                        // can NEVER tamper with inst+0x200 (hardware PDB) after mirroring!
+                        let orig_base = rd_u64(dp, 0).unwrap_or(0);
+                        let orig_sz = rd_u64(dp, 8).unwrap_or(0);
+                        let orig_ap = rd_u32(dp, 16).unwrap_or(0);
+                        if orig_base == 0 && orig_sz == 0 {
+                            // Empty descriptor allowed (e.g. optional ramfcMem).
+                        } else if orig_ap != 1 || orig_base == 0 || orig_sz == 0 || orig_sz > 0x10_0000 {
+                            post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                            return;
+                        } else if k == 2
+                            && host_inst_dma != 0
+                            && orig_base == saved_inst_base
+                            && orig_sz <= saved_inst_sz
+                        {
+                            let _ = wr_u64(dp, 0, host_inst_dma);
+                            let _ = wr_u32(dp, 16, 1);
+                            let _ = wr_u32(dp, 20, 0);
+                        } else {
+                            let Some(hdma) = ops.alloc_host_inst(orig_base, orig_sz) else {
+                                post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                                return;
+                            };
+                            if k == 0 {
+                                host_inst_dma = hdma;
+                            }
+                            let _ = wr_u64(dp, 0, hdma);
+                            let _ = wr_u32(dp, 16, 1);
+                            let _ = wr_u32(dp, 20, 0);
                         }
                     } else if !translate_mem_desc(cfg, ops, dp) {
                         if shadow_hdl != 0 {
@@ -1227,6 +1284,7 @@ fn handle_rm_alloc<O: RpcMedOps>(
                         userd_is_sys: saved_descs.get(1).and_then(|d| rd_u32(d, 16)) == Some(1),
                         is_shadowed: shadow_hdl != 0,
                         shadow_hdl,
+                        host_inst_dma,
                     };
                     ops.alloc_chan_commit(&info);
                 }

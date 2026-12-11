@@ -55,7 +55,7 @@ SYMS := \
 	vgpu_tokenmap_purge_owner \
 	vgpu_rm_raw_rpc vgpu_rpc_encode_reply \
 	vgpu_release_storage_size \
-	vgpu_release_init vgpu_release_step \
+	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
 	vgpu_release_can_restart_same_owner vgpu_release_state \
 	vgpu_chan_submit_begin_prepare \
@@ -113,7 +113,7 @@ TCB_SYMS := \
 	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
 	vgpu_release_storage_size \
-	vgpu_release_init vgpu_release_step \
+	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
 	vgpu_release_can_restart_same_owner vgpu_release_state \
 	vgpu_chan_submit_begin_prepare \

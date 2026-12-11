@@ -1207,6 +1207,7 @@ fn ffi_inst_cnt_cap_256_and_bar1_v3_ept_abi() {
             is_shadowed_chan: None,
             lookup_tsg_eng_type: None,
             alloc_tsg_has_slot: None,
+            alloc_host_inst: None,
         };
         let mut rpc_insts_buf = [0u64; 256];
         let mut tx = [0u8; 64];

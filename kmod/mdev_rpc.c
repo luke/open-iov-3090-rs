@@ -851,8 +851,9 @@ static int32_t mdev_rpc_static_snap_cb(void *vctx, uint8_t *rsp, size_t rsp_cap,
 {
 	struct vgpu_rs_mdev *m = vctx;
 	struct vgpu_rs_dev *d = m->parent;
+	size_t min_len = mdev_is_zero_fb(m) ? 1792u : 1656u;
 
-	if (!d->static_info_raw || d->static_info_raw_len < 1656u ||
+	if (!d->static_info_raw || d->static_info_raw_len < min_len ||
 	    d->static_info_raw_len > rsp_cap)
 		return -ENOENT;
 	memcpy(rsp, d->static_info_raw, d->static_info_raw_len);
@@ -889,6 +890,17 @@ static int32_t mdev_rpc_pin_contig_cb(void *vctx, uint64_t gpa, uint64_t sz, uin
 	u64 hdma = 0;
 
 	if (mdev_pin_contig_or_dma(m, gpa, sz, "rpc", true, &hdma))
+		return -EIO;
+	*out_hdma = hdma;
+	return 0;
+}
+
+static int32_t mdev_rpc_alloc_host_inst_cb(void *vctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma)
+{
+	struct vgpu_rs_mdev *m = vctx;
+	u64 hdma = 0;
+
+	if (mdev_alloc_host_inst(m, gpa, sz, &hdma))
 		return -EIO;
 	*out_hdma = hdma;
 	return 0;
@@ -1280,6 +1292,13 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			alloc_ovf = m->rpc_alloc_pin_ovf;
 			mutex_unlock(&m->pin_lock);
 
+			void *host_inst_cpu = NULL;
+			size_t host_inst_sz = 0;
+
+			if (info->host_inst_dma)
+				host_inst_cpu = mdev_find_contig_cpu_by_dma(m, info->host_inst_dma,
+									    &host_inst_sz);
+
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			prev_submit = ch->submit;
 			memset(ch, 0, sizeof(*ch));
@@ -1288,6 +1307,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->is_phys_ce = (info->is_shadowed != 0u);
 			ch->is_shadowed = (info->is_shadowed != 0u);
 			ch->shadow = (struct vgpu_ce_shadow_chan *)(uintptr_t)info->shadow_hdl;
+			ch->hw_inst_cpu = host_inst_cpu;
+			ch->hw_inst_dma = (dma_addr_t)info->host_inst_dma;
+			ch->hw_inst_sz = host_inst_sz;
 			if (ch->shadow) {
 				ch->shadow->owner_vm_gen = m->generation;
 				ch->shadow->owner_root = info->hc;
@@ -2381,6 +2403,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		.is_shadowed_chan = mdev_rpc_is_shadowed_chan_cb,
 		.lookup_tsg_eng_type = mdev_rpc_lookup_tsg_eng_type_cb,
 		.alloc_tsg_has_slot = mdev_rpc_alloc_tsg_has_slot_cb,
+		.alloc_host_inst = mdev_rpc_alloc_host_inst_cb,
 	};
 
 	atomic_set(&m->pt_vram_dirty, 1);

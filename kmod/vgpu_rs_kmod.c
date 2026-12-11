@@ -1539,7 +1539,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 		u8 *zreq = kvzalloc(4096, GFP_KERNEL);
 
 		if (zreq) {
-			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, 1656u, &rres,
+			size_t sci_req_len = (d->chip.profile_id == VGPU_PROFILE_GB10_DGX_SPARK) ? 1792u : 1656u;
+
+			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, sci_req_len, &rres,
 						 d->static_info_raw, VGPU_RX_BUF_SIZE - 0x100u,
 						 &rlen) == VGPU_OK && rres == 0) {
 				d->static_info_raw_len = rlen;
@@ -1581,6 +1583,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 		memset(d->rusd_va, 0, 4096);
 		pr_info("vgpu_rs: M4 GB20B 0FB host GSP-RM + Verus HandleMap/TokenMap READY on %s\n",
 			pci_name(d->pdev));
+		rc = vgpu_rs_mdev_init(d);
+		if (rc)
+			return rc;
 		return 0;
 	}
 

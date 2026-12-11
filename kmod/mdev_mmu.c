@@ -1006,6 +1006,19 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				}
 			}
 		}
+		if (!pdb_lo && !pdb_hi && ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
+			/* On 0FB channels, GSP-RM writes the mirrored PDB into our host-owned
+			 * hw_inst_cpu+0x200 during ALLOC/SET_PAGE_DIRECTORY. Recover it cleanly! */
+			u32 hlo = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x200u);
+			u32 hhi = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x204u);
+			u64 hpa = ((u64)hhi << 32) | (u64)(hlo & ~0xfffu);
+			if (hpa && (hlo & 3u) >= 2u) {
+				pdb_lo = hlo;
+				pdb_hi = hhi;
+				put_unaligned_le32(pdb_lo, snap_pdb + 0);
+				put_unaligned_le32(pdb_hi, snap_pdb + 4);
+			}
+		}
 		if (!pdb_lo && !pdb_hi)
 			return 0;
 		spin_lock_irqsave(&m->pdb_lock, pflags);
@@ -1131,6 +1144,34 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					mres.vid_cnt, mres.sys_cnt);
 			return 0;
 		}
+		if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
+			u32 cur_pdb[2];
+			memcpy(cur_pdb, (const u8 *)ch->hw_inst_cpu + 0x200u, 8u);
+			if (!need_install && (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
+				pr_warn("vgpu_rs[vm%u]: 0FB hw_inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
+					m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
+				need_install = true;
+			}
+			if (need_install) {
+				memcpy((u8 *)ch->hw_inst_cpu + 0x200u, new_pdb, 8u);
+				dma_wmb();
+				ch->mirror_pd3_dma = mres.pd3_dma;
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
+					ch->mirror_installed = true;
+				else
+					atomic_set(&m->pt_vram_dirty, 1);
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				m->pt_any_changed = true;
+			}
+			mutex_unlock(&m->pt_lock);
+			if (need_install)
+				pr_info("vgpu_rs[vm%u]: mirrored 0FB VAS ho=0x%x hw_inst=0x%llx g_pdb=0x%llx(%s) -> h_pd4=0x%llx (sys=%u)\n",
+					m->vm_id, ch->ho, (u64)ch->hw_inst_dma, pdb_pa,
+					pdb_sys ? "SYS" : "VID", install_pd3_dma,
+					mres.sys_cnt);
+			return 0;
+		}
 		if (!ch->inst_is_sys &&
 		    mdev_fbheap_in_slice(d, &m->slice, m->slice.base + ch->inst_base + 0x200u, 8)) {
 			if (need_install) {
@@ -1215,7 +1256,7 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 			     m->ce_reconcile_pending == 0u &&
 			     ch->submit.mirror_epoch < m->mirror_epoch) ||
 			    (ch->inst_base && !ch->mirror_installed &&
-			     (ch->guest_pdb_valid || ch->is_phys_ce)))) {
+			     (ch->guest_pdb_valid || ch->is_phys_ce || ch->hw_inst_cpu != NULL)))) {
 				need_walk = true;
 				break;
 			}
@@ -1676,6 +1717,8 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		}
 		return vfio_dma_rw(&m->vdev, pa, buf, len, write);
 	}
+	if (mdev_is_zero_fb(m))
+		return -EINVAL;
 	if (!vgpu_range_ok(pa, (u64)len, m->slice.size) ||
 	    !mdev_fbheap_in_slice(d, &m->slice, m->slice.base + pa, len))
 		return -ERANGE;

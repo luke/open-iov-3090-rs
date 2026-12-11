@@ -83,11 +83,14 @@
 #define VGPU_FBHEAP_MAX_SLICES          16u
 #define VGPU_MDEV_CFG_SIZE         4096u
 #define VGPU_MDEV_MAX_IRQS         32u
+#define VGPU_MDEV_MAX_IRQS_GB20B   9u
 
 #define VGPU_MDEV_MSIX_TBL_OFF     0x002000u
 #define VGPU_MDEV_MSIX_TBL_SIZE    (VGPU_MDEV_MAX_IRQS * 16u)
 #define VGPU_MDEV_MSIX_PBA_OFF     0x003000u
 #define VGPU_MDEV_MSIX_PBA_SIZE    8u
+#define VGPU_MDEV_MSIX_TBL_OFF_GB20B 0x00b90000u
+#define VGPU_MDEV_MSIX_PBA_OFF_GB20B 0x00ba0000u
 #define VGPU_MDEV_PCFG_OFF         0x088000u
 #define VGPU_MDEV_PCFG_OFF_GB202   0x092000u
 #define VGPU_MDEV_PCFG_SIZE        0x001000u
@@ -419,6 +422,9 @@ struct vgpu_rs_mdev {
 		bool is_shadowed;
 		bool shadow_sem_restore_pending; /* emit 5-dw sticky host_sem prefix on next shadow batch (Astra PR4 R5 #1) */
 		struct vgpu_ce_shadow_chan *shadow;
+		void *hw_inst_cpu;     /* 0FB host-owned coherent instance block copy (never guest-mapped) */
+		dma_addr_t hw_inst_dma;
+		size_t hw_inst_sz;
 		struct vgpu_chan_submit_state submit;
 		struct {
 			u64 lo;
@@ -651,6 +657,8 @@ int mdev_pin_gpa(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma);
 int mdev_pin_gpa_alloc(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma);
 int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 				  const char *tag, bool record_alloc, u64 *out_dma);
+int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
+void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
 
@@ -856,9 +864,38 @@ static inline bool mdev_bar1_slot_info(const struct vgpu_rs_dev *d, u32 slot,
 				 d->bar1_vram_pt_pool, out) == VGPU_OK;
 }
 
+static inline bool dev_is_zero_fb(const struct vgpu_rs_dev *d)
+{
+	return d && d->chip_detected && d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB;
+}
+
+static inline bool mdev_is_zero_fb(const struct vgpu_rs_mdev *m)
+{
+	return m && dev_is_zero_fb(m->parent);
+}
+
+static inline u32 mdev_max_irqs(const struct vgpu_rs_mdev *m)
+{
+	return mdev_is_zero_fb(m) ? VGPU_MDEV_MAX_IRQS_GB20B : VGPU_MDEV_MAX_IRQS;
+}
+
+static inline int32_t mdev_release_init_vm(struct vgpu_rs_mdev *m)
+{
+	if (!m || !m->rel_fsm)
+		return VGPU_ERR_INVAL;
+	if (mdev_is_zero_fb(m))
+		return vgpu_release_init_zero_fb(m->rel_fsm, m->vm_id, m->generation);
+	return vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
+				 m->slice.base, m->slice.size);
+}
+
 static inline bool mdev_slice_lease_valid(struct vgpu_rs_mdev *m)
 {
-	if (!m || !m->parent || !m->slice.size)
+	if (!m || !m->parent)
+		return false;
+	if (mdev_is_zero_fb(m))
+		return true;
+	if (!m->slice.size)
 		return false;
 	return mdev_fbheap_in_slice(m->parent, &m->slice, m->slice.base, m->slice.size);
 }

@@ -280,8 +280,9 @@ elf-audit:
 		objdump -d vgpu_rs_rust.o_shipped > "$$tmp/dis.s"; \
 		if awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ { \
 				sub(/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); \
-				sub(/<.*>/, ""); sub(/\/\/.*/, ""); print \
-			}' "$$tmp/dis.s" | grep -Eq '\b([xw]18|[bhsdqvz][0-9]+|p[0-9]+|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b'; then \
+				sub(/[0-9a-f]+[[:space:]]+<[^>]*>/, ""); \
+				sub(/<[^>]*>/, ""); sub(/\/\/.*/, ""); print \
+			}' "$$tmp/dis.s" | grep -Eq '\b([xw]18|[bhsdqvz]([0-9]|[12][0-9]|3[01])|p([0-9]|1[0-5])|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b'; then \
 			echo "ELF AUDIT FAIL: forbidden ARM64 x18 (SCS) or FP/SIMD instruction found in vgpu_rs_rust.o_shipped!" >&2; \
 			exit 1; \
 		fi; \

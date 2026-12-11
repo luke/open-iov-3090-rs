@@ -1509,7 +1509,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 	for (attempt = 0; attempt < 4u; attempt++) {
 		u32 pdb[2] = { 0, 0 };
 		u64 inst_base, pdb_pa, pd3e = 0;
-		bool inst_is_sys, guest_pdb_valid, pdb_sys;
+		bool inst_is_sys, guest_pdb_valid, pdb_sys, pdb_unset;
 		bool pd3_cached = false;
 		u32 target, idx, gen, snap_pdb_epoch;
 		unsigned long pflags;
@@ -1523,6 +1523,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		inst_base = ch->inst_base;
 		inst_is_sys = ch->inst_is_sys;
 		guest_pdb_valid = ch->guest_pdb_valid;
+		pdb_unset = ch->pdb_unset;
 		snap_pdb_epoch = ch->pdb_epoch;
 		if (guest_pdb_valid) {
 			pdb[0] = get_unaligned_le32(ch->guest_pdb + 0);
@@ -1535,7 +1536,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		}
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 
-		if (!inst_base)
+		if (!inst_base || pdb_unset)
 			return -ENOENT;
 		if (!guest_pdb_valid) {
 			int rrc = mdev_guest_mem_rw(m, inst_base + 0x200u, inst_is_sys, pdb, 8, false);
@@ -1628,18 +1629,29 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 {
 	u64 va_limit = mdev_is_v3(m) ? (1ULL << 57) : (1ULL << 49);
 	u32 pdb[2] = { 0, 0 };
-	u64 pdb_pa;
-	bool pdb_sys;
+	u64 inst_base, pdb_pa;
+	bool inst_is_sys, guest_pdb_valid, pdb_unset, pdb_sys;
+	unsigned long pflags;
 	u32 target, i;
 	struct vgpu_walk_result wres;
 
-	if (!ch || !ch->inst_base || va >= va_limit)
+	if (!ch || va >= va_limit)
 		return;
-	if (ch->guest_pdb_valid) {
+	spin_lock_irqsave(&m->pdb_lock, pflags);
+	inst_base = ch->inst_base;
+	inst_is_sys = ch->inst_is_sys;
+	guest_pdb_valid = ch->guest_pdb_valid;
+	pdb_unset = ch->pdb_unset;
+	if (guest_pdb_valid) {
 		pdb[0] = get_unaligned_le32(ch->guest_pdb + 0);
 		pdb[1] = get_unaligned_le32(ch->guest_pdb + 4);
-	} else {
-		if (mdev_guest_mem_rw(m, ch->inst_base + 0x200u, ch->inst_is_sys, pdb, 8, false))
+	}
+	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+
+	if (!inst_base || pdb_unset)
+		return;
+	if (!guest_pdb_valid) {
+		if (mdev_guest_mem_rw(m, inst_base + 0x200u, inst_is_sys, pdb, 8, false))
 			return;
 	}
 	target = pdb[0] & 3u;

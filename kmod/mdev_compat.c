@@ -387,7 +387,9 @@ int mdev_register_parent(struct mdev_parent *parent, struct device *dev,
 	if (!parent || !dev || !mdev_driver)
 		return -EINVAL;
 
-	parent->dev = dev;
+	/* Keep parent->dev = NULL until every type and its devices dir is registered
+	 * so create_store() fails closed during partial registration / unwind. */
+	parent->dev = NULL;
 	parent->mdev_driver = mdev_driver;
 	parent->types = types;
 	parent->nr_types = nr_types;
@@ -424,6 +426,9 @@ int mdev_register_parent(struct mdev_parent *parent, struct device *dev,
 		}
 	}
 
+	down_write(&parent->unreg_sem);
+	parent->dev = dev;
+	up_write(&parent->unreg_sem);
 	return 0;
 
 err_unwind:

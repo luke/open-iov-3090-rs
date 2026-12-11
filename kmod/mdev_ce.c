@@ -763,17 +763,27 @@ void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 l
 	u32 k;
 
 	lockdep_assert_held(&m->pin_lock);
-	if (!m || !m->rpc_alloc_inflight || !len || m->rpc_alloc_pin_ovf)
+	if (!m || !m->rpc_alloc_inflight || !len)
 		return;
 	if (gpa + len < gpa) {
 		m->rpc_alloc_pin_ovf = true;
+		m->rpc_alloc_min_gpa = 0ULL;
+		m->rpc_alloc_max_gpa = U64_MAX;
 		return;
 	}
 	hi = PAGE_ALIGN(gpa + len);
 	if (hi <= lo) {
 		m->rpc_alloc_pin_ovf = true;
+		m->rpc_alloc_min_gpa = 0ULL;
+		m->rpc_alloc_max_gpa = U64_MAX;
 		return;
 	}
+	if (lo < m->rpc_alloc_min_gpa)
+		m->rpc_alloc_min_gpa = lo;
+	if (hi > m->rpc_alloc_max_gpa)
+		m->rpc_alloc_max_gpa = hi;
+	if (m->rpc_alloc_pin_ovf)
+		return;
 	for (k = 0; k < m->rpc_alloc_pin_cnt; k++) {
 		if (lo <= m->rpc_alloc_pin_hi[k] && hi >= m->rpc_alloc_pin_lo[k]) {
 			if (lo < m->rpc_alloc_pin_lo[k])

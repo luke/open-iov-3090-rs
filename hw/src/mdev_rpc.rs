@@ -528,8 +528,7 @@ fn handle_static_info<O: RpcMedOps>(
             };
             if res != 0 || len2 < min_len || len2 > rsp.len() {
                 let err = if res != 0 { res } else { NV_ERR_GENERIC };
-                let slice = rsp.get(..len2.min(rsp.len())).unwrap_or(&[]);
-                ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, slice);
+                ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, &[]);
                 return;
             }
             len2
@@ -541,8 +540,7 @@ fn handle_static_info<O: RpcMedOps>(
         };
         if res != 0 || len2 < min_len || len2 > rsp.len() {
             let err = if res != 0 { res } else { NV_ERR_GENERIC };
-            let slice = rsp.get(..len2.min(rsp.len())).unwrap_or(&[]);
-            ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, slice);
+            ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, err, rpc_seq, &[]);
             return;
         }
         len2
@@ -575,14 +573,24 @@ fn handle_alloc_memory<O: RpcMedOps>(
     tx: &mut [u8],
     rsp: &mut [u8],
 ) {
-    let (Some(hc), Some(hcls), Some(pte_adjust), Some(length), Some(pg_cnt), Some(pte_desc_hdr)) = (
+    let (
+        Some(hc),
+        Some(hcls),
+        Some(flags),
+        Some(pte_adjust),
+        Some(length),
+        Some(pg_cnt),
+        Some(pte_desc_hdr),
+    ) = (
         rd_u32(req, 0),
         rd_u32(req, 12),
+        rd_u32(req, 16),
         rd_u32(req, 20),
         rd_u64(req, 32),
         rd_u32(req, 40),
         rd_u32(req, 48),
-    ) else {
+    )
+    else {
         ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
@@ -591,17 +599,32 @@ fn handle_alloc_memory<O: RpcMedOps>(
         return;
     };
     // Validate struct pte_desc bitfields (idr:2 == 0, reserved1:14 == 0, length:16 == pg_cnt),
+    // NVOS02_FLAGS_PHYSICALITY (bits 5:4: 0=CONTIGUOUS, 1=NONCONTIGUOUS, 2=ALLOW_NONCONTIGUOUS),
     // pteAdjust (< 4 KiB), length (> 0), and total 4 KiB page span.
     let desc_idr = pte_desc_hdr & 0x3u32;
     let desc_rsvd = (pte_desc_hdr >> 2) & 0x3fffu32;
     let desc_len = (pte_desc_hdr >> 16) & 0xffffu32;
+    let phys_mode = (flags >> 4) & 0x3u32;
     let Some(total_bytes) = length.checked_add(u64::from(pte_adjust)) else {
         ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
     let needed_pages = total_bytes.div_ceil(0x1000u64);
-    let is_contig = pg_cnt == 1u32 && needed_pages > 1u64;
-    let count_matches = u64::from(pg_cnt) == needed_pages || is_contig;
+    let is_contig = match phys_mode {
+        0u32 => pg_cnt == 1u32,
+        1u32 => false,
+        2u32 => pg_cnt == 1u32 && needed_pages > 1u64,
+        _ => {
+            ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        }
+    };
+    let count_matches = match phys_mode {
+        0u32 => pg_cnt == 1u32,
+        1u32 => u64::from(pg_cnt) == needed_pages,
+        2u32 => pg_cnt == 1u32 || u64::from(pg_cnt) == needed_pages,
+        _ => false,
+    };
     if desc_idr != 0u32
         || desc_rsvd != 0u32
         || desc_len != pg_cnt
@@ -747,6 +770,16 @@ fn handle_alloc_memory<O: RpcMedOps>(
     if let Some(rsp_slice) = rsp.get_mut(..out_len) {
         if rsp_slice.len() >= 4 {
             let _ = wr_u32(rsp_slice, 0, hc);
+        }
+        // Restore guest PFN bytes so echoed RPC replies never leak host DMA PFNs.
+        if rsp_slice.len() > 56 && req.len() > 56 {
+            let pfn_bytes = rsp_slice.len().min(req.len()).saturating_sub(56);
+            if let (Some(dst), Some(src)) = (
+                rsp_slice.get_mut(56..56usize.saturating_add(pfn_bytes)),
+                req.get(56..56usize.saturating_add(pfn_bytes)),
+            ) {
+                copy_bytes(dst, src);
+            }
         }
         ops.post_reply(RPC_FN_ALLOC_MEMORY, rpc_res, rpc_seq, rsp_slice);
     } else {
@@ -2223,7 +2256,18 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
     if cmd == 0x2080_1803 {
-        let _ = patch_pci_bar1_info(rsp_slice, cfg.guest_bar1_bytes);
+        if cfg.profile == SupportedProfile::Gb10DgxSpark {
+            // Single-BAR 0FB GB10: synthesize guest BAR0 (64 MiB, offset 0) so
+            // PF BAR0 physical address is never leaked to the guest.
+            if rsp_slice.len() >= 56 && rd_u32(rsp_slice, 12) == Some(0) {
+                let _ = wr_u32(rsp_slice, 24, 1);
+                let _ = wr_u32(rsp_slice, 36, 64);
+                let _ = wr_u64(rsp_slice, 40, 64u64 << 20);
+                let _ = wr_u64(rsp_slice, 48, 0);
+            }
+        } else {
+            let _ = patch_pci_bar1_info(rsp_slice, cfg.guest_bar1_bytes);
+        }
     }
     if cmd == 0x2080_0afe && saved_rusd_pa != 0 {
         let _ = wr_u64(rsp_slice, 24, saved_rusd_pa);
@@ -2498,11 +2542,16 @@ fn handle_unset_page_dir<O: RpcMedOps>(
     tx: &mut [u8],
     rsp: &mut [u8],
 ) {
-    let (Some(hc), Some(hd)) = (rd_u32(req, 0), rd_u32(req, 4)) else {
+    // rpc_unset_page_directory_v1E_05: hClient@0, hDevice@4, hVASpace@8, subDeviceId@12.
+    let (Some(hc), Some(hd), Some(hvas), Some(_subdev)) = (
+        rd_u32(req, 0),
+        rd_u32(req, 4),
+        rd_u32(req, 8),
+        rd_u32(req, 12),
+    ) else {
         ops.post_reply(RPC_FN_UNSET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    let hvas = rd_u32(req, 12).unwrap_or(0);
     let (Some(r_hc), Some(r_hd)) = (
         remap_guest_non_internal(ops, hc),
         remap_guest_non_internal(ops, hd),
@@ -4064,10 +4113,12 @@ mod tests {
         assert_eq!(rd_u64(&ops.replied, 1664), Some(0));
         assert_eq!(rd_u64(&ops.replied, 1672), Some(0));
 
-        // 2. ALLOC_MEMORY (NV01_MEMORY_LIST_SYSTEM, 2 pages): translates PFNs (>> 12) cleanly.
+        // 2. ALLOC_MEMORY (NV01_MEMORY_LIST_SYSTEM, 2 non-contiguous pages): translates PFNs
+        //    (>> 12) cleanly and restores guest PFNs in the echoed reply.
         let mut req = [0u8; 72];
         let _ = wr_u32(&mut req, 0, 0xc1d0_0001);
         let _ = wr_u32(&mut req, 12, 0x81);
+        let _ = wr_u32(&mut req, 16, 1u32 << 4);  // NVOS02_FLAGS_PHYSICALITY_NONCONTIGUOUS
         let _ = wr_u64(&mut req, 32, 0x2000);
         let _ = wr_u32(&mut req, 40, 2);
         let _ = wr_u32(&mut req, 48, 2u32 << 16); // idr=0, rsvd=0, len=2
@@ -4078,11 +4129,19 @@ mod tests {
         assert_eq!(ops.replied_res, 0);
         assert_eq!(rd_u64(&ops.tx_seen, 56), Some(0x10_0100));
         assert_eq!(rd_u64(&ops.tx_seen, 64), Some(0x10_0200));
+        assert_eq!(rd_u64(&ops.replied, 56), Some(0x100));
+        assert_eq!(rd_u64(&ops.replied, 64), Some(0x200));
+
+        // Contradictory PHYSICALITY_CONTIGUOUS (0) with 2 PFNs MUST be rejected!
+        let _ = wr_u32(&mut req, 16, 0u32);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_ALLOC_MEMORY, 20, &req, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, NV_ERR_GENERIC);
 
         // 3. Contiguous 2-page SYSMEM (1 PFN) succeeds when host-contiguous, fails closed when discontiguous.
         let mut creq = [0u8; 64];
         let _ = wr_u32(&mut creq, 0, 0xc1d0_0001);
         let _ = wr_u32(&mut creq, 12, 0x81);
+        let _ = wr_u32(&mut creq, 16, 0u32); // NVOS02_FLAGS_PHYSICALITY_CONTIGUOUS
         let _ = wr_u64(&mut creq, 32, 0x2000);
         let _ = wr_u32(&mut creq, 40, 1);
         let _ = wr_u32(&mut creq, 48, 1u32 << 16);
@@ -4093,6 +4152,7 @@ mod tests {
         assert_eq!(ops.replied_res, 0);
         assert_eq!(ops.pinned, 2);
         assert_eq!(rd_u64(&ops.tx_seen, 56), Some(0x10_0300));
+        assert_eq!(rd_u64(&ops.replied, 56), Some(0x300));
 
         ops.pinned = 0;
         ops.contig_sys = false;

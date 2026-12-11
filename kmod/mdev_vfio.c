@@ -85,15 +85,16 @@ void mdev_msix_flush_pending(struct vgpu_rs_mdev *m)
 	spin_lock_irqsave(&m->irq_lock, flags);
 	if (m->msix_enabled && m->msix_pba) {
 		for (v = 0; v < max_irqs; v++) {
+			struct eventfd_ctx *efd;
 			if (!(m->msix_pba & BIT_ULL(v)))
 				continue;
 			if (mdev_msix_vec_masked_locked(m, v))
 				continue;
+			efd = m->msix_efds[v] ? m->msix_efds[v] : m->msix_efds[0];
+			if (!efd)
+				continue;
 			m->msix_pba &= ~BIT_ULL(v);
-			if (m->msix_efds[v])
-				eventfd_signal(m->msix_efds[v]);
-			else if (m->msix_efds[0])
-				eventfd_signal(m->msix_efds[0]);
+			eventfd_signal(efd);
 		}
 	}
 	spin_unlock_irqrestore(&m->irq_lock, flags);
@@ -310,6 +311,14 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		memset(m->tsgs, 0, sizeof(m->tsgs));
 		memset(m->set_pd3, 0, sizeof(m->set_pd3));
+		{
+			struct vgpu_alloc_mem_entry *ae, *ae_tmp;
+			list_for_each_entry_safe(ae, ae_tmp, &m->alloc_mem_list, lnode) {
+				list_del(&ae->lnode);
+				kfree(ae);
+			}
+			m->alloc_mem_count = 0u;
+		}
 		if (m->fence_q)
 			(void)vgpu_fence_queue_reset(m->fence_q);
 		memset(m->fence_overlay_seq, 0, sizeof(m->fence_overlay_seq));
@@ -800,7 +809,7 @@ static struct vgpu_contig_entry *mdev_alloc_contig_dma_entry(struct vgpu_rs_mdev
 	ce->dma = dma;
 	ce->size = alen;
 	mutex_lock(&m->pin_lock);
-	if (m->contig_buf_count >= 512u) {
+	if (m->contig_buf_count >= VGPU_MDEV_MAX_CONTIG_BUFS) {
 		mutex_unlock(&m->pin_lock);
 		dma_free_coherent(&d->pdev->dev, alen, cpu, dma);
 		kfree(ce);
@@ -841,8 +850,11 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 	}
 	if (!contig) {
 		struct vgpu_contig_entry *ce;
-		if (size > (64ULL << 20))
+		if (size > (64ULL << 20) || !tag ||
+		    strcmp(tag, "userd") == 0 || strcmp(tag, "errn") == 0)
 			return -ENOMEM;
+		if (atomic_read(&m->open_count) <= 0)
+			return -EIO;
 		ce = mdev_alloc_contig_dma_entry(m, (size_t)size);
 		if (!ce) {
 			/* Never fall back to non-contiguous hpa0 on allocation failure (Astra #10). */
@@ -851,8 +863,11 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 			return -ENOMEM;
 		}
 		/* Copy existing guest bytes into coherent bounce buffer */
-		if (atomic_read(&m->open_count) > 0)
-			(void)vfio_dma_rw(&m->vdev, gpa, ce->cpu, (size_t)size, false);
+		if (vfio_dma_rw(&m->vdev, gpa, ce->cpu, (size_t)size, false) != 0) {
+			u64 ce_dma = (u64)ce->dma;
+			mdev_free_contig_by_dma(m, ce_dma);
+			return -EIO;
+		}
 		*out_dma = (u64)ce->dma;
 		return 0;
 	}
@@ -1976,6 +1991,8 @@ static int vgpu_vfio_set_irqs(struct vgpu_rs_mdev *m, unsigned long arg)
 			eventfd_ctx_put(old);
 	}
 	kfree(fds);
+	if (hdr.index == VFIO_PCI_MSIX_IRQ_INDEX)
+		mdev_msix_flush_pending(m);
 	return 0;
 }
 
@@ -2176,6 +2193,8 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	bool has_overlap = false;
 	bool need_vm_escalate = false;
 	bool need_pf_halt = false;
+	u32 unmap_host_cnt = 0u;
+	bool free_unmap_dmas = false;
 
 	if (!length || iova + length < iova)
 		return;
@@ -2441,6 +2460,14 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						spin_lock_irqsave(&m->pdb_lock, pflags);
 						{
 							u64 freed_inst = (!ch->inst_is_sys) ? ch->inst_base : 0ULL;
+							if (ch->hw_inst_dma && unmap_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
+								m->rpc_free_host_dmas[unmap_host_cnt++] = (u64)ch->hw_inst_dma;
+							if (ch->hw_ramfc_dma && unmap_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
+								m->rpc_free_host_dmas[unmap_host_cnt++] = (u64)ch->hw_ramfc_dma;
+							ch->hw_inst_cpu = NULL;
+							ch->hw_inst_dma = 0;
+							ch->hw_inst_sz = 0;
+							ch->hw_ramfc_dma = 0;
 							ch->active = false;
 							ch->inst_base = 0;
 							spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -2490,6 +2517,28 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			}
 		}
 
+		/* Retire tracked RPC_FN_ALLOC_MEMORY (0x81 SYSMEM) objects whose pinned
+		 * GPA span overlaps [rel_lo .. rel_hi) before revoking IOMMU mappings. */
+		if (!need_vm_escalate && !m->teardown_quarantined) {
+			struct vgpu_alloc_mem_entry *ae, *ae_tmp;
+			list_for_each_entry_safe(ae, ae_tmp, &m->alloc_mem_list, lnode) {
+				if (!mdev_interval_overlaps(ae->lo, ae->hi, rel_lo, rel_hi))
+					continue;
+				if (ae->host_hc && ae->ho &&
+				    vgpu_rs_host_free_object(d, ae->host_hc, ae->hp, ae->ho) == 0) {
+					list_del(&ae->lnode);
+					if (m->alloc_mem_count > 0u)
+						m->alloc_mem_count--;
+					kfree(ae);
+				} else {
+					pr_warn_ratelimited("vgpu_rs[vm%u]: dma_unmap ALLOC_MEMORY ho=0x%x host free FAILED — escalating\n",
+							    m->vm_id, ae->ho);
+					need_vm_escalate = true;
+					break;
+				}
+			}
+		}
+
 		/* Hardware-backed VM-level escalation: permanently quarantine the VM
 		 * and synchronously FREE all VM root clients in GSP-RM (destroying
 		 * every channel/TSG/VAS/ambiguous ALLOC object in hardware) BEFORE
@@ -2497,6 +2546,9 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		if (need_vm_escalate || m->teardown_quarantined) {
 			bool roots_freed;
 
+			/* chan_lock will be dropped; leave coherent host_inst buffers on
+			 * contig_list for teardown/quarantine rather than freeing inline. */
+			unmap_host_cnt = 0u;
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
 			m->teardown_quarantined = true;
@@ -2504,6 +2556,12 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			roots_freed = guest_free_all_root_clients(m);
 			mutex_lock(&m->chan_lock);
 			if (roots_freed) {
+				struct vgpu_alloc_mem_entry *ae, *ae_tmp;
+				list_for_each_entry_safe(ae, ae_tmp, &m->alloc_mem_list, lnode) {
+					list_del(&ae->lnode);
+					kfree(ae);
+				}
+				m->alloc_mem_count = 0u;
 				mutex_lock(&m->pin_lock);
 				m->rpc_alloc_untracked = false;
 				mutex_unlock(&m->pin_lock);
@@ -2567,7 +2625,9 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			mutex_lock(&m->pt_lock);
 			mutex_lock(&m->pin_lock);
 			allow_dma_unmap = pf_stop_confirmed;
+			unmap_host_cnt = 0u;
 		}
+		free_unmap_dmas = allow_dma_unmap && !pf_involved;
 
 		/* Release VFIO external pins for [iova..end) cleanly in BOTH branches:
 		 * - When hardware stop / isolation is CONFIRMED (`allow_dma_unmap == true`):
@@ -2656,6 +2716,11 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	m->unmap_inval_active = false;
 	mutex_unlock(&m->pin_lock);
 	mutex_unlock(&m->pt_lock);
+	if (free_unmap_dmas && unmap_host_cnt > 0u) {
+		u32 dk;
+		for (dk = 0; dk < unmap_host_cnt; dk++)
+			mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[dk]);
+	}
 	mutex_unlock(&m->chan_lock);
 }
 
@@ -2806,6 +2871,8 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	INIT_LIST_HEAD(&m->pt_list);
 	INIT_LIST_HEAD(&m->meta_pin_list);
 	INIT_LIST_HEAD(&m->ce_pre_overlays);
+	INIT_LIST_HEAD(&m->alloc_mem_list);
+	m->alloc_mem_count = 0u;
 	bitmap_zero(m->pt_page_bloom, 65536);
 	bitmap_zero(m->bar_pt_bloom, 65536);
 	bitmap_zero(m->bar1_pt_bloom, 65536);

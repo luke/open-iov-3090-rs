@@ -12,9 +12,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  release-dkms:
-    name: Build Rust staticlib & publish DKMS pre-release
-    runs-on: ubuntu-latest
+  build-dkms:
+    name: Build DKMS bundle (${{ matrix.arch }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            rust_target: x86_64-unknown-none
+            elf_machine: "Advanced Micro Devices X86-64"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-none
+            elf_machine: "AArch64"
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -36,7 +48,7 @@ jobs:
       - name: Install nightly Rust toolchain (no_std staticlib)
         uses: dtolnay/rust-toolchain@nightly
         with:
-          targets: x86_64-unknown-none
+          targets: ${{ matrix.rust_target }}
           components: rust-src
 
       - name: Run panic-never TCB_SYMS link gate & negative controls
@@ -45,12 +57,18 @@ jobs:
       - name: Build prebuilt Rust kernel object (vgpu_rs_rust.o_shipped)
         run: make -C kmod rust-obj
 
-      - name: Package DKMS source bundle & checksums
-        id: pkg
+      - name: Verify Rust ELF target architecture
+        run: |
+          set -euo pipefail
+          readelf -h kmod/vgpu_rs_rust.o_shipped | tee /tmp/rust_elf.txt
+          grep -Fq "${{ matrix.elf_machine }}" /tmp/rust_elf.txt
+
+      - name: Package DKMS source bundle
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
+          ARCH="${{ matrix.arch }}"
           PKG_DIR="vgpu_rs-${VER}"
           OUT_DIR="dist"
 
@@ -84,26 +102,44 @@ jobs:
           # Verify no fault-injection C source snuck into the production DKMS tarball
           test ! -e "${PKG_DIR}/vgpu_rs_fault_hooks.c"
 
-          TARBALL="${OUT_DIR}/vgpu_rs-${VER}-dkms.tar.gz"
+          TARBALL="${OUT_DIR}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_DIR}"
-          cp kmod/vgpu_rs_rust.o_shipped "${OUT_DIR}/vgpu_rs_rust-${VER}.o_shipped"
+          cp kmod/vgpu_rs_rust.o_shipped "${OUT_DIR}/vgpu_rs_rust-${VER}-${ARCH}.o_shipped"
 
-          (
-            cd "${OUT_DIR}"
-            sha256sum "vgpu_rs-${VER}-dkms.tar.gz" "vgpu_rs_rust-${VER}.o_shipped" > SHA256SUMS
-          )
-          cat "${OUT_DIR}/SHA256SUMS"
+      - name: Upload arch DKMS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dkms-${{ matrix.arch }}
+          path: dist/
 
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "ver=${VER}" >> "${GITHUB_OUTPUT}"
+  publish-release:
+    name: Publish multi-arch GitHub Release
+    needs: build-dkms
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download DKMS bundles
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.pkg.outputs.tag }}"
-          VER="${{ steps.pkg.outputs.ver }}"
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+
+          (
+            cd dist
+            sha256sum \
+              "vgpu_rs-${VER}-x86_64-dkms.tar.gz" \
+              "vgpu_rs_rust-${VER}-x86_64.o_shipped" \
+              "vgpu_rs-${VER}-aarch64-dkms.tar.gz" \
+              "vgpu_rs_rust-${VER}-aarch64.o_shipped" > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
 
           PRERELEASE_FLAG=""
           if [[ "${TAG}" == *-* || "${TAG}" == v0.* ]]; then
@@ -114,17 +150,18 @@ jobs:
           > **Experimental Pre-release** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
 
           ### Highlights
-          - **Supported GPUs (firmware \`570.144\`):** NVIDIA GeForce RTX 3090 (**GA102**, 24 GiB) and GeForce RTX 5090 (**GB202**, 32 GiB), both with native 8 GiB PF ReBAR EPT BAR1.
-          - **Supported Guests:** Unmodified Linux NVIDIA \`570.144\` and Windows Server 2022 \`572.83\` WDDM (concurrent dual-OS supported on both GA102 and GB202).
-          - **Host Requirements:** Linux \`x86_64\` kernel \`>= 6.13\` with \`vfio-mdev\` headers and DKMS (no nightly Rust toolchain needed when installing the DKMS tarball).
+          - **Supported GPUs:** NVIDIA GeForce RTX 3090 (**GA102**, 24 GiB, \`570.144\`), GeForce RTX 5090 (**GB202**, 32 GiB, \`570.144\`), and NVIDIA DGX Spark (**GB10 / GB20B**, unified sysmem \`0FB\`, \`aarch64\`, \`580.178.04\`).
+          - **Supported Guests:** Unmodified Linux NVIDIA (\`570.144\` on GA102/GB202, \`580.178.04\` ARM64 on GB10) and Windows Server 2022 \`572.83\` WDDM (GA102/GB202).
+          - **Host Requirements:** Linux \`x86_64\` or \`aarch64\` kernel \`>= 6.13\` with \`vfio-mdev\` (or built-in \`mdev_compat\` on Ubuntu 24.04/7.0 ARM64) headers and DKMS (no nightly Rust toolchain needed when installing the DKMS tarball).
 
           ### Quick DKMS Install (No Nightly Rust Required)
           \`\`\`bash
-          curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/vgpu_rs-${VER}-dkms.tar.gz"
+          ARCH="\$(uname -m)"
+          curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/vgpu_rs-${VER}-\${ARCH}-dkms.tar.gz"
           curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/SHA256SUMS"
           sha256sum -c --ignore-missing SHA256SUMS
 
-          sudo tar -xzf "vgpu_rs-${VER}-dkms.tar.gz" -C /usr/src/
+          sudo tar -xzf "vgpu_rs-${VER}-\${ARCH}-dkms.tar.gz" -C /usr/src/
           sudo dkms add -m vgpu_rs -v "${VER}"
           sudo dkms build -m vgpu_rs -v "${VER}"
           sudo dkms install -m vgpu_rs -v "${VER}"
@@ -134,8 +171,10 @@ jobs:
           EOF
 
           gh release create "${TAG}" \
-            dist/vgpu_rs-${VER}-dkms.tar.gz \
-            dist/vgpu_rs_rust-${VER}.o_shipped \
+            "dist/vgpu_rs-${VER}-x86_64-dkms.tar.gz" \
+            "dist/vgpu_rs_rust-${VER}-x86_64.o_shipped" \
+            "dist/vgpu_rs-${VER}-aarch64-dkms.tar.gz" \
+            "dist/vgpu_rs_rust-${VER}-aarch64.o_shipped" \
             dist/SHA256SUMS \
             --title "open-iov-rs ${TAG}" \
             --notes-file /tmp/release_notes.md \

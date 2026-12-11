@@ -283,6 +283,9 @@ struct vgpu_rs_mdev {
 	u64 rpc_alloc_pin_hi[16];
 	u32 rpc_alloc_pin_cnt;
 	bool rpc_alloc_pin_ovf;
+	u64 rpc_alloc_min_gpa;     /* pin_lock-protected: conservative span for RPC_FN_ALLOC_MEMORY */
+	u64 rpc_alloc_max_gpa;
+	bool rpc_alloc_is_mem;     /* pin_lock-protected: active tx is RPC_FN_ALLOC_MEMORY (0x81) */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
 	bool unmap_inval_active;
@@ -472,6 +475,10 @@ struct vgpu_rs_mdev {
 		u64 mirror_dma;
 	} set_pd3[64];
 
+	/* Tracked RPC_FN_ALLOC_MEMORY (0x81 SYSMEM) objects for VFIO dma_unmap retirement */
+	struct list_head alloc_mem_list; /* protected by chan_lock */
+	u32 alloc_mem_count;
+
 	/* Verus-verified host GMMU v2 mirror page table pool (stable heap nodes, O(1) hash) */
 	struct mutex pt_lock;
 	struct hlist_head pt_ht[256];
@@ -550,6 +557,18 @@ struct vgpu_rs_mdev {
 	atomic64_t prof_mmu_ns;
 	atomic64_t prof_large_sys_ok;
 	atomic64_t prof_large_sys_fallback;
+};
+
+#define VGPU_MDEV_MAX_ALLOC_MEMS 16384u
+
+struct vgpu_alloc_mem_entry {
+	struct list_head lnode;
+	u32 hc;
+	u32 hp;
+	u32 ho;
+	u32 host_hc;
+	u64 lo;
+	u64 hi;
 };
 
 struct vgpu_run_entry {

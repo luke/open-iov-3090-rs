@@ -12,7 +12,8 @@
 use core::ptr;
 
 use vgpu_core::arch::{
-    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090, VGPU_PROFILE_NONE, profile_to_id,
+    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB10_DGX_SPARK, VGPU_PROFILE_GB202_RTX5090,
+    VGPU_PROFILE_NONE, profile_to_id,
 };
 use vgpu_hw::chip::{
     ChipDetectError, ChipProbeInput, RegReadState, detect_chip, firmware_manifest_for_id,
@@ -34,6 +35,8 @@ pub const VGPU_CHIP_PROFILE_NONE: u32 = VGPU_PROFILE_NONE;
 pub const VGPU_CHIP_PROFILE_GA102_RTX3090: u32 = VGPU_PROFILE_GA102_RTX3090;
 /// Wire/FFI `profile_id` for the validated GB202 RTX 5090 (`570.144`) profile.
 pub const VGPU_CHIP_PROFILE_GB202_RTX5090: u32 = VGPU_PROFILE_GB202_RTX5090;
+/// Wire/FFI `profile_id` for the validated GB20B DGX Spark (`580.178.04`, `0FB`) profile.
+pub const VGPU_CHIP_PROFILE_GB10_DGX_SPARK: u32 = VGPU_PROFILE_GB10_DGX_SPARK;
 
 /// Wire/FFI firmware manifest ID: no manifest (unsupported chip).
 pub const VGPU_FW_MANIFEST_NONE: u32 = 0;
@@ -41,6 +44,13 @@ pub const VGPU_FW_MANIFEST_NONE: u32 = 0;
 pub const VGPU_FW_MANIFEST_GA102_570_144: u32 = 1;
 /// Wire/FFI firmware manifest ID: GB202 `570.144`.
 pub const VGPU_FW_MANIFEST_GB202_570_144: u32 = 2;
+/// Wire/FFI firmware manifest ID: GB20B `580.178.04`.
+pub const VGPU_FW_MANIFEST_GB20B_580: u32 = 3;
+
+/// Wire/FFI memory model: discrete framebuffer (`BAR1` + `FbHeap`).
+pub const VGPU_MEM_MODEL_DISCRETE_FB: u8 = 1;
+/// Wire/FFI memory model: unified zero-framebuffer (`0FB`, all sysmem via SMMU).
+pub const VGPU_MEM_MODEL_UNIFIED_0FB: u8 = 2;
 
 /// Fixed-width probe input passed by C after BAR0 is mapped read-only.
 #[repr(C)]
@@ -99,7 +109,8 @@ pub struct VgpuChipInfoV1 {
     pub guest_pci_subsys_vendor: u16,
     pub guest_pci_subsys_device: u16,
     pub guest_pci_rev: u8,
-    pub pad0: [u8; 3],
+    pub memory_model: u8,
+    pub pad0: [u8; 2],
 }
 
 /// Fixed-width NUL-terminated firmware filenames resolved from a validated
@@ -251,7 +262,8 @@ pub unsafe extern "C" fn vgpu_chip_detect_v1(
         guest_pci_subsys_vendor: det.guest_id.pci_subsys_vendor,
         guest_pci_subsys_device: det.guest_id.pci_subsys_device,
         guest_pci_rev: det.guest_id.pci_rev,
-        pad0: [0u8; 3],
+        memory_model: det.caps.memory_model as u8,
+        pad0: [0u8; 2],
     };
     // SAFETY: `out_info` validated non-null and aligned above.
     unsafe { ptr::write(out_info, info) };

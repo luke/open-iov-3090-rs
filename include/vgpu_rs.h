@@ -1313,6 +1313,7 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_BOOT_PROTO_NONE          0u
 #define VGPU_BOOT_PROTO_AMPERE_HS     2u
 #define VGPU_BOOT_PROTO_BLACKWELL_FMC 4u
+#define VGPU_BOOT_PROTO_BLACKWELL_SEC2_COT_0FB 6u
 
 #define VGPU_REG_STATE_UNREAD         0u
 #define VGPU_REG_STATE_FAILED         1u
@@ -1368,7 +1369,8 @@ struct vgpu_chip_info_v1 {
     uint16_t guest_pci_subsys_vendor;
     uint16_t guest_pci_subsys_device;
     uint8_t  guest_pci_rev;
-    uint8_t  pad0[3];
+    uint8_t  memory_model;
+    uint8_t  pad0[2];
 };
 
 struct vgpu_chip_fw_paths_v1 {
@@ -1485,6 +1487,106 @@ int32_t  vgpu_boot_gb202_fsp_cot(
     size_t                       sig_len
 );
 int32_t  vgpu_boot_teardown_gb202(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    const struct vgpu_queue_ops *queue,
+    uint8_t                     *rx_buf,
+    size_t                       rx_buf_len
+);
+
+/* GB20B (DGX Spark GB10, 580.178.04, 0FB unified sysmem) */
+#define VGPU_PROFILE_GB10_DGX_SPARK  3u
+#define VGPU_FW_MANIFEST_GB20B_580   3u
+#define VGPU_MEM_MODEL_DISCRETE_FB   1u
+#define VGPU_MEM_MODEL_UNIFIED_0FB   2u
+
+struct vgpu_gb20b_bundle_info {
+    uint32_t version;
+    uint32_t hash_off;
+    uint32_t sig_off;
+    uint32_t pkey_off;
+    uint32_t fmc_off;
+    uint32_t fmc_size;
+    uint32_t boot_off;
+    uint32_t boot_size;
+    uint32_t boot_code_off;
+    uint32_t boot_data_off;
+    uint32_t boot_manifest_off;
+    uint32_t boot_app_ver;
+};
+
+int32_t  vgpu_gb20b_parse_bundle(
+    const uint8_t                 *blob,
+    size_t                         blob_len,
+    struct vgpu_gb20b_bundle_info *out
+);
+int32_t  vgpu_gb20b_encode_wpr_meta(
+    uint64_t  radix3_dma,
+    uint64_t  radix3_size,
+    uint64_t  bl_dma,
+    uint64_t  bl_size,
+    uint64_t  sig_dma,
+    uint64_t  sig_size,
+    uint32_t  bl_code_off,
+    uint32_t  bl_data_off,
+    uint32_t  bl_manifest_off,
+    uint64_t  gsp_fw_heap_size,
+    uint8_t  *out,
+    size_t    out_cap
+);
+int32_t  vgpu_gb20b_encode_fmc_boot_params(
+    uint64_t  wpr_meta_dma,
+    uint64_t  libos_args_dma,
+    uint8_t  *out,
+    size_t    out_cap
+);
+int32_t  vgpu_gb20b_encode_libos_args(
+    uint64_t  loginit_dma,
+    uint64_t  logintr_dma,
+    uint64_t  logrm_dma,
+    uint64_t  logmnoc_dma,
+    uint64_t  logdbg_dma,
+    uint64_t  logroot_dma,
+    uint64_t  logkrnl_dma,
+    uint64_t  gsp_args_dma,
+    uint8_t  *out,
+    size_t    out_cap
+);
+int32_t  vgpu_gb20b_encode_gsp_args(
+    uint64_t  queue_pt_dma,
+    uint64_t  sysheap_dma,
+    uint64_t  sysheap_size,
+    uint8_t  *out,
+    size_t    out_cap
+);
+int32_t  vgpu_gb20b_encode_system_info(
+    const struct vgpu_system_info_params *params,
+    uint64_t                              sys_timer_offset_ns,
+    uint8_t                              *out,
+    size_t                                out_cap,
+    size_t                               *out_len
+);
+int32_t  vgpu_gb20b_encode_registry(
+    uint8_t *out,
+    size_t   out_cap,
+    size_t  *out_len
+);
+int32_t  vgpu_boot_gb20b_sec2_cot(
+    struct vgpu_host_boot       *ctx,
+    const struct vgpu_mmio_ops  *mmio,
+    const struct vgpu_clock_ops *clock,
+    uint64_t                     fmc_image_dma,
+    uint64_t                     boot_args_dma,
+    uint32_t                     bl_app_version,
+    const uint8_t               *hash,
+    size_t                       hash_len,
+    const uint8_t               *pubkey,
+    size_t                       pubkey_len,
+    const uint8_t               *sig,
+    size_t                       sig_len
+);
+int32_t  vgpu_boot_teardown_gb20b(
     struct vgpu_host_boot       *ctx,
     const struct vgpu_mmio_ops  *mmio,
     const struct vgpu_clock_ops *clock,

@@ -13,17 +13,23 @@
  */
 
 #include <linux/acpi.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
+#ifdef CONFIG_INTERCONNECT
+#include <linux/interconnect.h>
+#endif
 #include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/log2.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/timekeeping.h>
 #include <linux/vgaarb.h>
@@ -36,6 +42,7 @@
 #else
 #include <asm/unaligned.h>
 #endif
+#include "mdev_compat.h"
 #include "vgpu_rs_kmod.h"
 #include "vgpu_rs_fault_test.h"
 
@@ -53,6 +60,10 @@ MODULE_PARM_DESC(boot_gsp, "Boot real GA102 570.144 GSP-RM to INIT_DONE (default
 
 static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
+
+static bool gb10_clk_boost = true;
+module_param(gb10_clk_boost, bool, 0444);
+MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
 MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
@@ -286,6 +297,8 @@ static void __iomem *kmod_bar0_ptr(struct vgpu_rs_dev *d, u32 off)
 	pramin_size = d->chip.pramin_size;
 	if (off >= bar0_lim)
 		return NULL;
+	if (pramin_size == 0)
+		return d->bar0_lo ? d->bar0_lo + off : NULL;
 	if (off < pramin_base)
 		return d->bar0_lo ? d->bar0_lo + off : NULL;
 	if (off < pramin_base + pramin_size)
@@ -690,10 +703,240 @@ static int run_verified_core_selftest(void)
  * M3.1 Full GA102 570.144 GSP-RM Boot & Clean Teardown
  * ------------------------------------------------------------------------- */
 
+static void gb10_clks_boost(struct vgpu_rs_dev *d)
+{
+	static const struct {
+		const char *name;
+		u32 fuse_bit;
+		bool is_gpc;
+		bool is_nvd;
+	} tbl[VGPU_GB10_MAX_CLKS] = {
+		{ "gpc0clk",  BIT(0), true,  false },
+		{ "gpc1clk",  BIT(1), true,  false },
+		{ "gpc2clk",  BIT(2), true,  false },
+		{ "nvdclk",   0,      false, true  },
+		{ "sysclk",   0,      false, false },
+		{ "uprocclk", 0,      false, false },
+	};
+	u32 gpc_fuse_mask = 0;
+	unsigned long gpc_max = 0, nvd_max = 0;
+	u32 i;
+
+	if (!d || !d->pdev || !gb10_clk_boost)
+		return;
+	if (d->bar0_lo)
+		gpc_fuse_mask = kmod_mmio_read32(d, 0x00820c1cu);
+
+	for (i = 0; i < VGPU_GB10_MAX_CLKS; i++) {
+		struct clk *clk;
+		unsigned long orig, target, after;
+		long rounded;
+
+		if (tbl[i].fuse_bit && gpc_fuse_mask &&
+		    (gpc_fuse_mask & tbl[i].fuse_bit))
+			continue;
+		clk = clk_get(&d->pdev->dev, tbl[i].name);
+		if (IS_ERR_OR_NULL(clk))
+			continue;
+		orig = clk_get_rate(clk);
+		rounded = clk_round_rate(clk, ULONG_MAX);
+		target = (rounded > 0) ? (unsigned long)rounded : 0;
+		if (target)
+			clk_set_rate(clk, target);
+		after = clk_get_rate(clk);
+		d->gb10_clks[i] = clk;
+		d->gb10_clk_orig[i] = orig;
+		if (tbl[i].is_gpc && after > gpc_max)
+			gpc_max = after;
+		if (tbl[i].is_nvd && after > nvd_max)
+			nvd_max = after;
+		pr_info("vgpu_rs: GB20B clk %-8s %lu -> %lu MHz (fmax=%lu MHz)\n",
+			tbl[i].name, orig / 1000000UL, after / 1000000UL,
+			target / 1000000UL);
+	}
+
+#ifdef CONFIG_INTERCONNECT
+	if (gpc_max) {
+		struct icc_path *p = of_icc_get(&d->pdev->dev, "gpu-write");
+
+		if (!IS_ERR_OR_NULL(p)) {
+			u32 kbps = Bps_to_icc((u64)gpc_max * 8ULL * 32ULL *
+					      400ULL / 1000ULL);
+			icc_set_bw(p, kbps, 0);
+			d->gb10_icc_gpu = p;
+			pr_info("vgpu_rs: GB20B icc gpu-write bw=%u kBps\n", kbps);
+		}
+	}
+	if (nvd_max) {
+		struct icc_path *p = of_icc_get(&d->pdev->dev, "video-write");
+
+		if (!IS_ERR_OR_NULL(p)) {
+			u32 kbps = Bps_to_icc((u64)nvd_max * 8ULL * 32ULL *
+					      400ULL / 1000ULL);
+			icc_set_bw(p, kbps, 0);
+			d->gb10_icc_nvd = p;
+			pr_info("vgpu_rs: GB20B icc video-write bw=%u kBps\n", kbps);
+		}
+	}
+#endif
+}
+
+static void gb10_clks_release(struct vgpu_rs_dev *d)
+{
+	int i;
+
+	if (!d)
+		return;
+#ifdef CONFIG_INTERCONNECT
+	if (d->gb10_icc_gpu) {
+		icc_set_bw(d->gb10_icc_gpu, 0, 0);
+		icc_put(d->gb10_icc_gpu);
+		d->gb10_icc_gpu = NULL;
+	}
+	if (d->gb10_icc_nvd) {
+		icc_set_bw(d->gb10_icc_nvd, 0, 0);
+		icc_put(d->gb10_icc_nvd);
+		d->gb10_icc_nvd = NULL;
+	}
+#endif
+	for (i = (int)VGPU_GB10_MAX_CLKS - 1; i >= 0; i--) {
+		if (!d->gb10_clks[i])
+			continue;
+		if (d->gb10_clk_orig[i])
+			clk_set_rate(d->gb10_clks[i], d->gb10_clk_orig[i]);
+		clk_put(d->gb10_clks[i]);
+		d->gb10_clks[i] = NULL;
+		d->gb10_clk_orig[i] = 0;
+	}
+}
+
+static void gb10_sysheap_free(struct vgpu_rs_dev *d)
+{
+	u32 i;
+
+	if (!d)
+		return;
+	if (d->gb10_sysheap_mapped && d->pdev) {
+		dma_unmap_sg(&d->pdev->dev, d->gb10_sysheap_sgt.sgl,
+			     d->gb10_sysheap_sgt.orig_nents,
+			     DMA_BIDIRECTIONAL);
+		d->gb10_sysheap_mapped = false;
+	}
+	if (d->gb10_sysheap_sgt.sgl)
+		sg_free_table(&d->gb10_sysheap_sgt);
+	if (d->gb10_sysheap_blocks) {
+		for (i = 0; i < d->gb10_sysheap_nblocks; i++) {
+			if (d->gb10_sysheap_blocks[i])
+				__free_pages(d->gb10_sysheap_blocks[i],
+					     d->gb10_sysheap_orders[i]);
+		}
+		kvfree(d->gb10_sysheap_blocks);
+		d->gb10_sysheap_blocks = NULL;
+	}
+	kvfree(d->gb10_sysheap_orders);
+	d->gb10_sysheap_orders = NULL;
+	d->gb10_sysheap_nblocks = 0;
+	d->gb10_sysheap_dma = 0;
+	d->gb10_sysheap_size = 0;
+}
+
+static int gb10_sysheap_alloc(struct vgpu_rs_dev *d, u64 total_bytes)
+{
+	const u32 max_blocks = (u32)(total_bytes >> PAGE_SHIFT);
+	u64 remaining = total_bytes;
+	struct scatterlist *sg;
+	u32 nblocks = 0, i;
+	int mapped;
+
+	d->gb10_sysheap_blocks = kvcalloc(max_blocks, sizeof(struct page *),
+					  GFP_KERNEL);
+	d->gb10_sysheap_orders = kvcalloc(max_blocks, sizeof(u8), GFP_KERNEL);
+	if (!d->gb10_sysheap_blocks || !d->gb10_sysheap_orders)
+		goto err_nomem;
+
+	while (remaining > 0) {
+		unsigned int order = min_t(unsigned int, 9u,
+					   (unsigned int)ilog2(remaining >> PAGE_SHIFT));
+		struct page *pg = NULL;
+
+		while (order > 0) {
+			pg = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_NOWARN |
+					 __GFP_NORETRY, order);
+			if (pg)
+				break;
+			order--;
+		}
+		if (!pg) {
+			pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+			if (!pg)
+				goto err_nomem;
+			order = 0;
+		}
+		d->gb10_sysheap_blocks[nblocks] = pg;
+		d->gb10_sysheap_orders[nblocks] = (u8)order;
+		nblocks++;
+		remaining -= (u64)PAGE_SIZE << order;
+	}
+	d->gb10_sysheap_nblocks = nblocks;
+
+	if (sg_alloc_table(&d->gb10_sysheap_sgt, nblocks, GFP_KERNEL))
+		goto err_nomem;
+
+	for_each_sg(d->gb10_sysheap_sgt.sgl, sg, nblocks, i) {
+		sg_set_page(sg, d->gb10_sysheap_blocks[i],
+			    (unsigned int)(PAGE_SIZE << d->gb10_sysheap_orders[i]),
+			    0);
+	}
+
+	mapped = dma_map_sg(&d->pdev->dev, d->gb10_sysheap_sgt.sgl,
+			    nblocks, DMA_BIDIRECTIONAL);
+	if (mapped <= 0) {
+		pr_err("vgpu_rs: GB20B dma_map_sg for %llu MiB sysmem heap failed (%d)\n",
+		       total_bytes >> 20, mapped);
+		gb10_sysheap_free(d);
+		return -ENOMEM;
+	}
+	d->gb10_sysheap_mapped = true;
+
+	{
+		dma_addr_t base = sg_dma_address(d->gb10_sysheap_sgt.sgl);
+		u64 span = 0;
+
+		for_each_sg(d->gb10_sysheap_sgt.sgl, sg, mapped, i) {
+			if (sg_dma_address(sg) != base + span) {
+				pr_err("vgpu_rs: GB20B sysmem heap not IOVA-contiguous at seg %u (got 0x%llx want 0x%llx)\n",
+				       i, (u64)sg_dma_address(sg),
+				       (u64)(base + span));
+				gb10_sysheap_free(d);
+				return -ENOMEM;
+			}
+			span += sg_dma_len(sg);
+		}
+		if (span != total_bytes) {
+			pr_err("vgpu_rs: GB20B sysmem heap span 0x%llx != 0x%llx\n",
+			       span, total_bytes);
+			gb10_sysheap_free(d);
+			return -ENOMEM;
+		}
+		d->gb10_sysheap_dma = base;
+		d->gb10_sysheap_size = total_bytes;
+		pr_info("vgpu_rs: GB20B allocated %llu MiB IOVA-contiguous sysmem heap: dma=0x%llx (%u blocks -> %d segs)\n",
+			total_bytes >> 20, (u64)base, nblocks, mapped);
+	}
+	return 0;
+
+err_nomem:
+	gb10_sysheap_free(d);
+	return -ENOMEM;
+}
+
 static void free_boot_staging(struct vgpu_rs_dev *d)
 {
 	if (!d || !d->pdev || d->boot_leaked)
 		return;
+
+	gb10_clks_release(d);
+	gb10_sysheap_free(d);
 
 	kvfree(d->fbheap);
 	d->fbheap = NULL;
@@ -738,6 +981,8 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	chunk_free(d->pdev, &d->queue);
 	chunk_free(d->pdev, &d->notify_op_surf);
 	chunk_free(d->pdev, &d->logkrnl);
+	chunk_free(d->pdev, &d->logroot);
+	chunk_free(d->pdev, &d->logdbg);
 	chunk_free(d->pdev, &d->logmnoc);
 	chunk_free(d->pdev, &d->logrm);
 	chunk_free(d->pdev, &d->logintr);
@@ -1166,6 +1411,35 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 
 	pr_info("vgpu_rs: M3.1 teardown starting (proto=%u state=%u)...\n",
 		d->chip.boot_protocol, vgpu_boot_state(&d->boot));
+	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_SEC2_COT_0FB) {
+		u8 *td_rx = d->rpc_rx_buf;
+		u8 *tmp_rx = NULL;
+
+		gb10_clks_release(d);
+		if (!td_rx) {
+			tmp_rx = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+			td_rx = tmp_rx;
+		}
+		if (!td_rx) {
+			rc = -ENOMEM;
+		} else {
+			rc = vgpu_boot_teardown_gb20b(&d->boot, &mmio, &clk, &qops,
+						      td_rx, VGPU_RX_BUF_SIZE);
+		}
+		kvfree(tmp_rx);
+		rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
+		if (rc != VGPU_OK || ((rv & BIT(7)) && !(rv & BIT(4)))) {
+			pr_err("vgpu_rs: M3.1 GB20B teardown FAILED rc=%d RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
+			       rc, rv);
+			pci_clear_master(d->pdev);
+			d->boot_leaked = true;
+			return rc ? rc : -EIO;
+		}
+		pr_info("vgpu_rs: M3.1 GB20B teardown CLEAN (RISCV_CPUCTL=0x%08x state=%u)\n",
+			rv, vgpu_boot_state(&d->boot));
+		d->gsp_booted = false;
+		return 0;
+	}
 	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
 		u8 *td_rx = d->rpc_rx_buf;
 		u8 *tmp_rx = NULL;
@@ -1286,6 +1560,29 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->host_client = 0xc1d00001u;
 	d->host_device = 0x00800001u;
 	d->host_subdevice = 0x20800001u;
+
+	if (d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
+		d->fb_bytes = 0;
+		d->usable_base = 0;
+		d->usable_size = 0;
+		d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
+		d->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
+		if (!d->hmap || !d->tmap)
+			return -ENOMEM;
+		rc = vgpu_handlemap_init(d->hmap);
+		if (rc == VGPU_OK)
+			rc = vgpu_tokenmap_init(d->tmap);
+		if (rc != VGPU_OK)
+			return rc;
+		d->rusd_va = dma_alloc_coherent(&d->pdev->dev, 4096,
+						&d->rusd_dma, GFP_KERNEL);
+		if (!d->rusd_va)
+			return -ENOMEM;
+		memset(d->rusd_va, 0, 4096);
+		pr_info("vgpu_rs: M4 GB20B 0FB host GSP-RM + Verus HandleMap/TokenMap READY on %s\n",
+			pci_name(d->pdev));
+		return 0;
+	}
 
 	rc = vgpu_rm_get_fb_regions(&d->boot, &mmio, &clk, &qops,
 				    d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
@@ -1663,10 +1960,12 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 			if (devcap2 & PCI_EXP_DEVCAP2_ATOMIC_COMP128)
 				ext.pcie_atomics_cpl_cap_mask |= 0x30u;
 		}
+#ifdef CONFIG_X86
 		if (boot_cpu_has(X86_FEATURE_HYPERVISOR)) {
 			ext.hypervisor_type = 3u; /* OS_HYPERVISOR_KVM */
 			ext.b_is_passthru = 1u;
 		}
+#endif
 		ext.b_clock_boost_supported = 0u;
 		rc = vgpu_wpr_encode_gb202_system_info(&sys_params, tmr_off, &ext,
 						       sys_info_buf, 1024, &sys_info_len);
@@ -1737,6 +2036,229 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 
 	/* 7. M4: Static info, host client, FB regions, Verus FbHeap! */
 	rc = run_m4_post_init(d, fb_bytes, 0ULL);
+	if (rc)
+		goto err_hw;
+	return 0;
+
+err_hw:
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	run_teardown_if_needed(d);
+out_tmp:
+	free_boot_staging(d);
+	return rc;
+}
+
+static int run_m3_1_gb20b_boot(struct vgpu_rs_dev *d,
+			       const struct firmware *fw_gsp,
+			       const struct firmware *fw_bundle)
+{
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
+	struct vgpu_elf_sections elf;
+	struct vgpu_gb20b_bundle_info binfo;
+	struct vgpu_system_info_params sys_params;
+	u8 *sys_info_buf = NULL, *reg_buf = NULL;
+	size_t sys_info_len = 0, reg_len = 0;
+	const u64 gsp_fw_heap_size = 0x08500000ULL; /* 133 MiB (stock 580.178.04 GB20B) */
+	const u64 sysmem_heap_size = 512ULL << 20;  /* 512 MiB SMMUv3 IOVA-contiguous */
+	int32_t rc;
+
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
+
+	/* 1. Parse GSP ELF (.fwsignature_gb20y) and "FGB1" GB20B SEC2/FMC/BL bundle. */
+	rc = vgpu_fw_parse_elf_profile(d->chip.profile_id, fw_gsp->data, fw_gsp->size, &elf);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB20B vgpu_fw_parse_elf_profile failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = vgpu_gb20b_parse_bundle(fw_bundle->data, fw_bundle->size, &binfo);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB20B vgpu_gb20b_parse_bundle failed rc=%d\n", rc);
+		return rc;
+	}
+	pr_info("vgpu_rs: GB20B ELF .fwimage=0x%llx sig=0x%llx | bundle v%u fmc=0x%x boot=0x%x (code=0x%x data=0x%x man=0x%x appVer=%u)\n",
+		elf.fwimage_size, elf.sig_size, binfo.version,
+		binfo.fmc_size, binfo.boot_size, binfo.boot_code_off,
+		binfo.boot_data_off, binfo.boot_manifest_off, binfo.boot_app_ver);
+
+	/* 2. Allocate contiguous DMA buffers: wpr_meta, fmc_boot_params, libos_args,
+	 *    gsp_args, bootloader, fmc_image, signature, radix3, 7 LIBOS3 logs, queue,
+	 *    and 512 MiB SMMUv3 IOVA-contiguous sysmem heap. */
+	rc = chunk_alloc(d->pdev, &d->wpr_meta, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->fmc_boot_params, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->libos_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->gsp_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->fmc,
+			 DIV_ROUND_UP(binfo.boot_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->fmc.va, fw_bundle->data + binfo.boot_off, binfo.boot_size);
+
+	rc = chunk_alloc(d->pdev, &d->fmc_image,
+			 DIV_ROUND_UP(binfo.fmc_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->fmc_image.va, fw_bundle->data + binfo.fmc_off, binfo.fmc_size);
+
+	rc = chunk_alloc(d->pdev, &d->signature, 1, true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->signature.va, fw_gsp->data + elf.sig_off, (size_t)elf.sig_size);
+
+	rc = radix3_build(d->pdev, &d->radix3, fw_gsp->data + elf.fwimage_off,
+			  elf.fwimage_size);
+	if (rc)
+		goto out_tmp;
+
+	rc = alloc_log_chunk(d->pdev, &d->login, true);
+	if (rc)
+		goto out_tmp;
+	rc = alloc_log_chunk(d->pdev, &d->logintr, true);
+	if (rc)
+		goto out_tmp;
+	rc = alloc_log_chunk(d->pdev, &d->logrm, true);
+	if (rc)
+		goto out_tmp;
+	rc = alloc_log_chunk(d->pdev, &d->logmnoc, true);
+	if (rc)
+		goto out_tmp;
+	rc = alloc_log_chunk(d->pdev, &d->logdbg, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->logroot, 1, true);
+	if (rc)
+		goto out_tmp;
+	log_chunk_fill_pa_table(&d->logroot);
+	rc = alloc_log_chunk(d->pdev, &d->logkrnl, true);
+	if (rc)
+		goto out_tmp;
+
+	rc = queue_init(d->pdev, &d->queue);
+	if (rc)
+		goto out_tmp;
+
+	rc = gb10_sysheap_alloc(d, sysmem_heap_size);
+	if (rc)
+		goto out_tmp;
+
+	/* 3. Encode LIBOS3 8-entry args, 88-byte GspArgs (+sysmemHeap), 0FB WprMeta, FMC boot params. */
+	rc = vgpu_gb20b_encode_libos_args(chunk_page_dma(&d->login, 0),
+					  chunk_page_dma(&d->logintr, 0),
+					  chunk_page_dma(&d->logrm, 0),
+					  chunk_page_dma(&d->logmnoc, 0),
+					  chunk_page_dma(&d->logdbg, 0),
+					  chunk_page_dma(&d->logroot, 0),
+					  chunk_page_dma(&d->logkrnl, 0),
+					  d->gsp_args.dma,
+					  d->libos_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_gb20b_encode_gsp_args(chunk_page_dma(&d->queue, 0),
+					d->gb10_sysheap_dma,
+					d->gb10_sysheap_size,
+					d->gsp_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_gb20b_encode_wpr_meta(chunk_page_dma(&d->radix3.table, 0),
+					elf.fwimage_size,
+					d->fmc.dma, binfo.boot_size,
+					d->signature.dma, elf.sig_size,
+					binfo.boot_code_off,
+					binfo.boot_data_off,
+					binfo.boot_manifest_off,
+					gsp_fw_heap_size,
+					d->wpr_meta.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_gb20b_encode_fmc_boot_params(d->wpr_meta.dma,
+					       d->libos_args.dma,
+					       d->fmc_boot_params.va,
+					       VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+
+	/* 4. Pre-boot RPCs: PTIMER + fn 72 (936 B GB20B AARCH64) + fn 73 (37-entry GB20B registry). */
+	sys_info_buf = kzalloc(1024, GFP_KERNEL);
+	reg_buf = kzalloc(2048, GFP_KERNEL);
+	if (!sys_info_buf || !reg_buf) {
+		rc = -ENOMEM;
+		goto out_tmp;
+	}
+	fill_system_info_params(&sys_params, d->pdev);
+	rc = vgpu_gb20b_encode_system_info(&sys_params, 0ULL,
+					   sys_info_buf, 1024, &sys_info_len);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_gb20b_encode_registry(reg_buf, 2048, &reg_len);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+
+	rc = vgpu_boot_preboot_rpcs(&d->boot, &mmio, &clk, &qops,
+				    sys_info_buf, sys_info_len,
+				    reg_buf, reg_len);
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	sys_info_buf = NULL;
+	reg_buf = NULL;
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB20B preboot RPCs FAILED rc=%d\n", rc);
+		goto out_tmp;
+	}
+	pr_info("vgpu_rs: GB20B preboot PTIMER + fn72 (%zu B, aarch64) + fn73 (%zu B) queued\n",
+		sys_info_len, reg_len);
+
+	/* 5. Stage 3d: SEC2 EMEM COT v2 -> GSP-FMC boot in 0FB unified sysmem! */
+	d->gsp_booted = true;
+	dma_wmb();
+	rc = vgpu_boot_gb20b_sec2_cot(&d->boot, &mmio, &clk,
+				      d->fmc_image.dma,
+				      d->fmc_boot_params.dma,
+				      binfo.boot_app_ver,
+				      fw_bundle->data + binfo.hash_off, 48u,
+				      fw_bundle->data + binfo.pkey_off, 384u,
+				      fw_bundle->data + binfo.sig_off, 384u);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB20B SEC2-COT boot FAILED rc=%d MB0=0x%08x MB1=0x%08x HWCFG2=0x%08x RISCV=0x%08x\n",
+		       rc, kmod_mmio_read32(d, 0x110040u),
+		       kmod_mmio_read32(d, 0x110044u),
+		       kmod_mmio_read32(d, 0x1100f4u),
+		       kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: GB20B SEC2-COT PASS! HWCFG2=0x%08x RISCV_CPUCTL=0x%08x\n",
+		kmod_mmio_read32(d, 0x1100f4u),
+		kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
+
+	/* Ring GSP command queue doorbell now that PRIV target mask is unlocked. */
+	kmod_mmio_write32(d, 0x00110c00u, 0u);
+
+	/* 6. Stage 3e: Wait for GSP-RM EV_INIT_DONE! */
+	rc = kmod_wait_gsp_init_done(d, &mmio, &clk, &qops, binfo.boot_app_ver);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: GB20B Stage 3e INIT_DONE FAILED rc=%d state=%u RISCV=0x%08x MB0=0x%08x\n",
+		       rc, vgpu_boot_state(&d->boot),
+		       kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl),
+		       kmod_mmio_read32(d, 0x110040u));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: GB20B 580.178.04 GSP-RM INIT_DONE PASS on %s (state=%u)\n",
+		pci_name(d->pdev), vgpu_boot_state(&d->boot));
+
+	/* Boost Tegra BPMP SoC clocks & ICC bandwidth to Fmax. */
+	gb10_clks_boost(d);
+
+	/* 7. M4: Static info, host client, Verus HandleMap/TokenMap (0FB). */
+	rc = run_m4_post_init(d, 0ULL, 0ULL);
 	if (rc)
 		goto err_hw;
 	return 0;
@@ -2022,9 +2544,11 @@ static void power_lock_dev(struct pci_dev *p)
 {
 	if (!p)
 		return;
+	pm_runtime_forbid(&p->dev);
 	pci_d3cold_disable(p);
 	pm_runtime_get_sync(&p->dev);
-	pci_set_power_state(p, PCI_D0);
+	if (p->current_state != PCI_D0 && p->current_state != PCI_UNKNOWN)
+		pci_set_power_state(p, PCI_D0);
 }
 
 static void power_unlock_dev(struct pci_dev *p)
@@ -2032,7 +2556,10 @@ static void power_unlock_dev(struct pci_dev *p)
 	if (!p)
 		return;
 	pm_runtime_put_sync(&p->dev);
-	pci_d3cold_enable(p);
+	if (p->device != 0x2e12) {
+		pci_d3cold_enable(p);
+		pm_runtime_allow(&p->dev);
+	}
 }
 
 static int parse_bdf(const char *s, int *dom, unsigned int *bus,
@@ -2152,15 +2679,13 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	rc = pci_enable_device(d->pdev);
 	if (rc)
 		return rc;
+	d->dev_enabled = true;
 	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0_id");
-	if (rc) {
-		pci_disable_device(d->pdev);
+	if (rc)
 		return rc;
-	}
 	id_map = ioremap(pci_resource_start(d->pdev, 0), VGPU_BAR0_ID_PROBE_LEN);
 	if (!id_map) {
 		pci_release_region(d->pdev, 0);
-		pci_disable_device(d->pdev);
 		return -ENOMEM;
 	}
 	memset(&cprobe, 0, sizeof(cprobe));
@@ -2174,7 +2699,6 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	cprobe.boot42_raw = ioread32(id_map + REG_PMC_BOOT_42_PROBE);
 	iounmap(id_map);
 	pci_release_region(d->pdev, 0);
-	pci_disable_device(d->pdev);
 
 	rc = vgpu_chip_detect_v1(&cprobe, &cinfo);
 	if (rc != VGPU_OK || cinfo.profile_id == VGPU_PROFILE_NONE) {
@@ -2184,13 +2708,14 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 		return rc != VGPU_OK ? rc : -EOPNOTSUPP;
 	}
 	if (bar0_len < cinfo.bar0_min_size ||
-	    cinfo.reg_pramin_base < 4u ||
-	    cinfo.pramin_size < 0x100000u ||
-	    cinfo.reg_pbus_bar0_window > cinfo.reg_pramin_base - 4u ||
-	    cinfo.reg_pramin_base >= cinfo.bar0_min_size ||
-	    cinfo.pramin_size >= cinfo.bar0_min_size - cinfo.reg_pramin_base ||
-	    cinfo.reg_pramin_base >= bar0_len ||
-	    cinfo.pramin_size >= bar0_len - cinfo.reg_pramin_base) {
+	    (cinfo.memory_model != VGPU_MEM_MODEL_UNIFIED_0FB &&
+	     (cinfo.reg_pramin_base < 4u ||
+	      cinfo.pramin_size < 0x100000u ||
+	      cinfo.reg_pbus_bar0_window > cinfo.reg_pramin_base - 4u ||
+	      cinfo.reg_pramin_base >= cinfo.bar0_min_size ||
+	      cinfo.pramin_size >= cinfo.bar0_min_size - cinfo.reg_pramin_base ||
+	      cinfo.reg_pramin_base >= bar0_len ||
+	      cinfo.pramin_size >= bar0_len - cinfo.reg_pramin_base))) {
 		pr_err("vgpu_rs: %s BAR0 length 0x%llx incompatible with descriptor (min=0x%x pramin=0x%x+0x%x)\n",
 		       pci_name(d->pdev), (u64)bar0_len, cinfo.bar0_min_size,
 		       cinfo.reg_pramin_base, cinfo.pramin_size);
@@ -2206,14 +2731,17 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	d->chip = cinfo;
 	d->chip_detected = true;
 
-	/* Only an accepted descriptor with ReBAR support advances to BAR1 resize. */
-	if (d->chip.supports_rebar_bar1)
+	/* Only an accepted descriptor with ReBAR support temporarily disables PCI
+	 * memory decoding to expand BAR1; 0FB SoC GPUs stay enabled continuously. */
+	if (d->chip.supports_rebar_bar1) {
+		pci_disable_device(d->pdev);
+		d->dev_enabled = false;
 		vgpu_rs_try_rebar_bar1(d->pdev);
-
-	rc = pci_enable_device(d->pdev);
-	if (rc)
-		return rc;
-	d->dev_enabled = true;
+		rc = pci_enable_device(d->pdev);
+		if (rc)
+			return rc;
+		d->dev_enabled = true;
+	}
 
 	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0");
 	if (rc)
@@ -2222,23 +2750,34 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 
 	bar0_phys = pci_resource_start(d->pdev, 0);
 	bar0_len = pci_resource_len(d->pdev, 0);
-	if (bar0_len < d->chip.bar0_min_size ||
-	    d->chip.reg_pramin_base >= bar0_len ||
-	    d->chip.pramin_size >= bar0_len - d->chip.reg_pramin_base) {
-		pr_err("vgpu_rs: %s unexpected post-ReBAR BAR0 length 0x%llx\n",
-		       pci_name(d->pdev), (u64)bar0_len);
-		return -EINVAL;
+	if (d->chip.pramin_size == 0) {
+		if (bar0_len < d->chip.bar0_min_size) {
+			pr_err("vgpu_rs: %s unexpected BAR0 length 0x%llx\n",
+			       pci_name(d->pdev), (u64)bar0_len);
+			return -EINVAL;
+		}
+		d->bar0_lo = ioremap(bar0_phys, bar0_len);
+		if (!d->bar0_lo)
+			return -ENOMEM;
+	} else {
+		if (bar0_len < d->chip.bar0_min_size ||
+		    d->chip.reg_pramin_base >= bar0_len ||
+		    d->chip.pramin_size >= bar0_len - d->chip.reg_pramin_base) {
+			pr_err("vgpu_rs: %s unexpected post-ReBAR BAR0 length 0x%llx\n",
+			       pci_name(d->pdev), (u64)bar0_len);
+			return -EINVAL;
+		}
+		d->bar0_lo = ioremap(bar0_phys, d->chip.reg_pramin_base);
+		d->pramin_wc = ioremap_wc(bar0_phys + d->chip.reg_pramin_base,
+					  d->chip.pramin_size);
+		if (!d->pramin_wc)
+			d->pramin_wc = ioremap(bar0_phys + d->chip.reg_pramin_base,
+					       d->chip.pramin_size);
+		d->bar0_hi = ioremap(bar0_phys + d->chip.reg_pramin_base + d->chip.pramin_size,
+				     bar0_len - (d->chip.reg_pramin_base + d->chip.pramin_size));
+		if (!d->bar0_lo || !d->pramin_wc || !d->bar0_hi)
+			return -ENOMEM;
 	}
-	d->bar0_lo = ioremap(bar0_phys, d->chip.reg_pramin_base);
-	d->pramin_wc = ioremap_wc(bar0_phys + d->chip.reg_pramin_base,
-				  d->chip.pramin_size);
-	if (!d->pramin_wc)
-		d->pramin_wc = ioremap(bar0_phys + d->chip.reg_pramin_base,
-				       d->chip.pramin_size);
-	d->bar0_hi = ioremap(bar0_phys + d->chip.reg_pramin_base + d->chip.pramin_size,
-			     bar0_len - (d->chip.reg_pramin_base + d->chip.pramin_size));
-	if (!d->bar0_lo || !d->pramin_wc || !d->bar0_hi)
-		return -ENOMEM;
 
 	/* Constrain IOMMU IOVAs to profile dma_mask_bits (40 bits on GA102): fits
 	 * inside every 40-bit (GP_BASE/PB/RAMIN) and 47-bit (GMMU V2 SYS_MEM)
@@ -2261,9 +2800,9 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	pci_set_master(d->pdev);
 
 	lmr = d->chip.reg_local_memory_range ? kmod_mmio_read32(d, d->chip.reg_local_memory_range) : 0;
-	fb_mb = kmod_mmio_read32(d, d->chip.reg_usable_fb_size_mb);
-	gfw = kmod_mmio_read32(d, d->chip.reg_gfw_boot_progress);
-	dbg = kmod_mmio_read32(d, d->chip.reg_fuse_gsp_debug_dis);
+	fb_mb = d->chip.reg_usable_fb_size_mb ? kmod_mmio_read32(d, d->chip.reg_usable_fb_size_mb) : 0;
+	gfw = d->chip.reg_gfw_boot_progress ? kmod_mmio_read32(d, d->chip.reg_gfw_boot_progress) : 0;
+	dbg = d->chip.reg_fuse_gsp_debug_dis ? kmod_mmio_read32(d, d->chip.reg_fuse_gsp_debug_dis) : 0;
 	gsp_fuse = d->chip.reg_gsp_ucode_fuse0 ? kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0) : 0;
 	sec2_fuse = d->chip.reg_sec2_ucode_fuse0 ? kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0) : 0;
 	fb_bytes = (uint64_t)fb_mb << 20;
@@ -2301,7 +2840,13 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	}
 
 	if (boot_gsp) {
-		if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
+		if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_SEC2_COT_0FB) {
+			if (!fw_fmc) {
+				rc = -EOPNOTSUPP;
+				goto out_fw;
+			}
+			rc = run_m3_1_gb20b_boot(d, fw_gsp, fw_fmc);
+		} else if (d->chip.boot_protocol == VGPU_BOOT_PROTO_BLACKWELL_FMC) {
 			if (!fw_fmc) {
 				rc = -EOPNOTSUPP;
 				goto out_fw;
@@ -2315,6 +2860,9 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 			rc = run_m3_1_full_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
 						fb_bytes);
 		}
+	} else if (d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
+		pr_info("vgpu_rs: M3.0 GB20B 0FB HARDWARE PROBE PASS on %s (state=%u)\n",
+			pci_name(d->pdev), vgpu_boot_state(&d->boot));
 	} else {
 		rc = vgpu_boot_wpr_layout(&d->boot, fb_bytes, fw_bl->size,
 					  fw_gsp->size, &wpr);
@@ -2382,9 +2930,15 @@ static int __init vgpu_rs_init(void)
 		return rc;
 	}
 
+	rc = vgpu_rs_mdev_compat_init();
+	if (rc)
+		return rc;
+
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
-	if (!d)
+	if (!d) {
+		vgpu_rs_mdev_compat_exit();
 		return -ENOMEM;
+	}
 
 	mutex_init(&d->rpc_lock);
 	spin_lock_init(&d->pf_stop_lock);
@@ -2398,6 +2952,7 @@ static int __init vgpu_rs_init(void)
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {
 		kfree(d);
+		vgpu_rs_mdev_compat_exit();
 		return -ENODEV;
 	}
 	/* PR #5: Pure PCI prefilter BEFORE power management, driver unbind, or
@@ -2408,23 +2963,38 @@ static int __init vgpu_rs_init(void)
 		       pci_name(d->pdev), d->pdev->vendor, d->pdev->device, rc);
 		pci_dev_put(d->pdev);
 		kfree(d);
+		vgpu_rs_mdev_compat_exit();
 		return rc;
 	}
 	d->sibling = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, 1));
 	if (d->pdev->bus && d->pdev->bus->self)
 		d->bridge = pci_dev_get(d->pdev->bus->self);
 
+	if (d->pdev->dev.power.runtime_status == RPM_SUSPENDED ||
+	    (d->bridge && d->bridge->dev.power.runtime_status == RPM_SUSPENDED)) {
+		pr_err("vgpu_rs: refusing claim of %s: GPU or root port is already RPM_SUSPENDED (set power/control=on while active first)\n",
+		       pci_name(d->pdev));
+		pci_dev_put(d->sibling);
+		pci_dev_put(d->bridge);
+		pci_dev_put(d->pdev);
+		kfree(d);
+		vgpu_rs_mdev_compat_exit();
+		return -EBUSY;
+	}
+
 	/* Rule #1: power-lock root port + sibling + GPU BEFORE unbinding driver. */
 	power_lock_dev(d->bridge);
 	power_lock_dev(d->sibling);
 	power_lock_dev(d->pdev);
 	d->pm_locked = true;
+	msleep(50);
 
 	device_release_driver(&d->pdev->dev);
 
 	rc = probe_target_gpu(d);
 	if (rc) {
 		cleanup_dev(d);
+		vgpu_rs_mdev_compat_exit();
 		return rc;
 	}
 
@@ -2438,6 +3008,7 @@ static void __exit vgpu_rs_exit(void)
 	vgpu_fault_test_exit();
 	cleanup_dev(g_dev);
 	g_dev = NULL;
+	vgpu_rs_mdev_compat_exit();
 	pr_info("vgpu_rs: unloaded cleanly\n");
 }
 

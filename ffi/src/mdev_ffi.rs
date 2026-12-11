@@ -169,12 +169,23 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_profile(
     fb_bytes: u64,
     profile_id: u32,
 ) -> i32 {
-    if storage.is_null() || !storage.is_aligned() || fb_bytes == 0 {
+    if storage.is_null() || !storage.is_aligned() {
         return VGPU_ERR_INVAL;
     }
     let model = match profile_from_id(profile_id) {
-        Some(SupportedProfile::Ga102Rtx3090) => GuestBar0Model::new(fb_bytes),
-        Some(SupportedProfile::Gb202Rtx5090) => GuestBar0Model::new_gb202(fb_bytes),
+        Some(SupportedProfile::Ga102Rtx3090) => {
+            if fb_bytes == 0 {
+                return VGPU_ERR_INVAL;
+            }
+            GuestBar0Model::new(fb_bytes)
+        }
+        Some(SupportedProfile::Gb202Rtx5090) => {
+            if fb_bytes == 0 {
+                return VGPU_ERR_INVAL;
+            }
+            GuestBar0Model::new_gb202(fb_bytes)
+        }
+        Some(SupportedProfile::Gb10DgxSpark) => GuestBar0Model::new_gb20b(),
         None => return VGPU_ERR_INVAL,
     };
     let val = VgpuGuestBar0 {

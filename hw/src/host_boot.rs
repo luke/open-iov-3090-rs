@@ -51,6 +51,7 @@ use crate::ga102::{
     gsp_ucode_fuse_reg, is_ga102_boot0, is_pri_error, sec2_ucode_fuse_reg, select_fuse_sig_idx,
 };
 use crate::fw::HSFW_FLCN_DMEM_VA_INVALID;
+use crate::gb10::{GB20B_ARCH_IMPL, sec2_boot_gsp_fmc, teardown_gb20b as gb20b_wait_gsp_halt};
 use crate::gb202::{
     GB202_ARCH_IMPL, GB202_FSP_BOOT_COMPLETE_OK, PRIV_ERR_TARGET_LOCKED,
     PRIV_ERR_TARGET_LOCKED_MASK, REG_GB202_THERM_I2CS_SCRATCH, fsp_boot_gsp_fmc,
@@ -379,6 +380,28 @@ impl HostBootFsm {
                     }
                 }
             }
+            SupportedProfile::Gb10DgxSpark => {
+                let arch_impl = (boot0.wrapping_shr(20) & 0x1ff)
+                    | ((boot0.wrapping_shr(8) & 1).wrapping_shl(9));
+                if arch_impl != GB20B_ARCH_IMPL {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::UnsupportedHardware);
+                }
+
+                let riscv_ctl = mmio.read32(REG_GSP_RISCV_CPUCTL);
+                let target_locked =
+                    (riscv_ctl & PRIV_ERR_TARGET_LOCKED_MASK) == PRIV_ERR_TARGET_LOCKED;
+                if !target_locked {
+                    if is_pri_error(riscv_ctl) {
+                        self.state = HostBootState::Faulted;
+                        return Err(HwError::PriError);
+                    }
+                    if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+                        self.state = HostBootState::Faulted;
+                        return Err(HwError::DirtyBoard);
+                    }
+                }
+            }
         }
 
         self.boot_0 = boot0;
@@ -666,16 +689,18 @@ impl HostBootFsm {
     ) -> Result<(), HwError> {
         let valid_state = match self.profile {
             SupportedProfile::Ga102Rtx3090 => self.state == HostBootState::FwsecFrtsDone,
-            SupportedProfile::Gb202Rtx5090 => self.state == HostBootState::BoardClean,
+            SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark => {
+                self.state == HostBootState::BoardClean
+            }
         };
         if !valid_state {
             return Err(HwError::InvalidParam);
         }
 
-        // Seed timer: GA102 writes PTIMER (0x9410/0x9400) if PLM bit 4 set;
+        // Seed timer: GA102 & GB20B write PTIMER (0x9410/0x9400) if PLM bit 4 set;
         // GB202 programs SCI_SYS_TIMER_OFFSET (0x118df8/0x118df4).
         match self.profile {
-            SupportedProfile::Ga102Rtx3090 => {
+            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Gb10DgxSpark => {
                 let ptimer_plm = read_mmio_checked(mmio, REG_PTIMER_PLM)?;
                 if (ptimer_plm & PTIMER_PLM_WRITE_BIT) != 0 {
                     let (lo, hi) = split_u64_le(clock.wall_time_ns());
@@ -862,6 +887,42 @@ impl HostBootFsm {
             fmc_image_dma,
             frts_sysmem_dma,
             frts_sysmem_size,
+            boot_args_dma,
+            bl_app_version,
+            hash,
+            pubkey,
+            sig,
+        ) {
+            self.state = HostBootState::Faulted;
+            return Err(err);
+        }
+        self.state = HostBootState::BooterLoaded;
+        Ok(())
+    }
+
+    /// **Stage 3d (GB20B SEC2 EMEM COT v2 -> GSP-FMC):** Executes the GB20B `0FB`
+    /// SEC2 Chain-of-Trust boot sequence after pre-boot RPCs are queued.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_gb20b_sec2_cot<M: Mmio, C: Clock>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        fmc_image_dma: u64,
+        boot_args_dma: u64,
+        bl_app_version: u32,
+        hash: &[u8],
+        pubkey: &[u8],
+        sig: &[u8],
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Gb10DgxSpark
+            || self.state != HostBootState::PrebootRpcsQueued
+        {
+            return Err(HwError::InvalidParam);
+        }
+        if let Err(err) = sec2_boot_gsp_fmc(
+            mmio,
+            clock,
+            fmc_image_dma,
             boot_args_dma,
             bl_app_version,
             hash,
@@ -1240,6 +1301,66 @@ impl HostBootFsm {
             }
             HostBootState::FwsecFrtsDone => {
                 fsp_clear_frts_sysmem(mmio);
+                self.state = HostBootState::Faulted;
+                Err(HwError::QuarantineRequired)
+            }
+        }
+    }
+
+    /// Clean GB20B (`0FB`) teardown: submits `UNLOADING_GUEST_DRIVER` (fn 47),
+    /// drains status queue for the fn 47 reply, and waits for GSP RISC-V natural halt.
+    pub fn teardown_gb20b<M: Mmio, C: Clock, Q: GspQueue>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        queue: &mut Q,
+        rx_buf: &mut [u8],
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Gb10DgxSpark {
+            return Err(HwError::InvalidParam);
+        }
+        match self.state {
+            HostBootState::TornDown => Ok(()),
+            HostBootState::Faulted => Err(HwError::QuarantineRequired),
+            HostBootState::Unchecked
+            | HostBootState::BoardClean
+            | HostBootState::PrebootRpcsQueued => {
+                self.state = HostBootState::TornDown;
+                Ok(())
+            }
+            HostBootState::RmInitDone => {
+                let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
+                self.submit_host_rpc(mmio, queue, FN_UNLOADING_GUEST_DRIVER, &unload_payload)?;
+                let t0 = clock.mono_us();
+                while clock.mono_us().saturating_sub(t0) < SUSPEND_TIMEOUT_US {
+                    match queue.poll_status(rx_buf)? {
+                        Some(n) => {
+                            if let Ok((_eh, rpc, _payload)) =
+                                decode_record(rx_buf.get(..n).unwrap_or(&[]))
+                                && rpc.function == FN_UNLOADING_GUEST_DRIVER
+                            {
+                                break;
+                            }
+                        }
+                        None => clock.delay_us(1_000),
+                    }
+                }
+                if let Err(err) = gb20b_wait_gsp_halt(mmio, clock) {
+                    self.state = HostBootState::Faulted;
+                    return Err(err);
+                }
+                self.state = HostBootState::TornDown;
+                Ok(())
+            }
+            HostBootState::BooterLoaded => {
+                if let Err(err) = gb20b_wait_gsp_halt(mmio, clock) {
+                    self.state = HostBootState::Faulted;
+                    return Err(err);
+                }
+                self.state = HostBootState::TornDown;
+                Ok(())
+            }
+            HostBootState::FwsecFrtsDone => {
                 self.state = HostBootState::Faulted;
                 Err(HwError::QuarantineRequired)
             }

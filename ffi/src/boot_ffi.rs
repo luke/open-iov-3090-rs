@@ -11,6 +11,11 @@ use vgpu_hw::fw::{
     stage_fwsec_v3_image,
 };
 use vgpu_hw::ga102::{FWSEC_CMD_FRTS, FWSEC_CMD_SB, WprLayout, decode_hsfw_fuse_version};
+use vgpu_hw::gb10::{
+    GB20B_GSP_SIG_SECTION, encode_gb20b_fmc_boot_params, encode_gb20b_gsp_args,
+    encode_gb20b_libos_args, encode_gb20b_registry, encode_gb20b_system_info,
+    encode_gb20b_wpr_meta, parse_gb20b_bundle,
+};
 use vgpu_hw::gb202::{
     GB202_GSP_SIG_SECTION, encode_gb202_wpr_meta, encode_gsp_fmc_boot_params, parse_fmc_elf,
 };
@@ -1044,6 +1049,7 @@ pub unsafe extern "C" fn vgpu_fw_parse_elf_profile(
     let sig_name: &[u8] = match profile_from_id(profile_id) {
         Some(SupportedProfile::Ga102Rtx3090) => b".fwsignature_ga10x",
         Some(SupportedProfile::Gb202Rtx5090) => GB202_GSP_SIG_SECTION.as_bytes(),
+        Some(SupportedProfile::Gb10DgxSpark) => GB20B_GSP_SIG_SECTION.as_bytes(),
         None => return VGPU_ERR_UNSUPPORTED,
     };
     #[allow(unsafe_code)]
@@ -1486,6 +1492,421 @@ pub unsafe extern "C" fn vgpu_boot_teardown_gb202(
     let rx = unsafe { core::slice::from_raw_parts_mut(rx_buf, rx_buf_len) };
 
     match fsm.teardown_gb202(&mut c_mmio, &mut c_clock, &mut c_queue, rx) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// C-layout mirror of [`vgpu_hw::gb10::Gb20bBundleInfo`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct VgpuGb20bBundleInfo {
+    pub version: u32,
+    pub hash_off: u32,
+    pub sig_off: u32,
+    pub pkey_off: u32,
+    pub fmc_off: u32,
+    pub fmc_size: u32,
+    pub boot_off: u32,
+    pub boot_size: u32,
+    pub boot_code_off: u32,
+    pub boot_data_off: u32,
+    pub boot_manifest_off: u32,
+    pub boot_app_ver: u32,
+}
+
+/// Parses a `"FGB1"` GB20B (`gb20b_boot_bundle.bin`) bundle.
+///
+/// # Safety
+/// `blob` must be readable for `blob_len` bytes; `out` must be aligned and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gb20b_parse_bundle(
+    blob: *const u8,
+    blob_len: usize,
+    out: *mut VgpuGb20bBundleInfo,
+) -> i32 {
+    if blob.is_null() || blob_len == 0 || out.is_null() || !out.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `blob` readable for `blob_len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts(blob, blob_len) };
+    match parse_gb20b_bundle(slice) {
+        Ok(b) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out` checked non-null and aligned.
+            unsafe {
+                ptr::write(
+                    out,
+                    VgpuGb20bBundleInfo {
+                        version: b.version,
+                        hash_off: b.hash_off,
+                        sig_off: b.sig_off,
+                        pkey_off: b.pkey_off,
+                        fmc_off: b.fmc_off,
+                        fmc_size: b.fmc_size,
+                        boot_off: b.boot_off,
+                        boot_size: b.boot_size,
+                        boot_code_off: b.boot_code_off,
+                        boot_data_off: b.boot_data_off,
+                        boot_manifest_off: b.boot_manifest_off,
+                        boot_app_ver: b.boot_app_ver,
+                    },
+                );
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes the 256-byte GB20B `0FB` `GspFwWprMeta`.
+///
+/// # Safety
+/// `out` must be writable for `out_cap >= 256` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_gb20b_encode_wpr_meta(
+    radix3_dma: u64,
+    radix3_size: u64,
+    bl_dma: u64,
+    bl_size: u64,
+    sig_dma: u64,
+    sig_size: u64,
+    bl_code_off: u32,
+    bl_data_off: u32,
+    bl_manifest_off: u32,
+    gsp_fw_heap_size: u64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap < WPR_META_SIZE {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `out` validated non-null and `out_cap >= WPR_META_SIZE`.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    dst.fill(0);
+    match encode_gb20b_wpr_meta(
+        &WprSysmemAddrs {
+            radix3_dma,
+            radix3_size,
+            bootloader_dma: bl_dma,
+            bootloader_size: bl_size,
+            signature_dma: sig_dma,
+            signature_size: sig_size,
+        },
+        &BootloaderOffsets {
+            code_off: bl_code_off,
+            data_off: bl_data_off,
+            manifest_off: bl_manifest_off,
+        },
+        gsp_fw_heap_size,
+        dst,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes `GSP_FMC_BOOT_PARAMS` (`80` bytes) for GB20B (`0FB`).
+///
+/// # Safety
+/// `out` must be writable for `out_cap >= 80` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gb20b_encode_fmc_boot_params(
+    wpr_meta_dma: u64,
+    libos_args_dma: u64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gb20b_fmc_boot_params(wpr_meta_dma, libos_args_dma, dst) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes all 8 LIBOS3 init-argument entries for GB20B (`580.178.04`).
+///
+/// # Safety
+/// `out` must be writable for `out_cap >= 288` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_gb20b_encode_libos_args(
+    loginit_dma: u64,
+    logintr_dma: u64,
+    logrm_dma: u64,
+    logmnoc_dma: u64,
+    logdbg_dma: u64,
+    logroot_dma: u64,
+    logkrnl_dma: u64,
+    gsp_args_dma: u64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gb20b_libos_args(
+        loginit_dma,
+        logintr_dma,
+        logrm_dma,
+        logmnoc_dma,
+        logdbg_dma,
+        logroot_dma,
+        logkrnl_dma,
+        gsp_args_dma,
+        dst,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes `580.178.04` GB20B `GSP_ARGUMENTS_CACHED` (88 bytes including sysmemHeapArgs).
+///
+/// # Safety
+/// `out` must be writable for `out_cap >= 88` bytes.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gb20b_encode_gsp_args(
+    queue_pt_dma: u64,
+    sysheap_dma: u64,
+    sysheap_size: u64,
+    out: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gb20b_gsp_args(queue_pt_dma, sysheap_dma, sysheap_size, dst) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes the 936-byte `580.178.04` GB20B `GspSystemInfo` (`fn 72`).
+///
+/// # Safety
+/// `params`, `out[..out_cap]`, and `out_len` must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gb20b_encode_system_info(
+    params: *const VgpuSystemInfoParams,
+    sys_timer_offset_ns: u64,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if params.is_null() || !params.is_aligned() || out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `params` checked non-null and aligned.
+    let p = unsafe { ptr::read(params) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    let hw_params = GspSystemInfoParams {
+        gpu_phys_addr: p.gpu_phys_addr,
+        gpu_phys_fb_addr: p.gpu_phys_fb_addr,
+        gpu_phys_inst_addr: p.gpu_phys_inst_addr,
+        nv_domain_bus_device_func: p.nv_domain_bus_device_func,
+        max_user_va: p.max_user_va,
+        pci_device_id: p.pci_device_id,
+        pci_sub_device_id: p.pci_sub_device_id,
+        pci_revision_id: p.pci_revision_id,
+        cl_pdb_properties: p.cl_pdb_properties,
+        b_gpu_behind_bridge: p.b_gpu_behind_bridge,
+        b_flr_supported: p.b_flr_supported,
+        chipset_l1ss_enable: p.chipset_l1ss_enable,
+        b_upstream_l0s_unsupported: p.b_upstream_l0s_unsupported,
+        b_upstream_l1_unsupported: p.b_upstream_l1_unsupported,
+        upstream_address_valid: p.upstream_address_valid,
+        fhb_bus_info: p.fhb_bus_info,
+        chipset_id_info: p.chipset_id_info,
+        b_is_primary: p.b_is_primary,
+        pcie_config_reg_link_cap: p.pcie_config_reg_link_cap,
+        host_page_size: p.host_page_size,
+    };
+    match encode_gb20b_system_info(&hw_params, sys_timer_offset_ns, dst) {
+        Ok(n) => {
+            if !out_len.is_null() && out_len.is_aligned() {
+                #[allow(unsafe_code)]
+                // SAFETY: `out_len` checked non-null and aligned.
+                unsafe {
+                    ptr::write(out_len, n);
+                }
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Encodes the `580.178.04` GB20B `PACKED_REGISTRY_TABLE` (`fn 73`).
+///
+/// # Safety
+/// `out[..out_cap]` must be writable; `out_len` must be aligned if non-null.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_gb20b_encode_registry(
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if out.is_null() || out_cap == 0 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let dst = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    match encode_gb20b_registry(dst) {
+        Ok(n) => {
+            if !out_len.is_null() && out_len.is_aligned() {
+                #[allow(unsafe_code)]
+                // SAFETY: `out_len` checked non-null and aligned.
+                unsafe {
+                    ptr::write(out_len, n);
+                }
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Stage 3d (GB20B SEC2 EMEM COT v2):** Boots GSP-FMC on DGX Spark (`0FB`).
+///
+/// # Safety
+/// All pointers and slice lengths must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_boot_gb20b_sec2_cot(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    fmc_image_dma: u64,
+    boot_args_dma: u64,
+    bl_app_version: u32,
+    hash: *const u8,
+    hash_len: usize,
+    pubkey: *const u8,
+    pubkey_len: usize,
+    sig: *const u8,
+    sig_len: usize,
+) -> i32 {
+    if hash.is_null() || pubkey.is_null() || sig.is_null() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees slices valid for given lengths.
+    let hash_s = unsafe { core::slice::from_raw_parts(hash, hash_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees slices valid for given lengths.
+    let pubkey_s = unsafe { core::slice::from_raw_parts(pubkey, pubkey_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees slices valid for given lengths.
+    let sig_s = unsafe { core::slice::from_raw_parts(sig, sig_len) };
+
+    match fsm.step_gb20b_sec2_cot(
+        &mut c_mmio,
+        &mut c_clock,
+        fmc_image_dma,
+        boot_args_dma,
+        bl_app_version,
+        hash_s,
+        pubkey_s,
+        sig_s,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Clean Teardown (GB20B `0FB`):** Sends `fn 47`, drains status queue for fn 47
+/// reply, and waits for GSP RISC-V natural halt.
+///
+/// # Safety
+/// All callback pointers and `rx_buf[..rx_buf_len]` must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_boot_teardown_gb20b(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    queue: *const VgpuQueueOps,
+    rx_buf: *mut u8,
+    rx_buf_len: usize,
+) -> i32 {
+    if rx_buf.is_null() || rx_buf_len < 4096 {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CQueue::from_ptr` validates callbacks.
+    let mut c_queue = match unsafe { CQueue::from_ptr(queue) } {
+        Ok(q) => q,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable slice.
+    let rx = unsafe { core::slice::from_raw_parts_mut(rx_buf, rx_buf_len) };
+
+    match fsm.teardown_gb20b(&mut c_mmio, &mut c_clock, &mut c_queue, rx) {
         Ok(()) => VGPU_OK,
         Err(e) => map_hw_error(e),
     }

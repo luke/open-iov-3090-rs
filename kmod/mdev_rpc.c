@@ -1058,16 +1058,11 @@ static int32_t mdev_rpc_alloc_chan_prep_shadow_cb(void *vctx,
 	if (vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SHADOW_EXHAUST))
 		return VGPU_ERR_BUF_TOO_SMALL;
 
-	if (guest_inst_base) {
-		init_inst = kmalloc(PAGE_SIZE, GFP_KERNEL);
-		if (init_inst) {
-			if (mdev_guest_mem_rw(m, guest_inst_base, guest_inst_is_sys != 0u,
-					      init_inst, PAGE_SIZE, false) != 0) {
-				kfree(init_inst);
-				init_inst = NULL;
-			}
-		}
-	}
+	(void)guest_inst_base;
+	(void)guest_inst_is_sys;
+	/* Never copy untrusted guest RAMIN bytes into host-owned shadow hw_inst_cpu;
+	 * vgpu_ce_shadow_alloc_slot initializes hw_inst_cpu from zero with all 64
+	 * subcontext PDBs marked INVALID. */
 
 	{
 		unsigned long slot_ul;
@@ -1282,6 +1277,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			 * chan_lock -> pin_lock) BEFORE publishing ch->active=true, and keep
 			 * rpc_alloc_inflight=true until AFTER ch->active=true is visible so
 			 * there is zero unguarded handoff gap (Astra R7 #10). */
+			u64 tx_host_dmas[2] = { 0, 0 };
+			u32 tx_host_cnt = 0;
+
 			mutex_lock(&m->pin_lock);
 			alloc_cnt = min_t(u32, m->rpc_alloc_pin_cnt,
 					  ARRAY_SIZE(ch->ctrl_sys_ranges));
@@ -1290,14 +1288,26 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				alloc_hi[ri] = m->rpc_alloc_pin_hi[ri];
 			}
 			alloc_ovf = m->rpc_alloc_pin_ovf;
+			tx_host_cnt = min_t(u32, m->rpc_alloc_host_inst_cnt,
+					    ARRAY_SIZE(tx_host_dmas));
+			for (ri = 0; ri < tx_host_cnt; ri++)
+				tx_host_dmas[ri] = m->rpc_alloc_host_inst_dma[ri];
+			m->rpc_alloc_host_inst_cnt = 0u;
 			mutex_unlock(&m->pin_lock);
 
 			void *host_inst_cpu = NULL;
 			size_t host_inst_sz = 0;
+			u64 host_ramfc_dma = 0;
 
 			if (info->host_inst_dma)
 				host_inst_cpu = mdev_find_contig_cpu_by_dma(m, info->host_inst_dma,
 									    &host_inst_sz);
+			for (ri = 0; ri < tx_host_cnt; ri++) {
+				if (tx_host_dmas[ri] && tx_host_dmas[ri] != info->host_inst_dma) {
+					host_ramfc_dma = tx_host_dmas[ri];
+					break;
+				}
+			}
 
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			prev_submit = ch->submit;
@@ -1310,6 +1320,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->hw_inst_cpu = host_inst_cpu;
 			ch->hw_inst_dma = (dma_addr_t)info->host_inst_dma;
 			ch->hw_inst_sz = host_inst_sz;
+			ch->hw_ramfc_dma = (dma_addr_t)host_ramfc_dma;
 			if (ch->shadow) {
 				ch->shadow->owner_vm_gen = m->generation;
 				ch->shadow->owner_root = info->hc;
@@ -2125,6 +2136,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 
 	(void)hp;
 	if (hr == ho) {
+		u32 freed_host_cnt = 0;
+
 		mutex_lock(&m->map_lock);
 		vgpu_handlemap_remove(m->hmap, m->vm_id, m->generation, hr, NULL);
 		mutex_unlock(&m->map_lock);
@@ -2151,6 +2164,14 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				m->chans[k].pending_submit_seq = 0ULL;
 				m->chans[k].pending_submit_canceled = false;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
+				if (m->chans[k].hw_inst_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
+					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)m->chans[k].hw_inst_dma;
+				if (m->chans[k].hw_ramfc_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
+					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)m->chans[k].hw_ramfc_dma;
+				m->chans[k].hw_inst_cpu = NULL;
+				m->chans[k].hw_inst_dma = 0;
+				m->chans[k].hw_inst_sz = 0;
+				m->chans[k].hw_ramfc_dma = 0;
 				m->chans[k].active = false;
 				m->chans[k].inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -2185,13 +2206,16 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (had_unres && !matched_unres)
 				vgpu_fault_note_unrelated_free(true);
 		}
-		if (!list_empty(&m->shadow_confirmed_free)) {
+		if (!list_empty(&m->shadow_confirmed_free) || freed_host_cnt > 0u) {
 			dma_wmb();
 			if (!m->teardown_quarantined &&
 			    !READ_ONCE(m->parent->pf_fatal_reset) &&
 			    READ_ONCE(m->parent->pf_stop_state) == VGPU_PF_STOP_RUNNING &&
 			    mdev_flush_phys_mmu(m->parent) == 0) {
-				mdev_dispose_confirmed_shadows_locked(m, true, true);
+				if (!list_empty(&m->shadow_confirmed_free))
+					mdev_dispose_confirmed_shadows_locked(m, true, true);
+				for (k = 0; k < freed_host_cnt; k++)
+					mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[k]);
 			} else {
 				m->teardown_quarantined = true;
 			}
@@ -2199,6 +2223,8 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 		mdev_note_unresolved_shadow_stats_locked(m);
 		mutex_unlock(&m->chan_lock);
 	} else {
+		u32 freed_host_cnt = 0;
+
 		mutex_lock(&m->chan_lock);
 		for (k = 0; k < ARRAY_SIZE(m->tsgs); k++) {
 			if (m->tsgs[k].active && m->tsgs[k].hc == hr &&
@@ -2225,6 +2251,14 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				ch->pending_submit_seq = 0ULL;
 				ch->pending_submit_canceled = false;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
+				if (ch->hw_inst_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
+					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)ch->hw_inst_dma;
+				if (ch->hw_ramfc_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
+					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)ch->hw_ramfc_dma;
+				ch->hw_inst_cpu = NULL;
+				ch->hw_inst_dma = 0;
+				ch->hw_inst_sz = 0;
+				ch->hw_ramfc_dma = 0;
 				ch->active = false;
 				ch->inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -2251,13 +2285,16 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (had_unres && !matched_unres)
 				vgpu_fault_note_unrelated_free(false);
 		}
-		if (!list_empty(&m->shadow_confirmed_free)) {
+		if (!list_empty(&m->shadow_confirmed_free) || freed_host_cnt > 0u) {
 			dma_wmb();
 			if (!m->teardown_quarantined &&
 			    !READ_ONCE(m->parent->pf_fatal_reset) &&
 			    READ_ONCE(m->parent->pf_stop_state) == VGPU_PF_STOP_RUNNING &&
 			    mdev_flush_phys_mmu(m->parent) == 0) {
-				mdev_dispose_confirmed_shadows_locked(m, true, true);
+				if (!list_empty(&m->shadow_confirmed_free))
+					mdev_dispose_confirmed_shadows_locked(m, true, true);
+				for (k = 0; k < freed_host_cnt; k++)
+					mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[k]);
 			} else {
 				m->teardown_quarantined = true;
 			}
@@ -2322,6 +2359,7 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 				      uint64_t mirror_dma)
 {
 	struct vgpu_rs_mdev *m = vctx;
+	u32 ci;
 
 	if (slot_idx < 0 || (u32)slot_idx >= ARRAY_SIZE(m->set_pd3))
 		return;
@@ -2333,6 +2371,26 @@ static void mdev_rpc_set_pd_commit_cb(void *vctx, int32_t slot_idx, uint32_t hc,
 	m->set_pd3[slot_idx].is_sys = (pdb_sys != 0u);
 	m->set_pd3[slot_idx].mirror_dma = mirror_dma;
 	m->set_pd3[slot_idx].active = true;
+	/* Invalidate cached PDB state on affected channels so next VAS sync
+	 * adopts the newly bound page directory instead of restoring an old one. */
+	for (ci = 0; ci < m->chan_hi_water; ci++) {
+		struct vgpu_guest_chan *ch = &m->chans[ci];
+		unsigned long pflags;
+		if (!ch->active || ch->hc != hc)
+			continue;
+		if (hvas && ch->h_vaspace && ch->h_vaspace != hvas)
+			continue;
+		spin_lock_irqsave(&m->pdb_lock, pflags);
+		ch->guest_pdb_valid = false;
+		ch->mirror_installed = false;
+		ch->pdb_unset = false;
+		memset(ch->guest_pdb, 0, sizeof(ch->guest_pdb));
+		ch->mirror_pd3_dma = 0;
+		ch->pdb_epoch++;
+		ch->pd3_cache_gen = 0;
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	}
+	atomic_inc(&m->va_tlb_gen);
 	atomic_set(&m->pt_vram_dirty, 1);
 	mutex_unlock(&m->chan_lock);
 }
@@ -2348,6 +2406,33 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 		    (!hvas || m->set_pd3[i].hvas == hvas))
 			m->set_pd3[i].active = false;
 	}
+	/* Clear cached PDB and mark affected channels unset so VAS sync cannot
+	 * treat the cleared hardware PDB as drift and reinstall an unset root. */
+	for (i = 0; i < m->chan_hi_water; i++) {
+		struct vgpu_guest_chan *ch = &m->chans[i];
+		unsigned long pflags;
+		if (!ch->active || ch->hc != hc)
+			continue;
+		if (hvas && ch->h_vaspace && ch->h_vaspace != hvas)
+			continue;
+		spin_lock_irqsave(&m->pdb_lock, pflags);
+		ch->guest_pdb_valid = false;
+		ch->mirror_installed = false;
+		ch->pdb_unset = true;
+		memset(ch->guest_pdb, 0, sizeof(ch->guest_pdb));
+		ch->mirror_pd3_dma = 0;
+		ch->pdb_epoch++;
+		ch->pd3_cache_gen = 0;
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		if (ch->shadow && ch->shadow->hw_inst_cpu) {
+			memset((u8 *)ch->shadow->hw_inst_cpu + 0x200u, 0, 8u);
+			dma_wmb();
+		} else if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
+			memset((u8 *)ch->hw_inst_cpu + 0x200u, 0, 8u);
+			dma_wmb();
+		}
+	}
+	atomic_inc(&m->va_tlb_gen);
 	mutex_unlock(&m->chan_lock);
 }
 
@@ -2425,6 +2510,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		} else {
 			m->rpc_alloc_pin_cnt = 0u;
 			m->rpc_alloc_pin_ovf = false;
+			m->rpc_alloc_host_inst_cnt = 0u;
 			m->rpc_alloc_tx_id++;
 			m->rpc_alloc_guest_hc = (payload_len >= 4u) ? get_unaligned_le32(payload + 0u) : 0u;
 			m->rpc_alloc_hp = (payload_len >= 8u) ? get_unaligned_le32(payload + 4u) : 0u;
@@ -2468,6 +2554,9 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			mutex_unlock(&m->chan_lock);
 		}
 
+		u64 rb_host_dmas[2] = { 0, 0 };
+		u32 rb_host_cnt = 0, rbi;
+
 		mutex_lock(&m->pin_lock);
 		/* Keep root-allocation uncertainty separate from child-object uncertainty
 		 * under an already-tracked root (Astra PR #4 Round-2 #1). Only an ambiguous
@@ -2482,10 +2571,22 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			if (m->rpc_alloc_pin_cnt > 0u || m->rpc_alloc_pin_ovf || !parent_root_tracked)
 				m->rpc_alloc_untracked = true;
 		}
+		/* Roll back uncommitted 0FB host-owned inst/ramfc coherent buffers when
+		 * the ALLOC was never submitted or definitively rejected by firmware. */
+		if (m->rpc_alloc_host_inst_cnt > 0u &&
+		    (!m->rpc_alloc_submitted || m->rpc_alloc_definitely_rejected)) {
+			rb_host_cnt = min_t(u32, m->rpc_alloc_host_inst_cnt,
+					    ARRAY_SIZE(rb_host_dmas));
+			for (rbi = 0; rbi < rb_host_cnt; rbi++)
+				rb_host_dmas[rbi] = m->rpc_alloc_host_inst_dma[rbi];
+		}
+		m->rpc_alloc_host_inst_cnt = 0u;
 		m->rpc_alloc_inflight = false;
 		m->rpc_alloc_submitted = false;
 		m->rpc_alloc_ambiguous_reply = false;
 		mutex_unlock(&m->pin_lock);
+		for (rbi = 0; rbi < rb_host_cnt; rbi++)
+			mdev_free_contig_by_dma(m, rb_host_dmas[rbi]);
 		wake_up_all(&m->alloc_wq);
 	}
 	if (fn == RPC_FN_UNLOAD_GUEST && mdev_is_v3(m)) {

@@ -274,8 +274,15 @@ elf-audit:
 		exit 1; \
 	fi
 	@if [ "$(ARCH_HOST)" = "aarch64" ]; then \
-		if objdump -d vgpu_rs_rust.o_shipped | awk '/^[[:space:]]+[0-9a-f]+:/ {sub(/<.*>/, ""); print $$3, $$4, $$5, $$6}' | grep -Eq '\b([xw]18|q[0-9]+|v[0-9]+\.|fmov|fadd|fmul|fcmp)\b'; then \
-			echo "ELF AUDIT FAIL: forbidden ARM64 x18 (SCS) or FP/NEON instruction found in vgpu_rs_rust.o_shipped!" >&2; \
+		set -eu; \
+		tmp=$$(mktemp -d); \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		objdump -d vgpu_rs_rust.o_shipped > "$$tmp/dis.s"; \
+		if awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ { \
+				sub(/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); \
+				sub(/<.*>/, ""); sub(/\/\/.*/, ""); print \
+			}' "$$tmp/dis.s" | grep -Eq '\b([xw]18|[bhsdqvz][0-9]+|p[0-9]+|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b'; then \
+			echo "ELF AUDIT FAIL: forbidden ARM64 x18 (SCS) or FP/SIMD instruction found in vgpu_rs_rust.o_shipped!" >&2; \
 			exit 1; \
 		fi; \
 	fi

@@ -61,6 +61,8 @@ jobs:
           cp kmod/Kbuild "${PKG_DIR}/"
           cp \
             kmod/vgpu_rs_kmod.c \
+            kmod/mdev_compat.c \
+            kmod/mdev_compat.h \
             kmod/mdev_vfio.c \
             kmod/mdev_mmu.c \
             kmod/mdev_ce.c \

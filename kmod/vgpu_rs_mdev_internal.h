@@ -417,14 +417,16 @@ struct vgpu_rs_mdev {
 		u64 ce_dirty_pages[32];
 		bool guest_pdb_valid;
 		bool mirror_installed;
+		bool pdb_unset;
 		bool inst_protected;
 		bool is_golden_emul;
 		bool is_shadowed;
 		bool shadow_sem_restore_pending; /* emit 5-dw sticky host_sem prefix on next shadow batch (Astra PR4 R5 #1) */
 		struct vgpu_ce_shadow_chan *shadow;
-		void *hw_inst_cpu;     /* 0FB host-owned coherent instance block copy (never guest-mapped) */
+		void *hw_inst_cpu;     /* 0FB host-owned coherent instance block (never guest-mapped) */
 		dma_addr_t hw_inst_dma;
 		size_t hw_inst_sz;
+		dma_addr_t hw_ramfc_dma; /* optional distinct 0FB coherent RAMFC buffer owned by this channel */
 		struct vgpu_chan_submit_state submit;
 		struct {
 			u64 lo;
@@ -519,6 +521,9 @@ struct vgpu_rs_mdev {
 	struct list_head shadow_confirmed_free;  /* protected by chan_lock: confirmed destroyed in FW */
 	struct list_head shadow_unresolved_free; /* protected by chan_lock: ambiguous FW ownership */
 	u32 rpc_alloc_guest_hc;                  /* protected by pin_lock: guest root of active ALLOC */
+	u64 rpc_alloc_host_inst_dma[2];          /* protected by pin_lock: 0FB coherent inst/ramfc buffers of active ALLOC */
+	u32 rpc_alloc_host_inst_cnt;
+	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 2]; /* protected by chan_lock: scratch for channel FREE reclaim */
 	struct vgpu_db_lat_hist prof_db_lat;
 	u64 prof_shadow_copied_bytes;
 	u64 prof_shadow_stalls;
@@ -659,6 +664,8 @@ int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 				  const char *tag, bool record_alloc, u64 *out_dma);
 int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
 void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz);
+void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma);
+void mdev_msix_flush_pending(struct vgpu_rs_mdev *m);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
 
@@ -920,6 +927,17 @@ static inline u64 mdev_bar0_size(const struct vgpu_rs_mdev *m)
 static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 {
 	return mdev_is_v3(m) ? VGPU_MDEV_PCFG_OFF_GB202 : VGPU_MDEV_PCFG_OFF;
+}
+
+#define VGPU_MDEV_MAX_CONTIG_BUFS 512u
+
+static inline u32 mdev_msix_cap_off(const struct vgpu_rs_mdev *m)
+{
+	if (mdev_is_zero_fb(m))
+		return 0xb0u;
+	if (mdev_is_v3(m))
+		return 0xa0u;
+	return 0x68u;
 }
 
 extern bool vgpu_gb202_bar1_ept;

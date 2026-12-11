@@ -254,6 +254,11 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 			m->pci_cfg[off + i] = (u8)((m->pci_cfg[off + i] & ~wmask) |
 						   (src[i] & wmask));
 	}
+	{
+		u32 msix_ctl_off = mdev_msix_cap_off(m) + 2u;
+		if (off < msix_ctl_off + 2u && off + (loff_t)len > msix_ctl_off)
+			mdev_msix_flush_pending(m);
+	}
 }
 
 /* -------------------------------------------------------------------------
@@ -1153,7 +1158,11 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 		u32 msix_tbl_sz = mdev_max_irqs(m) * 16u;
 
 		if (off >= msix_tbl_off && off + count <= msix_tbl_off + msix_tbl_sz) {
+			unsigned long irq_flags;
+			spin_lock_irqsave(&m->irq_lock, irq_flags);
 			memcpy((u8 *)m->msix_table + (off - msix_tbl_off), src, count);
+			spin_unlock_irqrestore(&m->irq_lock, irq_flags);
+			mdev_msix_flush_pending(m);
 			return;
 		}
 	}

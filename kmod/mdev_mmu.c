@@ -964,16 +964,20 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	u32 new_pdb[2];
 	u8 snap_pdb[8];
 	unsigned long pflags;
-	bool pdb_valid;
+	bool pdb_valid, pdb_unset;
 	int snap_rc;
 
 	if (!ch || !ch->active || !ch->inst_base)
 		return 0;
 
 	spin_lock_irqsave(&m->pdb_lock, pflags);
+	pdb_unset = ch->pdb_unset;
 	pdb_valid = ch->guest_pdb_valid;
 	memcpy(snap_pdb, ch->guest_pdb, sizeof(snap_pdb));
 	spin_unlock_irqrestore(&m->pdb_lock, pflags);
+
+	if (pdb_unset)
+		return 0;
 
 	if (!pdb_valid) {
 		if (mdev_guest_mem_rw(m, ch->inst_base + 0x200u, ch->inst_is_sys,
@@ -1757,6 +1761,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 							atomic_inc(&m->va_tlb_gen);
 						}
 						ch->guest_pdb_valid = true;
+						ch->pdb_unset = false;
 						atomic_set(&m->pt_vram_dirty, 1);
 					}
 				}

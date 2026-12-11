@@ -64,20 +64,63 @@ static struct mdev_type *g_mdev_type_ptrs[4] = {
  * IRQ injection helpers
  * ------------------------------------------------------------------------- */
 
+static bool mdev_msix_vec_masked_locked(const struct vgpu_rs_mdev *m, u32 vec)
+{
+	u32 cap = mdev_msix_cap_off(m);
+	u16 msg_ctl = get_unaligned_le16(m->pci_cfg + cap + 2u);
+
+	if (msg_ctl & BIT(14)) /* Function Mask */
+		return true;
+	if (vec < VGPU_MDEV_MAX_IRQS && (m->msix_table[vec * 4u + 3u] & 1u))
+		return true;
+	return false;
+}
+
+void mdev_msix_flush_pending(struct vgpu_rs_mdev *m)
+{
+	unsigned long flags;
+	u32 max_irqs = mdev_max_irqs(m);
+	u32 v;
+
+	spin_lock_irqsave(&m->irq_lock, flags);
+	if (m->msix_enabled && m->msix_pba) {
+		for (v = 0; v < max_irqs; v++) {
+			if (!(m->msix_pba & BIT_ULL(v)))
+				continue;
+			if (mdev_msix_vec_masked_locked(m, v))
+				continue;
+			m->msix_pba &= ~BIT_ULL(v);
+			if (m->msix_efds[v])
+				eventfd_signal(m->msix_efds[v]);
+			else if (m->msix_efds[0])
+				eventfd_signal(m->msix_efds[0]);
+		}
+	}
+	spin_unlock_irqrestore(&m->irq_lock, flags);
+}
+
 void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector)
 {
 	unsigned long flags;
 	struct eventfd_ctx *efd = NULL;
+	u32 max_irqs = mdev_max_irqs(m);
 
 	spin_lock_irqsave(&m->irq_lock, flags);
-	if (m->msix_enabled && vector < VGPU_MDEV_MAX_IRQS && m->msix_efds[vector])
-		efd = m->msix_efds[vector];
-	else if (m->msix_enabled && m->msix_efds[0])
-		efd = m->msix_efds[0];
-	else if (m->msi_enabled && m->msi_efd)
+	if (m->msix_enabled) {
+		u32 target = (vector < max_irqs && m->msix_efds[vector]) ? vector : 0u;
+		if (mdev_msix_vec_masked_locked(m, target)) {
+			if (target < max_irqs)
+				m->msix_pba |= BIT_ULL(target);
+			spin_unlock_irqrestore(&m->irq_lock, flags);
+			return;
+		}
+		if (target < max_irqs && m->msix_efds[target])
+			efd = m->msix_efds[target];
+	} else if (m->msi_enabled && m->msi_efd) {
 		efd = m->msi_efd;
-	else if (m->intx_efd)
+	} else if (m->intx_efd) {
 		efd = m->intx_efd;
+	}
 	if (efd)
 		eventfd_signal(efd);
 	spin_unlock_irqrestore(&m->irq_lock, flags);
@@ -635,20 +678,32 @@ int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma
 	void *cpu;
 	dma_addr_t dma = 0;
 
+	(void)gpa;
 	if (!m || !d || !d->pdev || !out_dma || !gpa || !size || size > (1ULL << 20))
 		return -EINVAL;
+	mutex_lock(&m->pin_lock);
+	if (m->contig_buf_count >= VGPU_MDEV_MAX_CONTIG_BUFS ||
+	    m->rpc_alloc_host_inst_cnt >= ARRAY_SIZE(m->rpc_alloc_host_inst_dma)) {
+		mutex_unlock(&m->pin_lock);
+		return -ENOSPC;
+	}
+	mutex_unlock(&m->pin_lock);
+
 	alloc_sz = PAGE_ALIGN((size_t)size);
 	cpu = dma_alloc_coherent(&d->pdev->dev, alloc_sz, &dma, GFP_KERNEL);
 	if (!cpu)
 		return -ENOMEM;
+	/* Build hardware RAMIN/RAMFC strictly from zero (never copy untrusted guest
+	 * bytes that could smuggle subcontext PDBs or SC_PDB_VALID). Mark all 64
+	 * subcontext PDB entries INVALID (0x1 at 0x2a0 + i*16) when size covers RAMIN. */
 	memset(cpu, 0, alloc_sz);
-	if (vfio_dma_rw(&m->vdev, gpa, cpu, (size_t)size, false) != 0) {
-		dma_free_coherent(&d->pdev->dev, alloc_sz, cpu, dma);
-		return -EIO;
+	if (alloc_sz >= 0x6a0u) {
+		u32 sci;
+		for (sci = 0; sci < 64u; sci++) {
+			u32 inv = 0x00000001u;
+			memcpy((u8 *)cpu + 0x2a0u + sci * 16u, &inv, 4u);
+		}
 	}
-	/* Never expose raw unmirrored guest PDB bytes at +0x200 before VAS mirroring. */
-	if (alloc_sz >= 0x208u)
-		memset((u8 *)cpu + 0x200u, 0, 8u);
 	dma_wmb();
 	ce = kzalloc(sizeof(*ce), GFP_KERNEL);
 	if (!ce) {
@@ -659,11 +714,43 @@ int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma
 	ce->dma = dma;
 	ce->size = alloc_sz;
 	mutex_lock(&m->pin_lock);
+	if (m->contig_buf_count >= VGPU_MDEV_MAX_CONTIG_BUFS ||
+	    m->rpc_alloc_host_inst_cnt >= ARRAY_SIZE(m->rpc_alloc_host_inst_dma)) {
+		mutex_unlock(&m->pin_lock);
+		kfree(ce);
+		dma_free_coherent(&d->pdev->dev, alloc_sz, cpu, dma);
+		return -ENOSPC;
+	}
 	list_add_tail(&ce->lnode, &m->contig_list);
 	m->contig_buf_count++;
+	m->rpc_alloc_host_inst_dma[m->rpc_alloc_host_inst_cnt++] = (u64)dma;
 	mutex_unlock(&m->pin_lock);
 	*out_dma = (u64)dma;
 	return 0;
+}
+
+void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma)
+{
+	struct vgpu_rs_dev *d = m ? m->parent : NULL;
+	struct vgpu_contig_entry *ce, *tmp, *found = NULL;
+
+	if (!m || !d || !d->pdev || !dma)
+		return;
+	mutex_lock(&m->pin_lock);
+	list_for_each_entry_safe(ce, tmp, &m->contig_list, lnode) {
+		if ((u64)ce->dma == dma) {
+			list_del(&ce->lnode);
+			if (m->contig_buf_count > 0u)
+				m->contig_buf_count--;
+			found = ce;
+			break;
+		}
+	}
+	mutex_unlock(&m->pin_lock);
+	if (found) {
+		dma_free_coherent(&d->pdev->dev, found->size, found->cpu, found->dma);
+		kfree(found);
+	}
 }
 
 void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz)
@@ -1836,9 +1923,16 @@ static int vgpu_vfio_set_irqs(struct vgpu_rs_mdev *m, unsigned long arg)
 	}
 	if (!(hdr.flags & VFIO_IRQ_SET_DATA_EVENTFD))
 		return 0;
-	if (hdr.count == 0 || hdr.start >= VGPU_MDEV_MAX_IRQS ||
-	    hdr.count > VGPU_MDEV_MAX_IRQS - hdr.start)
-		return -EINVAL;
+	{
+		u32 max_irqs = (hdr.index == VFIO_PCI_MSIX_IRQ_INDEX) ? mdev_max_irqs(m) : 1u;
+		if (hdr.index != VFIO_PCI_INTX_IRQ_INDEX &&
+		    hdr.index != VFIO_PCI_MSI_IRQ_INDEX &&
+		    hdr.index != VFIO_PCI_MSIX_IRQ_INDEX)
+			return -EINVAL;
+		if (hdr.count == 0 || hdr.start >= max_irqs ||
+		    hdr.count > max_irqs - hdr.start)
+			return -EINVAL;
+	}
 	if (hdr.argsz < minsz + hdr.count * sizeof(s32))
 		return -EINVAL;
 

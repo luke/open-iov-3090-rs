@@ -24,7 +24,7 @@
 )]
 
 use vgpu_core::arch::{
-    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090, profile_from_id, profile_is_ce_class,
+    VGPU_PROFILE_GA102_RTX3090, profile_from_id, profile_is_ce_class,
     profile_shadow_launch_dma_valid,
 };
 use vgpu_core::ce_precopy::{
@@ -836,14 +836,22 @@ fn remap_comp_multipliers(val: u32, remap_comp: u32) -> (u64, u64) {
     (csz.saturating_mul(src_comp), csz.saturating_mul(dst_comp))
 }
 
+/// True on Blackwell profiles (GB202 and GB10/GB20B) that support
+/// `NVC8B5_SET_MEMORY_SCRUB_PARAMETERS` (`0x06fc`) and `LAUNCH_DMA` bit 23.
+#[inline]
+fn supports_blackwell_scrub(profile_id: u32) -> bool {
+    profile_id == vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090
+        || profile_id == vgpu_core::arch::VGPU_PROFILE_GB10_DGX_SPARK
+}
+
 /// True when `LAUNCH_DMA` invokes Hopper/Blackwell fast memory scrub
 /// (`NVC8B5_LAUNCH_DMA_MEMORY_SCRUB_ENABLE_TRUE`, bit 23) with `REMAP_ENABLE == 0`
-/// on GB202. Hardware zero-fills `OFFSET_OUT` without reading `OFFSET_IN`
-/// (OpenRM `mem_utils_gm107.c` still sets `SRC_TYPE_PHYSICAL` without pushing
-/// `OFFSET_IN`).
+/// on GB202 or GB10 (GB20B). Hardware zero-fills `OFFSET_OUT` without reading
+/// `OFFSET_IN` (OpenRM `mem_utils_gm107.c` still sets `SRC_TYPE_PHYSICAL`
+/// without pushing `OFFSET_IN`).
 #[inline]
 fn is_gb202_mem_scrub_launch(profile_id: u32, val: u32) -> bool {
-    profile_id == vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090
+    supports_blackwell_scrub(profile_id)
         && (val & (1u32 << 23)) != 0
         && (val & (1u32 << 10)) == 0
 }
@@ -1232,10 +1240,10 @@ fn ce_handle_one_method<O: CeScanOps>(
         0x0414 => st.regs.pitch_out = val,
         0x0418 => st.regs.line_len = val,
         0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
-        // Hopper/Blackwell NVC8B5_SET_MEMORY_SCRUB_PARAMETERS (0x06fc): bit 0 DISCARDABLE only, GB202 only.
+        // Hopper/Blackwell NVC8B5_SET_MEMORY_SCRUB_PARAMETERS (0x06fc): bit 0 DISCARDABLE only, Blackwell only.
         0x06fc => {
             if st.is_shadowed
-                && (st.profile_id != VGPU_PROFILE_GB202_RTX5090 || (val & !1u32) != 0u32)
+                && (!supports_blackwell_scrub(st.profile_id) || (val & !1u32) != 0u32)
             {
                 return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
             }

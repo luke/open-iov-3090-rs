@@ -16,6 +16,7 @@
 use crate::ga102::{
     GSP_FW_WPR_META_MAGIC, GSP_FW_WPR_META_REVISION, REG_GSP_FALCON_OS, REG_GSP_HWCFG2,
     REG_GSP_MAILBOX0, REG_GSP_MAILBOX1, REG_GSP_RISCV_CPUCTL, RISCV_CPUCTL_ACTIVE_STAT,
+    is_pri_error,
 };
 use crate::gb202::{
     FALCON_HWCFG2_RISCV_BR_PRIV_LOCKDOWN_BIT, GSP_DMA_TARGET_COHERENT_SYSTEM,
@@ -722,11 +723,19 @@ pub fn sec2_boot_gsp_fmc<M: Mmio, C: Clock>(
 /// Clean GB20B (`0FB`) teardown (`kgspTeardown_GH100`): wait for GSP RISC-V to
 /// halt naturally after `UNLOADING_GUEST_DRIVER` (fn 47) so GSP-FMC/ACR tears
 /// down WPR2 cleanly without asserting a manual falcon reset.
+///
+/// Requires a valid (non-PRI-error) MMIO read with `RISCV_CPUCTL_HALTED` (bit 4)
+/// asserted and `RISCV_CPUCTL_ACTIVE_STAT` (bit 7) clear (matching OpenRM
+/// `kflcnWaitForHaltRiscv_GA102`), so failed MMIO (`0xffffffff` / `0xbadfxxxx`)
+/// or transient `ACTIVE==0, HALTED==0` never falsely release live DMA staging.
 pub fn teardown_gb20b<M: Mmio, C: Clock>(mmio: &mut M, clk: &mut C) -> Result<(), HwError> {
     let start = clk.mono_us();
     loop {
         let cpuctl = mmio.read32(REG_GSP_RISCV_CPUCTL);
-        if (cpuctl & RISCV_CPUCTL_HALTED_BIT) != 0 || (cpuctl & RISCV_CPUCTL_ACTIVE_STAT) == 0 {
+        if !is_pri_error(cpuctl)
+            && (cpuctl & RISCV_CPUCTL_HALTED_BIT) != 0
+            && (cpuctl & RISCV_CPUCTL_ACTIVE_STAT) == 0
+        {
             return Ok(());
         }
         if clk.mono_us().saturating_sub(start) >= GSP_HALT_TIMEOUT_US {
@@ -1000,8 +1009,13 @@ mod tests {
         assert_eq!(mmio.falcon_os, 0x99);
         assert_eq!(mmio.msgq_head, mmio.msgq_tail);
 
-        // Teardown succeeds once GSP RISC-V halts.
-        mmio.cpuctl = RISCV_CPUCTL_HALTED_BIT;
+        // Failed MMIO (0xffffffff) and unhalted inactive (0) MUST NOT satisfy teardown!
+        mmio.cpuctl = 0xffff_ffff;
+        assert_eq!(teardown_gb20b(&mut mmio, &mut clk), Err(HwError::Timeout));
+        mmio.cpuctl = 0;
+        assert_eq!(teardown_gb20b(&mut mmio, &mut clk), Err(HwError::Timeout));
+        // Teardown succeeds once GSP RISC-V asserts HALTED with ACTIVE clear.
+        mmio.cpuctl = 0x0000_0410;
         teardown_gb20b(&mut mmio, &mut clk).unwrap();
     }
 }

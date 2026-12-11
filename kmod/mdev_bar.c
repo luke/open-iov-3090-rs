@@ -1132,7 +1132,51 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	if (tlk_rc == VGPU_OK && mdev_is_shadow_token(m, host_tok)) {
 		mdev_handle_shadow_ce_doorbell(m, host_tok, false, 0u, 0ULL, 0ULL);
 	} else if (tlk_rc == VGPU_OK) {
+		u32 sib_toks[8];
+		u32 sib_cnt = 0u;
+
 		mdev_handle_legacy_doorbell(m, host_tok);
+		/* Multi-subcontext TSGs on Blackwell (e.g., Vulkan 3D + Compute sibling
+		 * channels sharing a TSG) may ring a single sibling's work submit token;
+		 * forward any active, mirrored, non-shadow sibling in the same TSG
+		 * whose guest GP_PUT advanced through the same Verus-gated legacy path. */
+		if (mdev_is_v3(m)) {
+			u32 ci, hp_match = 0u, hc_match = 0u;
+
+			mutex_lock(&m->chan_lock);
+			for (ci = 0; ci < m->chan_hi_water; ci++) {
+				struct vgpu_guest_chan *c = &m->chans[ci];
+				if (c->active && c->token_bound && c->work_token == host_tok) {
+					hp_match = c->hp;
+					hc_match = c->hc;
+					break;
+				}
+			}
+			if (hp_match != 0u) {
+				for (ci = 0; ci < m->chan_hi_water && sib_cnt < ARRAY_SIZE(sib_toks); ci++) {
+					struct vgpu_guest_chan *s = &m->chans[ci];
+					u64 uaddr;
+					u32 cur_put = 0u;
+
+					if (!s->active || !s->token_bound || s->shadow ||
+					    s->is_phys_ce || !s->mirror_installed ||
+					    s->hp != hp_match || s->hc != hc_match ||
+					    s->work_token == host_tok)
+						continue;
+					uaddr = s->userd_active ? s->userd_active : s->userd_base;
+					if (!uaddr)
+						continue;
+					if (mdev_guest_mem_rw(m, uaddr + 0x8cu,
+							      s->userd_is_sys, &cur_put, 4, false) == 0 &&
+					    cur_put != s->last_gp_put) {
+						sib_toks[sib_cnt++] = s->work_token;
+					}
+				}
+			}
+			mutex_unlock(&m->chan_lock);
+			for (ci = 0; ci < sib_cnt; ci++)
+				mdev_handle_legacy_doorbell(m, sib_toks[ci]);
+		}
 	} else {
 		static u32 unmap_dump = 0;
 		pr_info_ratelimited("vgpu_rs[vm%u]: DOORBELL off=0x%x tok=0x%x (unmapped — blocked)\n",

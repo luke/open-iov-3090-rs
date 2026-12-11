@@ -48,6 +48,7 @@ pub const RPC_FN_SET_REGISTRY: u32 = 73;
 pub const RPC_FN_GSP_RM_CONTROL: u32 = 76;
 pub const RPC_FN_UNSET_PAGE_DIR: u32 = 79;
 pub const RPC_FN_GSP_RM_ALLOC: u32 = 103;
+pub const RPC_FN_INIT_GSP_TRACE_CRASH_BUFFER: u32 = 228;
 
 /// NV_ERR_GENERIC (`0x1f`) and NV_ERR_NOT_SUPPORTED (`0x56`).
 pub const NV_ERR_GENERIC: u32 = 0x1f;
@@ -551,10 +552,15 @@ fn handle_static_info<O: RpcMedOps>(
         return;
     };
     if is_r580_zero_fb {
-        // Never leak PF BAR1/BAR2 page-directory physical bases (R580 offsets 1664 and 1672).
+        // Never leak PF BAR1/BAR2 page-directory physical bases (R580 offsets 1664 and 1672),
+        // and clear host bAtsSupported (offset 1741) so guest UVM uses mirrored GMMU page
+        // tables instead of host SMMU PASIDs.
         if !wr_u64(rsp_slice, 1664, 0) || !wr_u64(rsp_slice, 1672, 0) {
             ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
             return;
+        }
+        if let Some(ats) = rsp_slice.get_mut(1741) {
+            *ats = 0;
         }
     } else if !patch_gsp_static_info(rsp_slice, cfg.slice.size) {
         ops.post_reply(RPC_FN_GET_GSP_STATIC_INFO, NV_ERR_GENERIC, rpc_seq, &[]);
@@ -674,36 +680,25 @@ fn handle_alloc_memory<O: RpcMedOps>(
             }
             let _ = wr_u64(tx_slice, 56, host_fb >> 12);
         } else if hcls == 0x81 {
-            // NV01_MEMORY_LIST_SYSTEM: pin every page in the span and verify strict host DMA contiguity.
-            let Some(hpa0) = ops.pin_gpa(byte_addr) else {
-                ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
-                return;
+            // NV01_MEMORY_LIST_SYSTEM: pin contiguous span via IOMMU coalescing (with
+            // bounce forbidden for ALLOC_MEMORY) so multi-page contiguous sysmem works
+            // under virtio-iommu + ARM SMMUv3 / VT-d / AMD-Vi without breaking coherency.
+            let hpa0 = if needed_pages > 1u64 {
+                let Some(h) = ops.pin_contig_or_dma(byte_addr, span_bytes) else {
+                    ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                };
+                h
+            } else {
+                let Some(h) = ops.pin_gpa(byte_addr) else {
+                    ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
+                    return;
+                };
+                h
             };
             if (hpa0 & 0xfffu64) != 0u64 {
                 ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
                 return;
-            }
-            let mut k: u64 = 1;
-            while k < needed_pages {
-                let Some(off_b) = k.checked_mul(0x1000u64) else {
-                    ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
-                    return;
-                };
-                let (Some(gpa_k), Some(want_hpa)) =
-                    (byte_addr.checked_add(off_b), hpa0.checked_add(off_b))
-                else {
-                    ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
-                    return;
-                };
-                let Some(hpa_k) = ops.pin_gpa(gpa_k) else {
-                    ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
-                    return;
-                };
-                if hpa_k != want_hpa {
-                    ops.post_reply(RPC_FN_ALLOC_MEMORY, NV_ERR_GENERIC, rpc_seq, req);
-                    return;
-                }
-                k = k.saturating_add(1);
             }
             let _ = wr_u64(tx_slice, 56, hpa0 >> 12);
         } else {
@@ -1493,6 +1488,19 @@ fn handle_rm_control<O: RpcMedOps>(
             if tx_slice.len() >= 16 {
                 let _ = wr_u32(tx_slice, 12, 0);
             }
+            // NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO (0x20801360): report 0 host
+            // scanout carveout regions so guest drivers allocate surfaces in guest sysmem
+            // and never learn host physical carveout addresses.
+            if cmd == 0x2080_1360 {
+                let hdr = if cfg.profile == SupportedProfile::Gb10DgxSpark {
+                    40usize
+                } else {
+                    24usize
+                };
+                if let Some(body) = tx_slice.get_mut(hdr..) {
+                    body.fill(0);
+                }
+            }
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
             return;
         }
@@ -1548,6 +1556,15 @@ fn handle_rm_control<O: RpcMedOps>(
     let _ = wr_u32(tx_slice, 0, host_hc);
     let _ = wr_u32(tx_slice, 4, host_ho);
 
+    // R570 rpc_gsp_rm_control_v03_00 has a 24-byte header; R580 (580.178.04 on GB10)
+    // adds rmctrlFlags(4) + rmctrlAccessRight(4) + reserved0(8) -> 40-byte header.
+    let ctrl_hdr: usize = if cfg.profile == SupportedProfile::Gb10DgxSpark {
+        40
+    } else {
+        24
+    };
+    let def_body: usize = ctrl_hdr.saturating_add(24);
+
     let mut saved_vas = [VasReserveLevel::default(); 6];
     let mut saved_vas_sz = [0u64; 6];
     let mut saved_vas_cnt: usize = 0;
@@ -1571,6 +1588,61 @@ fn handle_rm_control<O: RpcMedOps>(
     let mut saved_def_bchc: u32 = 0;
     let mut saved_def_chid: u32 = 0;
     let mut saved_def_chid_off = false;
+    let mut saved_spd_slot: i32 = -1;
+    let mut saved_spd_hvas: u32 = 0;
+    let mut saved_spd_gpa: u64 = 0;
+    let mut saved_spd_flags: u32 = 0;
+    let mut saved_spd_pasid: u32 = 0;
+    let mut saved_spd_sys = false;
+    let mut saved_spd_mirror: u64 = 0;
+    let mut saved_unset_hvas: u32 = 0;
+
+    // 0. NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY (0x00801813) / UNSET_PAGE_DIRECTORY (0x00801814):
+    //    R580 guests can issue SET/UNSET_PAGE_DIRECTORY via GSP_RM_CONTROL (fn=76) as well
+    //    as standalone RPC fn=54/79. Always mirror & translate physAddress and strip PASID/ATS!
+    if cmd == 0x0080_1813 {
+        if tx_slice.len() < ctrl_hdr.saturating_add(32) {
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
+            return;
+        }
+        let (Some(gpa), Some(pflags), Some(hvas), Some(pasid)) = (
+            rd_u64(tx_slice, ctrl_hdr),
+            rd_u32(tx_slice, ctrl_hdr.saturating_add(12)),
+            rd_u32(tx_slice, ctrl_hdr.saturating_add(16)),
+            rd_u32(tx_slice, ctrl_hdr.saturating_add(28)),
+        ) else {
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
+            return;
+        };
+        let ap = pflags & 3u32;
+        let pdb_sys = ap == 1 || ap == 2;
+        if gpa == 0 {
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
+            return;
+        }
+        let Some((slot_idx, mirror_dma)) = ops.set_pd_prepare_and_mirror(hc, hvas, gpa, pdb_sys)
+        else {
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
+            return;
+        };
+        saved_spd_slot = slot_idx;
+        saved_spd_hvas = hvas;
+        saved_spd_gpa = gpa;
+        saved_spd_flags = pflags;
+        saved_spd_pasid = pasid;
+        saved_spd_sys = pdb_sys;
+        saved_spd_mirror = mirror_dma;
+        let _ = wr_u64(tx_slice, ctrl_hdr, mirror_dma);
+        // Force SYS_COH aperture (1) and strip EXTEND_VASPACE/ATS (bit 5) + guest PASID.
+        let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(12), (pflags & !0x23u32) | 1u32);
+        let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(28), 0);
+    } else if cmd == 0x0080_1814 {
+        if tx_slice.len() < ctrl_hdr.saturating_add(8) {
+            post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
+            return;
+        }
+        saved_unset_hvas = rd_u32(tx_slice, ctrl_hdr).unwrap_or(0);
+    }
 
     // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
     if cmd == 0x90f1_0106 {
@@ -1581,10 +1653,10 @@ fn handle_rm_control<O: RpcMedOps>(
         );
         let max_lvls: usize = if is_v3 { 5 } else { 4 };
         let (Some(page_size), Some(va_lo), Some(va_hi), Some(num)) = (
-            rd_u64(tx_slice, 24 + 8),
-            rd_u64(tx_slice, 24 + 16),
-            rd_u64(tx_slice, 24 + 24),
-            rd_u32(tx_slice, 24 + 32),
+            rd_u64(tx_slice, ctrl_hdr.saturating_add(8)),
+            rd_u64(tx_slice, ctrl_hdr.saturating_add(16)),
+            rd_u64(tx_slice, ctrl_hdr.saturating_add(24)),
+            rd_u32(tx_slice, ctrl_hdr.saturating_add(32)),
         ) else {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
@@ -1609,7 +1681,8 @@ fn handle_rm_control<O: RpcMedOps>(
         }
         let cb_va_lo = if empty_range_update { 0u64 } else { va_lo };
         let num_u = usize::try_from(num).unwrap_or(usize::MAX);
-        let need = num_u.saturating_mul(24).saturating_add(64);
+        let vas_base = ctrl_hdr.saturating_add(40);
+        let need = num_u.saturating_mul(24).saturating_add(vas_base);
         if num_u == 0 || num_u > max_lvls || need > tx_slice.len() {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
@@ -1618,7 +1691,7 @@ fn handle_rm_control<O: RpcMedOps>(
         let mut prev_ps: u8 = 0;
         let mut k = 0usize;
         while k < num_u {
-            let off = 64usize.saturating_add(k.saturating_mul(24));
+            let off = vas_base.saturating_add(k.saturating_mul(24));
             let (Some(gpa), Some(sz), Some(ap), Some(&ps)) = (
                 rd_u64(tx_slice, off),
                 rd_u64(tx_slice, off.saturating_add(8)),
@@ -1702,7 +1775,7 @@ fn handle_rm_control<O: RpcMedOps>(
         }
         k = 0;
         while k < num_u {
-            let off = 64usize.saturating_add(k.saturating_mul(24));
+            let off = vas_base.saturating_add(k.saturating_mul(24));
             if let Some(l) = lvl_slice.get(k) {
                 let host_sz = saved_vas_sz
                     .get(k)
@@ -1720,19 +1793,19 @@ fn handle_rm_control<O: RpcMedOps>(
     // 2. Direct PROMOTE_CTX (0x2080012b) / EVICT_CTX (0x2080012c) / INITIALIZE_CTX (0x2080012d)
     if cmd == 0x2080_012b || cmd == 0x2080_012c || cmd == 0x2080_012d {
         let min_len = if cmd == 0x2080_012b {
-            24 + 48
+            ctrl_hdr.saturating_add(48)
         } else if cmd == 0x2080_012d {
-            24 + 56
+            ctrl_hdr.saturating_add(56)
         } else {
-            24 + 16
+            ctrl_hdr.saturating_add(16)
         };
         if tx_slice.len() < min_len {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         }
-        saved_p_hc = rd_u32(tx_slice, 24 + 4).unwrap_or(0);
-        saved_p_chid = rd_u32(tx_slice, 24 + 8).unwrap_or(0);
-        saved_p_chc = rd_u32(tx_slice, 24 + 12).unwrap_or(0);
+        saved_p_hc = rd_u32(tx_slice, ctrl_hdr.saturating_add(4)).unwrap_or(0);
+        saved_p_chid = rd_u32(tx_slice, ctrl_hdr.saturating_add(8)).unwrap_or(0);
+        saved_p_chc = rd_u32(tx_slice, ctrl_hdr.saturating_add(12)).unwrap_or(0);
         let (Some(rh1), Some(rh2)) = (
             remap_guest_non_internal(ops, saved_p_hc),
             remap_guest_non_internal(ops, saved_p_chc),
@@ -1741,24 +1814,25 @@ fn handle_rm_control<O: RpcMedOps>(
             return;
         };
         if saved_p_hc != 0 {
-            let _ = wr_u32(tx_slice, 24 + 4, rh1);
+            let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(4), rh1);
         }
         if saved_p_chc != 0 {
-            let _ = wr_u32(tx_slice, 24 + 12, rh2);
+            let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(12), rh2);
         }
         let Some((host_chid, chid_patched)) = remap_chan_chid(saved_p_chid, cfg.vm_id) else {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         };
         if chid_patched {
-            let _ = wr_u32(tx_slice, 24 + 8, host_chid);
+            let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(8), host_chid);
             saved_p_chid_off = true;
         }
 
         if cmd == 0x2080_012b {
-            let cnt = rd_u32(tx_slice, 24 + 40).unwrap_or(u32::MAX);
-            let ch_ho = rd_u32(tx_slice, 24 + 16).unwrap_or(0);
-            if !validate_promote_bounds(tx_slice.len(), 24 + 48, cnt) {
+            let cnt = rd_u32(tx_slice, ctrl_hdr.saturating_add(40)).unwrap_or(u32::MAX);
+            let ch_ho = rd_u32(tx_slice, ctrl_hdr.saturating_add(16)).unwrap_or(0);
+            let promote_base = ctrl_hdr.saturating_add(48);
+            if !validate_promote_bounds(tx_slice.len(), promote_base, cnt) {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             }
@@ -1769,7 +1843,7 @@ fn handle_rm_control<O: RpcMedOps>(
             let mut is_golden = false;
             let mut k = 0usize;
             while k < cnt_u {
-                let off = 72usize.saturating_add(k.saturating_mul(32));
+                let off = promote_base.saturating_add(k.saturating_mul(32));
                 let meta = PromoteEntryMeta {
                     gpa: rd_u64(tx_slice, off).unwrap_or(0),
                     esz: rd_u64(tx_slice, off.saturating_add(16)).unwrap_or(0),
@@ -1857,7 +1931,7 @@ fn handle_rm_control<O: RpcMedOps>(
             }
             k = 0;
             while k < cnt_u {
-                let off = 72usize.saturating_add(k.saturating_mul(32));
+                let off = promote_base.saturating_add(k.saturating_mul(32));
                 if let Some(meta) = metas.get(k) {
                     if meta.gpa != 0 && meta.esz != 0 {
                         let Some((mut host_pa, hdma_out)) = translate_ctx_buf(
@@ -1895,9 +1969,9 @@ fn handle_rm_control<O: RpcMedOps>(
                 k = k.saturating_add(1);
             }
         } else if cmd == 0x2080_012d {
-            let gpa = rd_u64(tx_slice, 24 + 24).unwrap_or(0);
-            let pattr = rd_u32(tx_slice, 24 + 32).unwrap_or(0);
-            let esz = rd_u64(tx_slice, 24 + 48).unwrap_or(0);
+            let gpa = rd_u64(tx_slice, ctrl_hdr.saturating_add(24)).unwrap_or(0);
+            let pattr = rd_u32(tx_slice, ctrl_hdr.saturating_add(32)).unwrap_or(0);
+            let esz = rd_u64(tx_slice, ctrl_hdr.saturating_add(48)).unwrap_or(0);
             saved_init_pa = gpa;
             if gpa != 0 && esz != 0 {
                 let inst_cnt = ops.snapshot_insts(inst_snap);
@@ -1907,7 +1981,7 @@ fn handle_rm_control<O: RpcMedOps>(
                     ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                     return;
                 };
-                let _ = wr_u64(tx_slice, 24 + 24, host_pa);
+                let _ = wr_u64(tx_slice, ctrl_hdr.saturating_add(24), host_pa);
             }
         }
         ops.ctrl_sync_vas(false);
@@ -1915,45 +1989,45 @@ fn handle_rm_control<O: RpcMedOps>(
 
     // 3. GR CTRL inner client handles (0x20801208 / 1209 / 123a / 1211)
     if cmd == 0x2080_1208 || cmd == 0x2080_1209 || cmd == 0x2080_123a {
-        if tx_slice.len() < 24 + 8 {
+        if tx_slice.len() < ctrl_hdr.saturating_add(8) {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         }
         saved_gr_hc_off = 0;
-        saved_gr_hc = rd_u32(tx_slice, 24).unwrap_or(0);
+        saved_gr_hc = rd_u32(tx_slice, ctrl_hdr).unwrap_or(0);
         let Some(rh) = remap_guest_non_internal(ops, saved_gr_hc) else {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         };
         if saved_gr_hc != 0 {
-            let _ = wr_u32(tx_slice, 24, rh);
+            let _ = wr_u32(tx_slice, ctrl_hdr, rh);
         }
     } else if cmd == 0x2080_1211 {
-        if tx_slice.len() < 24 + 12 {
+        if tx_slice.len() < ctrl_hdr.saturating_add(12) {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         }
         saved_gr_hc_off = 4;
-        saved_gr_hc = rd_u32(tx_slice, 28).unwrap_or(0);
+        saved_gr_hc = rd_u32(tx_slice, ctrl_hdr.saturating_add(4)).unwrap_or(0);
         let Some(rh) = remap_guest_non_internal(ops, saved_gr_hc) else {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         };
         if saved_gr_hc != 0 {
-            let _ = wr_u32(tx_slice, 28, rh);
+            let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(4), rh);
         }
     }
 
     // 4. DEFERRED_API (0x50800101 / 0x50800102)
     if cmd == 0x5080_0101 || cmd == 0x5080_0102 {
-        if tx_slice.len() < 72 {
+        if tx_slice.len() < ctrl_hdr.saturating_add(48) {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         }
-        let icmd = rd_u32(tx_slice, 24 + 4).unwrap_or(0);
-        let hc_va = rd_u32(tx_slice, 24 + 12).unwrap_or(0);
-        let hd_va = rd_u32(tx_slice, 24 + 16).unwrap_or(0);
-        let blen = tx_slice.len().saturating_sub(48);
+        let icmd = rd_u32(tx_slice, ctrl_hdr.saturating_add(4)).unwrap_or(0);
+        let hc_va = rd_u32(tx_slice, ctrl_hdr.saturating_add(12)).unwrap_or(0);
+        let hd_va = rd_u32(tx_slice, ctrl_hdr.saturating_add(16)).unwrap_or(0);
+        let blen = tx_slice.len().saturating_sub(def_body);
 
         if classify_deferred_icmd(icmd) != Action::Forward {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
@@ -1971,10 +2045,10 @@ fn handle_rm_control<O: RpcMedOps>(
             return;
         };
         if hc_va != 0 {
-            let _ = wr_u32(tx_slice, 24 + 12, rh_c);
+            let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(12), rh_c);
         }
         if hd_va != 0 {
-            let _ = wr_u32(tx_slice, 24 + 16, rh_d);
+            let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(16), rh_d);
         }
 
         if icmd == 0x2080_1207
@@ -1987,28 +2061,28 @@ fn handle_rm_control<O: RpcMedOps>(
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             }
-            let bhc = rd_u32(tx_slice, 48).unwrap_or(0);
+            let bhc = rd_u32(tx_slice, def_body).unwrap_or(0);
             saved_def_bhc = bhc;
             let Some(rh) = remap_guest_non_internal(ops, bhc) else {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             };
             if bhc != 0 {
-                let _ = wr_u32(tx_slice, 48, rh);
+                let _ = wr_u32(tx_slice, def_body, rh);
             }
         } else if icmd == 0x2080_1211 {
             if blen < 8 {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             }
-            let bhc = rd_u32(tx_slice, 52).unwrap_or(0);
+            let bhc = rd_u32(tx_slice, def_body.saturating_add(4)).unwrap_or(0);
             saved_def_bhc = bhc;
             let Some(rh) = remap_guest_non_internal(ops, bhc) else {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             };
             if bhc != 0 {
-                let _ = wr_u32(tx_slice, 52, rh);
+                let _ = wr_u32(tx_slice, def_body.saturating_add(4), rh);
             }
         } else if icmd == 0x2080_012b || icmd == 0x2080_012c || icmd == 0x2080_012d {
             let req_blen = if icmd == 0x2080_012b {
@@ -2022,9 +2096,9 @@ fn handle_rm_control<O: RpcMedOps>(
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             }
-            let bhc = rd_u32(tx_slice, 48 + 4).unwrap_or(0);
-            let bchid = rd_u32(tx_slice, 48 + 8).unwrap_or(0);
-            let bchc = rd_u32(tx_slice, 48 + 12).unwrap_or(0);
+            let bhc = rd_u32(tx_slice, def_body.saturating_add(4)).unwrap_or(0);
+            let bchid = rd_u32(tx_slice, def_body.saturating_add(8)).unwrap_or(0);
+            let bchc = rd_u32(tx_slice, def_body.saturating_add(12)).unwrap_or(0);
             saved_def_bhc = bhc;
             saved_def_chid = bchid;
             saved_def_bchc = bchc;
@@ -2036,23 +2110,24 @@ fn handle_rm_control<O: RpcMedOps>(
                 return;
             };
             if bhc != 0 {
-                let _ = wr_u32(tx_slice, 48 + 4, r1);
+                let _ = wr_u32(tx_slice, def_body.saturating_add(4), r1);
             }
             if bchc != 0 {
-                let _ = wr_u32(tx_slice, 48 + 12, r2);
+                let _ = wr_u32(tx_slice, def_body.saturating_add(12), r2);
             }
             let Some((h_chid, patched)) = remap_chan_chid(bchid, cfg.vm_id) else {
                 ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                 return;
             };
             if patched {
-                let _ = wr_u32(tx_slice, 48 + 8, h_chid);
+                let _ = wr_u32(tx_slice, def_body.saturating_add(8), h_chid);
                 saved_def_chid_off = true;
             }
 
             if icmd == 0x2080_012b {
-                let cnt = rd_u32(tx_slice, 48 + 40).unwrap_or(u32::MAX);
-                if !validate_promote_bounds(tx_slice.len(), 48 + 48, cnt) {
+                let cnt = rd_u32(tx_slice, def_body.saturating_add(40)).unwrap_or(u32::MAX);
+                let def_promote_base = def_body.saturating_add(48);
+                if !validate_promote_bounds(tx_slice.len(), def_promote_base, cnt) {
                     ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                     return;
                 }
@@ -2061,7 +2136,7 @@ fn handle_rm_control<O: RpcMedOps>(
                 let inst_cnt = ops.snapshot_insts(inst_snap);
                 let mut k = 0usize;
                 while k < cnt_u {
-                    let off = 96usize.saturating_add(k.saturating_mul(32));
+                    let off = def_promote_base.saturating_add(k.saturating_mul(32));
                     let gpa = rd_u64(tx_slice, off).unwrap_or(0);
                     let esz = rd_u64(tx_slice, off.saturating_add(16)).unwrap_or(0);
                     let pattr = rd_u32(tx_slice, off.saturating_add(24)).unwrap_or(0);
@@ -2081,9 +2156,9 @@ fn handle_rm_control<O: RpcMedOps>(
                 }
                 ops.ctrl_sync_vas(false);
             } else if icmd == 0x2080_012d {
-                let gpa = rd_u64(tx_slice, 48 + 24).unwrap_or(0);
-                let pattr = rd_u32(tx_slice, 48 + 32).unwrap_or(0);
-                let esz = rd_u64(tx_slice, 48 + 48).unwrap_or(0);
+                let gpa = rd_u64(tx_slice, def_body.saturating_add(24)).unwrap_or(0);
+                let pattr = rd_u32(tx_slice, def_body.saturating_add(32)).unwrap_or(0);
+                let esz = rd_u64(tx_slice, def_body.saturating_add(48)).unwrap_or(0);
                 saved_init_pa = gpa;
                 if gpa != 0 && esz != 0 {
                     let inst_cnt = ops.snapshot_insts(inst_snap);
@@ -2093,7 +2168,7 @@ fn handle_rm_control<O: RpcMedOps>(
                         ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
                         return;
                     };
-                    let _ = wr_u64(tx_slice, 48 + 24, host_pa);
+                    let _ = wr_u64(tx_slice, def_body.saturating_add(24), host_pa);
                 }
                 ops.ctrl_sync_vas(false);
             }
@@ -2101,31 +2176,37 @@ fn handle_rm_control<O: RpcMedOps>(
     }
 
     // 5. INIT_USER_SHARED_DATA (0x20800afe) -> host-owned DMA page (Astra M1)
+    // R570: { u64 physAddr } @ ctrl_hdr+0; R580: { u8 bInit, pad[7], u64 physAddr } @ ctrl_hdr+8.
+    let rusd_off: usize = if cfg.profile == SupportedProfile::Gb10DgxSpark {
+        ctrl_hdr.saturating_add(8)
+    } else {
+        ctrl_hdr
+    };
     if cmd == 0x2080_0afe {
-        if !cfg.has_rusd || tx_slice.len() < 32 {
+        if !cfg.has_rusd || tx_slice.len() < rusd_off.saturating_add(8) {
             if sgl_claimed {
                 ops.ctrl_singleton_finish(cmd, true, NV_ERR_GENERIC);
             }
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         }
-        let g_pa = rd_u64(tx_slice, 24).unwrap_or(0);
+        let g_pa = rd_u64(tx_slice, rusd_off).unwrap_or(0);
         saved_rusd_pa = g_pa;
         if g_pa != 0 {
-            let _ = wr_u64(tx_slice, 24, cfg.rusd_dma);
+            let _ = wr_u64(tx_slice, rusd_off, cfg.rusd_dma);
         }
     }
 
     // 6. PROMOTE_FAULT_METHOD_BUFFERS (0xa06c010a, Astra C2)
     if cmd == 0xa06c_010a {
-        if tx_slice.len() < 24 + 64 {
+        if tx_slice.len() < ctrl_hdr.saturating_add(64) {
             ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
             return;
         }
         let inst_cnt = ops.snapshot_insts(inst_snap);
         let mut k = 0usize;
         while k < 2 {
-            let off = 24usize.saturating_add(k.saturating_mul(32));
+            let off = ctrl_hdr.saturating_add(k.saturating_mul(32));
             let gpa = rd_u64(tx_slice, off).unwrap_or(0);
             let esz = rd_u64(tx_slice, off.saturating_add(8)).unwrap_or(0);
             let asp = rd_u32(tx_slice, off.saturating_add(24)).unwrap_or(0);
@@ -2217,13 +2298,38 @@ fn handle_rm_control<O: RpcMedOps>(
         let _ = wr_u32(rsp_slice, 0, hc);
         let _ = wr_u32(rsp_slice, 4, ho);
     }
+    if cmd == 0x0080_1813 && saved_spd_slot >= 0 {
+        if ctrl_ok {
+            ops.set_pd_commit(
+                saved_spd_slot,
+                hc,
+                ho,
+                saved_spd_hvas,
+                saved_spd_gpa,
+                saved_spd_sys,
+                saved_spd_mirror,
+            );
+        }
+        if rsp_slice.len() >= ctrl_hdr.saturating_add(32) {
+            let _ = wr_u64(rsp_slice, ctrl_hdr, saved_spd_gpa);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(12), saved_spd_flags);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(28), saved_spd_pasid);
+        }
+    } else if cmd == 0x0080_1814 && ctrl_ok {
+        ops.unset_pd_commit(hc, saved_unset_hvas);
+    }
     if saved_gr_hc != 0 {
-        let _ = wr_u32(rsp_slice, 24usize.saturating_add(saved_gr_hc_off), saved_gr_hc);
+        let _ = wr_u32(
+            rsp_slice,
+            ctrl_hdr.saturating_add(saved_gr_hc_off),
+            saved_gr_hc,
+        );
     }
     if cmd == 0x90f1_0106 && saved_vas_cnt > 0 {
+        let vas_base = ctrl_hdr.saturating_add(40);
         let mut k = 0usize;
         while k < saved_vas_cnt {
-            let off = 64usize.saturating_add(k.saturating_mul(24));
+            let off = vas_base.saturating_add(k.saturating_mul(24));
             if let Some(sv) = saved_vas.get(k) {
                 let _ = wr_u64(rsp_slice, off, sv.pa);
                 if let Some(&ss) = saved_vas_sz.get(k) {
@@ -2234,88 +2340,96 @@ fn handle_rm_control<O: RpcMedOps>(
             k = k.saturating_add(1);
         }
     }
-    if (cmd == 0x2080_012b || cmd == 0x2080_012c || cmd == 0x2080_012d) && rsp_slice.len() >= 40 {
+    if (cmd == 0x2080_012b || cmd == 0x2080_012c || cmd == 0x2080_012d)
+        && rsp_slice.len() >= ctrl_hdr.saturating_add(16)
+    {
+        let promote_base = ctrl_hdr.saturating_add(48);
         if saved_p_hc != 0 {
-            let _ = wr_u32(rsp_slice, 24 + 4, saved_p_hc);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(4), saved_p_hc);
         }
         if saved_p_chid_off {
-            let _ = wr_u32(rsp_slice, 24 + 8, saved_p_chid);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(8), saved_p_chid);
         }
         if saved_p_chc != 0 {
-            let _ = wr_u32(rsp_slice, 24 + 12, saved_p_chc);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(12), saved_p_chc);
         }
         let mut k = 0usize;
         while k < saved_promote_cnt {
             if let Some(&gpa) = saved_promote_pa.get(k) {
-                let _ = wr_u64(rsp_slice, 72usize.saturating_add(k.saturating_mul(32)), gpa);
+                let _ = wr_u64(rsp_slice, promote_base.saturating_add(k.saturating_mul(32)), gpa);
             }
             k = k.saturating_add(1);
         }
         if cmd == 0x2080_012d && saved_init_pa != 0 {
-            let _ = wr_u64(rsp_slice, 24 + 24, saved_init_pa);
+            let _ = wr_u64(rsp_slice, ctrl_hdr.saturating_add(24), saved_init_pa);
         }
     }
     if cmd == 0x2080_1803 {
         if cfg.profile == SupportedProfile::Gb10DgxSpark {
-            // Single-BAR 0FB GB10: synthesize guest BAR0 (64 MiB, offset 0) so
-            // PF BAR0 physical address is never leaked to the guest.
-            if rsp_slice.len() >= 56 && rd_u32(rsp_slice, 12) == Some(0) {
-                let _ = wr_u32(rsp_slice, 24, 1);
-                let _ = wr_u32(rsp_slice, 36, 64);
-                let _ = wr_u64(rsp_slice, 40, 64u64 << 20);
-                let _ = wr_u64(rsp_slice, 48, 0);
+            // Single-BAR 0FB GB10 (R580 40-byte control header): synthesize guest BAR0
+            // (64 MiB, offset 0) so PF BAR0 physical address is never leaked to the guest.
+            if rsp_slice.len() >= ctrl_hdr.saturating_add(32) && rd_u32(rsp_slice, 12) == Some(0) {
+                let _ = wr_u32(rsp_slice, ctrl_hdr, 1);
+                let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(8), 0);
+                let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(12), 64);
+                let _ = wr_u64(rsp_slice, ctrl_hdr.saturating_add(16), 64u64 << 20);
+                let _ = wr_u64(rsp_slice, ctrl_hdr.saturating_add(24), 0);
             }
         } else {
             let _ = patch_pci_bar1_info(rsp_slice, cfg.guest_bar1_bytes);
         }
     }
     if cmd == 0x2080_0afe && saved_rusd_pa != 0 {
-        let _ = wr_u64(rsp_slice, 24, saved_rusd_pa);
+        let _ = wr_u64(rsp_slice, rusd_off, saved_rusd_pa);
     }
     if cmd == 0xa06c_010a && saved_fault_set {
         if let Some(&p0) = saved_fault_pa.first() {
-            let _ = wr_u64(rsp_slice, 24, p0);
+            let _ = wr_u64(rsp_slice, ctrl_hdr, p0);
         }
         if let Some(&p1) = saved_fault_pa.get(1) {
-            let _ = wr_u64(rsp_slice, 56, p1);
+            let _ = wr_u64(rsp_slice, ctrl_hdr.saturating_add(32), p1);
         }
     }
-    if (cmd == 0x5080_0101 || cmd == 0x5080_0102) && rsp_slice.len() >= 72 {
+    if (cmd == 0x5080_0101 || cmd == 0x5080_0102) && rsp_slice.len() >= ctrl_hdr.saturating_add(48) {
         if saved_def_hc_va != 0 {
-            let _ = wr_u32(rsp_slice, 24 + 12, saved_def_hc_va);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(12), saved_def_hc_va);
         }
         if saved_def_hd_va != 0 {
-            let _ = wr_u32(rsp_slice, 24 + 16, saved_def_hd_va);
+            let _ = wr_u32(rsp_slice, ctrl_hdr.saturating_add(16), saved_def_hd_va);
         }
         if matches!(
             saved_def_icmd,
             0x2080_1207 | 0x2080_1208 | 0x2080_1209 | 0x2080_120a | 0x2080_123a
         ) && saved_def_bhc != 0
         {
-            let _ = wr_u32(rsp_slice, 48, saved_def_bhc);
+            let _ = wr_u32(rsp_slice, def_body, saved_def_bhc);
         } else if saved_def_icmd == 0x2080_1211 && saved_def_bhc != 0 {
-            let _ = wr_u32(rsp_slice, 52, saved_def_bhc);
+            let _ = wr_u32(rsp_slice, def_body.saturating_add(4), saved_def_bhc);
         } else if matches!(saved_def_icmd, 0x2080_012b..=0x2080_012d) {
+            let def_promote_base = def_body.saturating_add(48);
             if saved_def_bhc != 0 {
-                let _ = wr_u32(rsp_slice, 48 + 4, saved_def_bhc);
+                let _ = wr_u32(rsp_slice, def_body.saturating_add(4), saved_def_bhc);
             }
             if saved_def_chid_off {
-                let _ = wr_u32(rsp_slice, 48 + 8, saved_def_chid);
+                let _ = wr_u32(rsp_slice, def_body.saturating_add(8), saved_def_chid);
             }
             if saved_def_bchc != 0 {
-                let _ = wr_u32(rsp_slice, 48 + 12, saved_def_bchc);
+                let _ = wr_u32(rsp_slice, def_body.saturating_add(12), saved_def_bchc);
             }
             if saved_def_icmd == 0x2080_012b {
                 let mut k = 0usize;
                 while k < saved_promote_cnt {
                     if let Some(&gpa) = saved_promote_pa.get(k) {
-                        let _ =
-                            wr_u64(rsp_slice, 96usize.saturating_add(k.saturating_mul(32)), gpa);
+                        let _ = wr_u64(
+                            rsp_slice,
+                            def_promote_base.saturating_add(k.saturating_mul(32)),
+                            gpa,
+                        );
                     }
                     k = k.saturating_add(1);
                 }
             } else if saved_def_icmd == 0x2080_012d && saved_init_pa != 0 {
-                let _ = wr_u64(rsp_slice, 48 + 24, saved_init_pa);
+                let _ = wr_u64(rsp_slice, def_body.saturating_add(24), saved_init_pa);
             }
         }
     }
@@ -2325,14 +2439,14 @@ fn handle_rm_control<O: RpcMedOps>(
     }
     if cmd == 0xc36f_0108 || cmd == 0xc36f_0301 {
         if ctrl_ok {
-            if let Some(host_tok) = rd_u32(rsp_slice, 24) {
+            if let Some(host_tok) = rd_u32(rsp_slice, ctrl_hdr) {
                 if let Some(guest_tok) = ops.ctrl_bind_work_token(hc, ho, host_tok) {
                     if guest_tok != host_tok {
-                        let _ = wr_u32(rsp_slice, 24, guest_tok);
+                        let _ = wr_u32(rsp_slice, ctrl_hdr, guest_tok);
                     }
                 } else {
                     let _ = wr_u32(rsp_slice, 12, NV_ERR_GENERIC);
-                    let _ = wr_u32(rsp_slice, 24, 0);
+                    let _ = wr_u32(rsp_slice, ctrl_hdr, 0);
                 }
             } else {
                 let _ = wr_u32(rsp_slice, 12, NV_ERR_GENERIC);
@@ -2513,8 +2627,12 @@ fn handle_set_page_dir<O: RpcMedOps>(
     };
     let _ = wr_u32(tx_slice, 0, r_hc);
     let _ = wr_u32(tx_slice, 4, r_hd);
+    let _ = wr_u32(tx_slice, 8, 0); // strip guest PASID
     let _ = wr_u64(tx_slice, 16, mirror_dma);
-    let _ = wr_u32(tx_slice, 28, (pflags & !3u32) | 1u32); // SYS_COH
+    let _ = wr_u32(tx_slice, 28, (pflags & !0x23u32) | 1u32); // SYS_COH, no EXTEND_VASPACE/ATS
+    if tx_slice.len() >= 48 {
+        let _ = wr_u32(tx_slice, 44, 0);
+    }
 
     let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_SET_PAGE_DIR, tx_slice, rsp) else {
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
@@ -2616,7 +2734,9 @@ fn mdev_handle_rpc_slice<O: RpcMedOps>(
         RPC_FN_GSP_SET_SYS_INFO | RPC_FN_SET_REGISTRY => {
             // Preboot fire-and-forget: consumed silently with no reply.
         }
-        RPC_FN_SET_GUEST_SYS_INFO => {
+        RPC_FN_SET_GUEST_SYS_INFO | RPC_FN_INIT_GSP_TRACE_CRASH_BUFFER => {
+            // Guest-local boot/diagnostic trace registration: acknowledge locally
+            // without giving a tenant access to shared physical GSP crash buffers.
             ops.post_reply(fn_num, 0, rpc_seq, req);
         }
         RPC_FN_UPDATE_BAR_PDE => {
@@ -4065,7 +4185,14 @@ mod tests {
                     }
                 }
             }
-            fn pin_contig_or_dma(&mut self, _: u64, _: u64) -> Option<u64> { None }
+            fn pin_contig_or_dma(&mut self, gpa: u64, sz: u64) -> Option<u64> {
+                self.pinned = self.pinned.saturating_add(u32::try_from(sz >> 12).unwrap_or(0));
+                if self.contig_sys {
+                    Some(0x1_0000_0000 + gpa)
+                } else {
+                    None
+                }
+            }
             fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
             fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
             fn on_unload_guest(&mut self) -> bool { true }
@@ -4158,5 +4285,42 @@ mod tests {
         ops.contig_sys = false;
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_ALLOC_MEMORY, 4, &creq, &mut tx, &mut rsp);
         assert_eq!(ops.replied_res, NV_ERR_GENERIC);
+
+        // 4. R580 INIT_GSP_TRACE_CRASH_BUFFER (228) is acknowledged locally without forwarding.
+        ops.tx_len = 0;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_INIT_GSP_TRACE_CRASH_BUFFER, 5, &[1, 2, 3, 4], &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, 0);
+        assert_eq!(ops.tx_len, 0);
+
+        // 5. R580 40-byte rpc_gsp_rm_control_v03_00 header: BUS_GET_PCI_BAR_INFO writes
+        //    barCount=1 at offset 40 and 64 MiB BAR0 at offset 48..72.
+        let mut bar_req = [0u8; 72];
+        let _ = wr_u32(&mut bar_req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut bar_req, 4, 0x1111);
+        let _ = wr_u32(&mut bar_req, 8, 0x2080_1803);
+        let _ = wr_u32(&mut bar_req, 12, 0);
+        let _ = wr_u32(&mut bar_req, 16, 32);
+        let _ = wr_u32(&mut bar_req, 40, 3);
+        let _ = wr_u64(&mut bar_req, 64, 0xdead_beef_0000);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 6, &bar_req, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, 0);
+        assert_eq!(rd_u32(&ops.replied, 40), Some(1));
+        assert_eq!(rd_u32(&ops.replied, 52), Some(64));
+        assert_eq!(rd_u64(&ops.replied, 56), Some(64u64 << 20));
+        assert_eq!(rd_u64(&ops.replied, 64), Some(0));
+
+        // 6. NV2080_CTRL_CMD_FB_GET_CARVEOUT_REGION_INFO (0x20801360) returns NV_OK
+        //    locally with zeroed body (numRegions=0) without forwarding to host GSP-RM.
+        let mut co_req = [0xaa_u8; 240];
+        let _ = wr_u32(&mut co_req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut co_req, 4, 0x1111);
+        let _ = wr_u32(&mut co_req, 8, 0x2080_1360);
+        let _ = wr_u32(&mut co_req, 12, 0x56);
+        ops.tx_len = 0;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 7, &co_req, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, 0);
+        assert_eq!(ops.tx_len, 0, "0x20801360 must not be forwarded to host GSP-RM");
+        assert_eq!(rd_u32(&ops.replied, 12), Some(0));
+        assert!(ops.replied[40..240].iter().all(|&b| b == 0), "carveout body must be zeroed");
     }
 }

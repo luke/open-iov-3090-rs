@@ -560,7 +560,9 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 					    u32 host_hc, bool force_requery)
 {
 	struct vgpu_rs_dev *d = m->parent;
-	u8 req[28];
+	size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
+	size_t req_len = ctrl_hdr + 4u;
+	u8 req[44];
 	u8 rsp[64];
 	u32 rpc_res = 0;
 	size_t rsp_len = 0;
@@ -577,19 +579,19 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 	put_unaligned_le32(4u, req + 16); /* paramsSize = 4 */
 	put_unaligned_le32(0u, req + 20);
 
-	rc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL, req, sizeof(req),
+	rc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL, req, req_len,
 				  &rpc_res, rsp, sizeof(rsp), &rsp_len);
-	if (!(rc == VGPU_OK && rpc_res == 0 && rsp_len >= 28 &&
+	if (!(rc == VGPU_OK && rpc_res == 0 && rsp_len >= req_len &&
 	      get_unaligned_le32(rsp + 12) == 0)) {
 		/* Try GSP-RM internal NVC36F_CTRL_CMD_INTERNAL_GPFIFO_GET_WORK_SUBMIT_TOKEN (0xc36f0301). */
 		put_unaligned_le32(0xc36f0301u, req + 8);
 		rsp_len = 0;
-		rc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL, req, sizeof(req),
+		rc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL, req, req_len,
 					  &rpc_res, rsp, sizeof(rsp), &rsp_len);
 	}
-	if (rc == VGPU_OK && rpc_res == 0 && rsp_len >= 28 &&
+	if (rc == VGPU_OK && rpc_res == 0 && rsp_len >= req_len &&
 	    get_unaligned_le32(rsp + 12) == 0) {
-		u32 host_tok = get_unaligned_le32(rsp + 24);
+		u32 host_tok = get_unaligned_le32(rsp + ctrl_hdr);
 		u32 guest_tok;
 		u32 raw_rl = 0u;
 		bool need_rl_policy = false;
@@ -753,7 +755,19 @@ static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
 static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res,
 				   uint32_t rpc_seq, const uint8_t *payload, size_t len)
 {
-	guest_post_status_record((struct vgpu_rs_mdev *)vctx, fn_num, rpc_res, rpc_seq, payload, len);
+	struct vgpu_rs_mdev *m = vctx;
+
+	if (rpc_res == 0x56u ||
+	    (fn_num == RPC_FN_GSP_RM_CONTROL && len >= 16u &&
+	     get_unaligned_le32(payload + 12u) == 0x56u) ||
+	    (fn_num == RPC_FN_GSP_RM_ALLOC && len >= 20u &&
+	     get_unaligned_le32(payload + 16u) == 0x56u)) {
+		u32 w2 = (len >= 12u) ? get_unaligned_le32(payload + 8u) : 0u;
+		u32 w3 = (len >= 16u) ? get_unaligned_le32(payload + 12u) : 0u;
+		pr_info_ratelimited("vgpu_rs[vm%u]: RPC NOT_SUPPORTED fn=%u rpc_res=0x%x w2=0x%x w3=0x%x len=%zu\n",
+				    m->vm_id, fn_num, rpc_res, w2, w3, len);
+	}
+	guest_post_status_record(m, fn_num, rpc_res, rpc_seq, payload, len);
 }
 
 static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *tx, size_t tx_len,
@@ -765,10 +779,13 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 	size_t rlen = 0;
 	int rc;
 
-	if (fn_num == RPC_FN_GSP_RM_CONTROL && tx_len >= 24u + 88u &&
-	    get_unaligned_le32(tx + 8u) == 0x20800a56u) {
-		pr_warn("vgpu_rs[vm%u]: OOB_XID xid=%u msg='%.80s'\n",
-			m->vm_id, get_unaligned_le32(tx + 24u), (const char *)(tx + 28u));
+	if (fn_num == RPC_FN_GSP_RM_CONTROL) {
+		size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
+		if (tx_len >= ctrl_hdr + 88u && get_unaligned_le32(tx + 8u) == 0x20800a56u) {
+			pr_warn("vgpu_rs[vm%u]: OOB_XID xid=%u msg='%.80s'\n",
+				m->vm_id, get_unaligned_le32(tx + ctrl_hdr),
+				(const char *)(tx + ctrl_hdr + 4u));
+		}
 	}
 	/* Mark every allocated PF golden capture buffer of this VM as firmware-visible
 	 * BEFORE submitting RPC_FN_GSP_RM_CONTROL to GSP-RM so a later cross-request
@@ -1350,8 +1367,12 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			ch->errn_base = info->errn_base;
 			ch->errn_is_sys = (info->errn_is_sys != 0u);
 			ch->userd_base = info->userd_base;
-			ch->userd_alt = (info->userd_base & ~0xfffULL) +
-					((u64)upg << 12) + ((u64)uidx * 0x200ULL);
+			/* On sysmem/0FB channels (virtio-iommu), userd_base is the exact
+			 * channel USERD IOVA; adding (upg << 12) would alias an unrelated
+			 * adjacent IOVA page and cause spurious dma_unmap preemptions. */
+			ch->userd_alt = info->userd_is_sys ? 0ULL
+				: ((info->userd_base & ~0xfffULL) +
+				   ((u64)upg << 12) + ((u64)uidx * 0x200ULL));
 			ch->userd_is_sys = (info->userd_is_sys != 0u);
 			ch->ctrl_sys_cnt = alloc_cnt;
 			for (ri = 0; ri < alloc_cnt; ri++) {
@@ -1723,7 +1744,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 		for (k = 0; k + 1u < cnt; k++) {
 			u8 ps = levels[k].page_shift;
-			u32 mask = is_v3 ? ((ps == 56u) ? 1u : 0x1ffu) : ((ps == 47u) ? 3u : 0x1ffu);
+			u32 mask = (ps == 21u) ? 0xffu : (is_v3 ? ((ps == 56u) ? 1u : 0x1ffu) : ((ps == 47u) ? 3u : 0x1ffu));
 			u32 idx = (u32)((va_lo >> ps) & mask);
 			((u64 *)nodes[k]->cpu)[idx] = is_v3
 				? (0x1cULL | ((u64)nodes[k + 1u]->dma & 0x000ffffffffff000ULL))
@@ -1731,7 +1752,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 		}
 		if (cnt > 0 && nodes[cnt - 1u]) {
 			u8 ls = levels[cnt - 1u].page_shift;
-			u32 lmask = is_v3 ? ((ls == 56u) ? 1u : 0x1ffu) : ((ls == 47u) ? 3u : 0x1ffu);
+			u32 lmask = (ls == 21u) ? 0xffu : (is_v3 ? ((ls == 56u) ? 1u : 0x1ffu) : ((ls == 47u) ? 3u : 0x1ffu));
 			nodes[cnt - 1u]->reserved_slot = (s32)((va_lo >> ls) & lmask);
 		}
 		wmb();
@@ -2248,6 +2269,11 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			if (m->tsgs[k].active && m->tsgs[k].hc == hr &&
 			    (m->tsgs[k].ho == ho || m->tsgs[k].hp == ho))
 				m->tsgs[k].active = false;
+		}
+		for (k = 0; k < ARRAY_SIZE(m->set_pd3); k++) {
+			if (m->set_pd3[k].active && m->set_pd3[k].hc == hr &&
+			    (m->set_pd3[k].hvas == ho || m->set_pd3[k].hd == ho))
+				m->set_pd3[k].active = false;
 		}
 		{
 			struct vgpu_alloc_mem_entry *ae, *ae_tmp;
@@ -2784,11 +2810,13 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		rpc_seq = get_unaligned_le32(m->rpc_req_buf + 0x30u + 0x18u);
 		{
 			size_t expected_pl = payload_len;
+			/* R580 (580.178.04) rpc_gsp_rm_control_v03_00 header is 40 bytes vs 24 bytes on R570. */
+			size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
 			if (fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 20 &&
 			    elem_count == 16u) {
 				u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 16);
-				if (ps <= (4u << 20) && 24u + (size_t)ps > expected_pl)
-					expected_pl = 24u + (size_t)ps;
+				if (ps <= (4u << 20) && ctrl_hdr + (size_t)ps > expected_pl)
+					expected_pl = ctrl_hdr + (size_t)ps;
 			}
 			if (fn == RPC_FN_CONTINUATION) {
 				if (m->split_rem > 0) {
@@ -2796,6 +2824,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 						size_t first_len = min_t(size_t, m->split_first_len,
 									 VGPU_RX_BUF_SIZE - GSPRM_RECORD_PAYLOAD_OFF);
 						size_t rem = (m->split_first_len + m->split_exp_rem) - first_len;
+						size_t hdr_len = (m->split_fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 24u;
 						u32 seq = m->split_seq;
 						m->split_rem = 0;
 						/* Bidirectional >64K RPCs require the full multi-record
@@ -2805,7 +2834,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 						if (first_len > 0) {
 							memset(m->rpc_rsp_buf, 0, first_len);
 							memcpy(m->rpc_rsp_buf, m->split_hdr,
-							       min_t(size_t, 24u, first_len));
+							       min_t(size_t, hdr_len, first_len));
 							if (guest_post_status_record(m, m->split_fn, 0u, seq,
 										     m->rpc_rsp_buf, first_len) == 0) {
 								while (rem > 0 && !kthread_should_stop()) {
@@ -2828,6 +2857,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 			if (expected_pl > payload_len) {
 				u32 cmd = payload_len >= 12 ?
 					  get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 8) : 0;
+				size_t hdr_len = (fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 24u;
 				m->split_fn = fn;
 				m->split_seq = rpc_seq;
 				m->split_rem = expected_pl - payload_len;
@@ -2835,7 +2865,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 				m->split_exp_rem = expected_pl - payload_len;
 				memset(m->split_hdr, 0, sizeof(m->split_hdr));
 				memcpy(m->split_hdr, m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF,
-				       min_t(size_t, payload_len, 24u));
+				       min_t(size_t, payload_len, hdr_len));
 				if (fn == RPC_FN_GSP_RM_CONTROL) {
 					put_unaligned_le32(0x56u, m->split_hdr + 12); /* NV_ERR_NOT_SUPPORTED */
 				}

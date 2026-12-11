@@ -1003,22 +1003,42 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					put_unaligned_le32(pdb_lo, snap_pdb + 0);
 					put_unaligned_le32(pdb_hi, snap_pdb + 4);
 				} else if (htgt >= 2u) {
-					pdb_lo = hlo;
-					pdb_hi = hhi;
+					u64 orig_pa = 0;
+					bool orig_sys = false;
+					u8 root_lvl = mdev_is_v3(m) ? 6u : 3u;
+					if (mdev_pt_reverse_dma(m, hpa, root_lvl, &orig_pa, &orig_sys)) {
+						pdb_lo = (u32)(orig_pa & ~0xfffULL) |
+							 (orig_sys ? htgt : 0u) | (hlo & 0xffcu);
+						pdb_hi = (u32)(orig_pa >> 32);
+					} else {
+						pdb_lo = hlo;
+						pdb_hi = hhi;
+					}
 					put_unaligned_le32(pdb_lo, snap_pdb + 0);
 					put_unaligned_le32(pdb_hi, snap_pdb + 4);
 				}
 			}
 		}
 		if (!pdb_lo && !pdb_hi && ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
-			/* On 0FB channels, GSP-RM writes the mirrored PDB into our host-owned
-			 * hw_inst_cpu+0x200 during ALLOC/SET_PAGE_DIRECTORY. Recover it cleanly! */
+			/* On 0FB channels, GSP-RM writes the mirrored host DMA PDB into our
+			 * host-owned hw_inst_cpu+0x200 during ALLOC/SET_PAGE_DIRECTORY.
+			 * Reverse-map to the guest GPA before caching in ch->guest_pdb so
+			 * VFIO dma_unmap and VAS deduplication always see the guest GPA! */
 			u32 hlo = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x200u);
 			u32 hhi = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x204u);
 			u64 hpa = ((u64)hhi << 32) | (u64)(hlo & ~0xfffu);
 			if (hpa && (hlo & 3u) >= 2u) {
-				pdb_lo = hlo;
-				pdb_hi = hhi;
+				u64 orig_pa = 0;
+				bool orig_sys = false;
+				u8 root_lvl = mdev_is_v3(m) ? 6u : 3u;
+				if (mdev_pt_reverse_dma(m, hpa, root_lvl, &orig_pa, &orig_sys)) {
+					pdb_lo = (u32)(orig_pa & ~0xfffULL) |
+						 (orig_sys ? (hlo & 3u) : 0u) | (hlo & 0xffcu);
+					pdb_hi = (u32)(orig_pa >> 32);
+				} else {
+					pdb_lo = hlo;
+					pdb_hi = hhi;
+				}
 				put_unaligned_le32(pdb_lo, snap_pdb + 0);
 				put_unaligned_le32(pdb_hi, snap_pdb + 4);
 			}
@@ -1169,11 +1189,14 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				m->pt_any_changed = true;
 			}
 			mutex_unlock(&m->pt_lock);
-			if (need_install)
-				pr_info("vgpu_rs[vm%u]: mirrored 0FB VAS ho=0x%x hw_inst=0x%llx g_pdb=0x%llx(%s) -> h_pd4=0x%llx (sys=%u)\n",
-					m->vm_id, ch->ho, (u64)ch->hw_inst_dma, pdb_pa,
-					pdb_sys ? "SYS" : "VID", install_pd3_dma,
+			if (need_install) {
+				u32 sc_val0 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x210u);
+				pr_info("vgpu_rs[vm%u]: mirrored 0FB VAS ho=0x%x hw_inst=0x%llx cur=%08x:%08x new=%08x:%08x sc_val=0x%x g_pdb=0x%llx(%s) -> h_pd4=0x%llx (sys=%u)\n",
+					m->vm_id, ch->ho, (u64)ch->hw_inst_dma,
+					cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0], sc_val0,
+					pdb_pa, pdb_sys ? "SYS" : "VID", install_pd3_dma,
 					mres.sys_cnt);
+			}
 			return 0;
 		}
 		if (!ch->inst_is_sys &&

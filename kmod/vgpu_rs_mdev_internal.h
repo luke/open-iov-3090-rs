@@ -248,7 +248,9 @@ struct vgpu_rs_mdev {
 	u32 pin_count;
 	struct hlist_head run_ht[256];
 	struct list_head run_list;
+	struct list_head var_run_list;
 	u32 run_count;
+	u32 var_run_count;
 	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
 	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
 	struct hlist_head meta_pin_ht[256];
@@ -327,7 +329,7 @@ struct vgpu_rs_mdev {
 	size_t split_rem;
 	size_t split_first_len;
 	size_t split_exp_rem;
-	u8 split_hdr[32];
+	u8 split_hdr[48];
 
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
@@ -574,6 +576,8 @@ struct vgpu_alloc_mem_entry {
 struct vgpu_run_entry {
 	struct hlist_node hnode;
 	struct list_head lnode;
+	struct list_head vnode;
+	bool is_var_run;
 	u64 iova;
 	u32 npages;
 	struct page **pages;
@@ -765,6 +769,7 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 						      struct vgpu_guest_chan *ch,
 						      bool extra_unapplied_pt);
 bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims);
+void mdev_drain_idle_shadow_phys_sys(struct vgpu_rs_mdev *m);
 bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m);
 void mdev_free_staged_pres(struct list_head *pres);
 void mdev_detach_ce_pre_overlays(struct vgpu_rs_mdev *m, u64 owner_seq);

@@ -72,7 +72,8 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
             || cmd == 0x2080_0a1du32
             || cmd == 0x2080_0a9cu32
             || cmd == 0x2080_0a9eu32
-            || cmd == 0x2080_0a1eu32)
+            || cmd == 0x2080_0a1eu32
+            || cmd == 0x2080_1360u32)
             <==> matches!(r, CtrlLocalAction::EmulateUvmOk),
         (cmd == 0x2080_0a24u32)
             <==> matches!(r, CtrlLocalAction::EmulateNvlinkNotSupported),
@@ -85,6 +86,7 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
         || cmd == 0x2080_0a9cu32
         || cmd == 0x2080_0a9eu32
         || cmd == 0x2080_0a1eu32
+        || cmd == 0x2080_1360u32
     {
         CtrlLocalAction::EmulateUvmOk
     } else if cmd == 0x2080_0a24u32 {

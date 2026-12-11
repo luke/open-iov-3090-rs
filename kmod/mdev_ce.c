@@ -1055,6 +1055,15 @@ static uint32_t mdev_ce_stage_fill_cb(void *vctx, uint8_t kind, uint32_t ca, uin
 	return 1u;
 }
 
+static uint32_t mdev_ce_note_invalidate_cb(void *vctx)
+{
+	struct vgpu_ce_scan_cb_ctx *c = vctx;
+
+	if (c && c->m)
+		mdev_bar1_note_invalidate(c->m);
+	return 1u;
+}
+
 void mdev_free_staged_pbs(struct list_head *pbs)
 {
 	struct vgpu_ce_staged_pb *spb, *spb_tmp;
@@ -1098,7 +1107,7 @@ bool mdev_commit_staged_pbs(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				pr_err("vgpu_rs[vm%u]: CE pb writeback rollback FAILED on ho=0x%x — quarantining channel & VM\n",
 				       m->vm_id, ch->ho);
 				(void)vgpu_chan_submit_quarantine(&ch->submit);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 			break;
 		}
@@ -1205,6 +1214,73 @@ void mdev_ce_restore_regs(struct vgpu_guest_chan *ch,
 	ch->ce_src_origin = regs->src_origin;
 }
 
+/*
+ * Fail-fast CE guard reject signaling: instead of silently blocking the
+ * doorbell (leaving guest RM to wait forever), write the channel's error
+ * notifier (OGKM NvNotification for a ROBUST_CHANNEL error), permanently
+ * quarantine THIS channel only, and raise the non-stall interrupt so the guest
+ * RM observes the rejection and tears the channel down.  Does NOT touch other
+ * channels/VMs and does NOT tear down the whole VM.
+ *
+ * Must be called with m->chan_lock held (both the legacy `mdev_translate_ce_gpfifo`
+ * and the shadow `mdev_handle_shadow_ce_doorbell` CE doorbell paths).  Safe to
+ * call more than once: once the channel lifecycle is QUARANTINED the notifier
+ * & interrupt are no longer re-raised so repeated doorbells cannot flood the
+ * guest. `reason` is the Rust `CeFailReason` code, `w0`/`w1` are the decoded
+ * fail word pair (e.g. offending PA and span) for the log.
+ */
+static void mdev_ce_guard_fail_chan(struct vgpu_rs_mdev *m,
+				    struct vgpu_guest_chan *ch,
+				    u32 reason, u64 w0, u64 w1)
+{
+	u8 rc_hdr[14];
+	__le16 rc_status = cpu_to_le16(0xffffu);
+	u64 errn_base = ch->errn_base;
+	bool errn_sys = ch->errn_is_sys;
+	bool rc_notified = false;
+
+	/* Already quarantined by an earlier reject: suppress repeat notifier + IRQ. */
+	if (ch->submit.lifecycle == VGPU_CHAN_LC_QUARANTINED)
+		return;
+
+	/* NvNotification userD[8] (zeroed), info32=NV_ERR_INVALID_ARGUMENT (0x1f),
+	 * info16=0, status=0, reserved[3]=0, then data half at +14 set to 0xffff.
+	 * Mirrors the RC-error notifier write used on the dma_unmap preempt path. */
+	if (errn_base) {
+		int rcw1, rcw2;
+
+		memset(rc_hdr, 0, sizeof(rc_hdr));
+		put_unaligned_le32(0x1fu, rc_hdr + 8); /* info32 */
+		rcw1 = mdev_guest_mem_rw(m, errn_base, errn_sys,
+					rc_hdr, sizeof(rc_hdr), true);
+		wmb();
+		rcw2 = (rcw1 == 0) ? mdev_guest_mem_rw(m, errn_base + 14ULL, errn_sys,
+						      &rc_status, sizeof(rc_status), true) : rcw1;
+		rc_notified = (rcw1 == 0 && rcw2 == 0);
+		if (!rc_notified)
+			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard RC error notifier write failed for ho=0x%x (w1=%d w2=%d)\n",
+					    m->vm_id, ch->ho, rcw1, rcw2);
+	}
+
+	/* Quarantine ONLY this channel's submit state, not the VM. */
+	(void)vgpu_chan_submit_quarantine(&ch->submit);
+
+	/* Raise the non-stall interrupt so the guest RM observes the error. */
+	if (m->bar0_model) {
+		unsigned long bflags;
+		int inj;
+
+		spin_lock_irqsave(&m->bar0_lock, bflags);
+		inj = vgpu_guest_bar0_raise_nonstall(m->bar0_model, 0u, 0x1u);
+		spin_unlock_irqrestore(&m->bar0_lock, bflags);
+		if (inj == 1)
+			mdev_inject_irq(m, 0);
+	}
+
+	pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard reject on ho=0x%x: reason=%u w0=0x%llx w1=0x%llx (channel quarantined, rc_notified=%d)\n",
+			    m->vm_id, ch->ho, reason, w0, w1, rc_notified ? 1 : 0);
+}
+
 bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 				     bool *out_touched_pt, bool *out_did_phys,
 				     bool *out_pre_copied, bool *out_unapplied_pt,
@@ -1282,6 +1358,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
 	scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 	scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+	scan_ops.note_mmu_invalidate = mdev_ce_note_invalidate_cb;
 
 	cur = ch->last_gp_put;
 	{
@@ -1421,6 +1498,8 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	if (!ok_all && sum.fail_reason != 0u) {
 		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
 				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+		mdev_ce_guard_fail_chan(m, ch, sum.fail_reason,
+					sum.fail_word0, sum.fail_word1);
 	}
 
 	/* If an unsatisfied leading ACQUIRE blocked PT pre-copy OR guards a currently-unmapped
@@ -1760,7 +1839,7 @@ void mdev_finish_ce_reconcile(struct vgpu_rs_mdev *m, u32 pending_claims)
 		 * and waking waiters so no waiter can submit against stale PTs! */
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 		m->mmu_flush_pending = true;
 		vgpu_fault_note_reconcile_quarantined();
 		pr_err("vgpu_rs[vm%u]: post-CE VAS reconciliation failed rc=%d — closing admission & quarantining\n",
@@ -2073,7 +2152,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				(void)vgpu_chan_submit_quarantine(&ch->submit);
 				if (m->rel_fsm)
 					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				mutex_unlock(&m->chan_lock);
 				pr_err("vgpu_rs[vm%u]: shadow CE ring full timeout on ho=0x%x — quarantining\n",
 				       m->vm_id, ch->ho);
@@ -2126,6 +2205,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		scan_ops.stage_precopy_sys = mdev_ce_stage_sys_cb;
 		scan_ops.stage_precopy_va = mdev_ce_stage_va_cb;
 		scan_ops.stage_precopy_fill = mdev_ce_stage_fill_cb;
+		scan_ops.note_mmu_invalidate = mdev_ce_note_invalidate_cb;
 
 		/* ONE-COPY: emit optional 5-dword sticky host_sem restore prefix first
 		 * (charged to this reservation), then read each guest PB ONCE, validate &
@@ -2205,9 +2285,12 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		if (!ok_all || rsem.needed) {
 			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
 			mdev_free_staged_pres(&staged_pres);
-			if (!ok_all && sum.fail_reason != 0u)
+			if (!ok_all && sum.fail_reason != 0u) {
 				pr_warn_ratelimited("vgpu_rs[vm%u]: SHADOW CE guard reject reason=%u w0=0x%llx w1=0x%llx\n",
 						    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+				mdev_ce_guard_fail_chan(m, ch, sum.fail_reason,
+							sum.fail_word0, sum.fail_word1);
+			}
 			mutex_unlock(&m->chan_lock);
 			if (rsem.needed) {
 				u32 rtry, rmax = rsem.is_va_miss ? 1500u : 30u;
@@ -2246,7 +2329,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				(void)vgpu_chan_submit_quarantine(&ch->submit);
 				if (m->rel_fsm)
 					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 				mutex_unlock(&m->chan_lock);
 				pr_err("vgpu_rs[vm%u]: shadow CE dirty owner seq=%llu did not retire — quarantining\n",
 				       m->vm_id, ch->ce_dirty_seq);
@@ -2487,7 +2570,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					mutex_lock(&m->chan_lock);
 					if (m->rel_fsm)
 						(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 					mutex_unlock(&m->chan_lock);
 				}
 				if (hold_pending) {
@@ -2633,15 +2716,16 @@ void mdev_shadow_rescan_work_fn(struct work_struct *work)
 
 		if (do_rescan) {
 			bool sync_ok = true;
+			bool bar1_changed = false;
 
-			if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m) != 0)
+			if (mdev_bar1_needs_sync(m) && mdev_sync_bar1_hw(m, &bar1_changed) != 0)
 				sync_ok = false;
 			if (sync_ok && READ_ONCE(m->ce_reconcile_pending) != 0u)
 				wait_event_timeout(m->reconcile_wq,
 						   READ_ONCE(m->ce_reconcile_pending) == 0u,
 						   msecs_to_jiffies(2000));
 			if (sync_ok) {
-				mdev_mark_bar1_mapped_pts_dirty(m);
+				mdev_bar1_maybe_mark(m, bar1_changed);
 				if (mdev_sync_all_vas(m) != 0)
 					sync_ok = false;
 			}

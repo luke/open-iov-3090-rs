@@ -40,9 +40,16 @@ pub const RPC_SIGNATURE: u32 = 0x4350_5256;
 pub const RPC_VERSION_3_0: u32 = 0x0300_0000;
 
 /// Maximum RPC payload bytes transmitted in a single non-continued record
-/// (`65_080`). Replies exceeding this threshold are split into trailing
-/// [`FN_CONTINUATION_RECORD`] frames.
-pub const MAX_RPC_PAYLOAD_SINGLE: usize = 65_080;
+/// (`65_456`: `16 * 4096` bytes of queue elements minus the 48-byte element
+/// header minus the 32-byte VRPC header).  Replies exceeding this threshold are
+/// split into trailing [`FN_CONTINUATION_RECORD`] frames.
+///
+/// This matches the guest's `_issueRpcLarge` receive arithmetic
+/// (`maxRpcSize = GSP_MSG_QUEUE_RPC_SIZE_MAX = 65_488`, so the maximum payload a
+/// single record may carry is `maxRpcSize - sizeof(rpc_message_header_v)` =
+/// `65_456`), and the host proxy's `VGPU_RECORD_MAX_PAYLOAD` in `kmod/mdev_rpc.c`.
+pub const MAX_RPC_PAYLOAD_SINGLE: usize =
+    16 * QUEUE_ELEM_SIZE - RECORD_PAYLOAD_OFF;
 
 /// Header size of `rpc_gsp_rm_alloc_v03_00` before variable-length params.
 pub const ALLOC_HDR_SIZE: usize = 32;
@@ -678,7 +685,8 @@ impl GspFreeMeta {
 }
 
 // ---------------------------------------------------------------------------
-// Continuation splitting (> 65,080 B replies into FN_CONTINUATION_RECORD chunks)
+// Continuation splitting (> MAX_RPC_PAYLOAD_SINGLE B replies into
+// FN_CONTINUATION_RECORD chunks)
 // ---------------------------------------------------------------------------
 
 /// One frame produced by [`ContinuationSplitter`].
@@ -687,8 +695,12 @@ pub struct ContinuationChunk<'a> {
     /// RPC function ID for this frame: the original function for chunk `0`,
     /// or [`FN_CONTINUATION_RECORD`] (`71`) for chunks `1..`.
     pub function: u32,
-    /// Value for `RpcHeader.length`: `32 + total_payload_len` on chunk `0`,
-    /// and `32 + data.len()` on each continuation chunk.
+    /// Value for `RpcHeader.length`: `32 + data.len()` on the lead frame (the
+    /// bytes actually carried by that frame, NOT the whole message), and
+    /// `32 + data.len()` on each continuation chunk.  The guest's
+    /// `_issueRpcLarge` receive computes `entryLength = min(bufSize, length)` on
+    /// the lead, so a lead that claims the full message length would make the
+    /// guest's `remainingSize` reach zero and skip draining the continuations.
     pub rpc_length: u32,
     /// Payload slice carried in this frame (`<= MAX_RPC_PAYLOAD_SINGLE` bytes).
     pub data: &'a [u8],
@@ -697,8 +709,14 @@ pub struct ContinuationChunk<'a> {
 }
 
 /// Zero-allocation iterator splitting a reply payload exceeding
-/// [`MAX_RPC_PAYLOAD_SINGLE`] (`65_080` bytes) into a lead frame plus
+/// [`MAX_RPC_PAYLOAD_SINGLE`] bytes into a lead frame plus
 /// [`FN_CONTINUATION_RECORD`] (`71`) continuation chunks.
+///
+/// When `bidirectional` is false the iterator yields only the lead frame: the
+/// guest's receive path for non-bidirectional large RPCs (e.g.
+/// [`FN_GSP_RM_ALLOC`]) never drains continuation frames, so emitting them would
+/// desync the guest status-queue sequence.  The lead is truncated to
+/// [`MAX_RPC_PAYLOAD_SINGLE`] bytes, matching the host's single-record echo.
 #[derive(Debug, Clone)]
 pub struct ContinuationSplitter<'a> {
     orig_function: u32,
@@ -706,6 +724,7 @@ pub struct ContinuationSplitter<'a> {
     remaining: &'a [u8],
     index: u32,
     done: bool,
+    bidirectional: bool,
 }
 
 /// Returns how many framed records are required to send `payload_len` bytes
@@ -721,14 +740,29 @@ pub fn continuation_chunk_count(payload_len: usize) -> Option<usize> {
         .checked_div(MAX_RPC_PAYLOAD_SINGLE)
 }
 
+/// Returns whether a denied >64K split reply for `function` is bidirectional.
+///
+/// The OpenRM guest receive path decides whether to drain continuation frames
+/// per function at `_issueRpcLarge` (vgpu/rpc.c): `GSP_RM_CONTROL` is issued
+/// through `_issueRpcAndWaitLarge(..., NV_TRUE)` and always drains its
+/// continuations, whereas `GSP_RM_ALLOC` goes through the single-record
+/// `_issueRpcAndWait` and never does.  The decision is not carried in the
+/// request, so it is determined solely by the function ID.
+#[must_use]
+pub fn split_is_bidirectional(function: u32) -> bool {
+    function == FN_GSP_RM_CONTROL
+}
+
 /// Creates a [`ContinuationSplitter`] for an RPC message with `function` and
-/// `payload`.
+/// `payload`.  When `bidirectional` is false only the lead record is produced
+/// (see [`split_is_bidirectional`]).
 ///
 /// Fails with [`HwError::InvalidParam`] if `32 + payload.len()` does not fit
 /// in `u32`.
 pub fn split_continuation(
     function: u32,
     payload: &[u8],
+    bidirectional: bool,
 ) -> Result<ContinuationSplitter<'_>, HwError> {
     let payload_u32 = u32::try_from(payload.len()).map_err(|_| HwError::InvalidParam)?;
     let hdr_u32 = u32::try_from(RPC_HDR_SIZE).map_err(|_| HwError::InvalidParam)?;
@@ -741,6 +775,7 @@ pub fn split_continuation(
         remaining: payload,
         index: 0,
         done: false,
+        bidirectional,
     })
 }
 
@@ -752,6 +787,23 @@ impl<'a> Iterator for ContinuationSplitter<'a> {
             return None;
         }
         let idx = self.index;
+        if !self.bidirectional {
+            // Non-bidirectional large RPCs read only the lead record; never emit
+            // continuation frames.  Truncate the lead to the per-record payload cap
+            // (the caller's reassembly buffer is overwritten in place by the guest).
+            self.done = true;
+            let end = self.remaining.len().min(MAX_RPC_PAYLOAD_SINGLE);
+            let data = self.remaining.get(..end)?;
+            let dlen = u32::try_from(data.len()).ok()?;
+            let hdr = u32::try_from(RPC_HDR_SIZE).ok()?;
+            let len = dlen.checked_add(hdr)?;
+            return Some(ContinuationChunk {
+                function: self.orig_function,
+                rpc_length: len,
+                data,
+                index: 0,
+            });
+        }
         if self.remaining.is_empty() {
             self.done = true;
             if idx == 0 {
@@ -774,7 +826,15 @@ impl<'a> Iterator for ContinuationSplitter<'a> {
         }
 
         let (function, rpc_length) = if idx == 0 {
-            (self.orig_function, self.total_rpc_len)
+            // LEAD frame: report exactly the bytes this frame carries plus the
+            // 32-byte VRPC header, NEVER the whole message length.  The guest's
+            // _issueRpcLarge receive reads `entryLength = min(bufSize, length)`
+            // for the lead; a full-message `length` would consume the entire
+            // reply in the lead and leave the continuation frames undrained.
+            let lead_u32 = u32::try_from(head.len()).ok()?;
+            let hdr_u32 = u32::try_from(RPC_HDR_SIZE).ok()?;
+            let len = lead_u32.checked_add(hdr_u32)?;
+            (self.orig_function, len)
         } else {
             let chunk_u32 = u32::try_from(head.len()).ok()?;
             let hdr_u32 = u32::try_from(RPC_HDR_SIZE).ok()?;

@@ -103,6 +103,11 @@
 #define GSPRM_MSGQ_VERSION         0u
 #define GSPRM_MSGQ_FLAGS_SWAP_RX   1u
 #define GSPRM_RECORD_PAYLOAD_OFF   0x50u
+/* Queue element seqNum (GspMsgQueueSendCommand, message_queue_cpu.c:470): the
+ * transport sequence the guest assigns to a whole record.  It is the only
+ * per-record sequence that is reliably contiguous across a split, unlike the
+ * VRPC header `sequence` field which only `_rpcSendMessage_VGPUGSP` writes. */
+#define GSPRM_ELEM_SEQ_OFF         0x24u
 
 #define RPC_FN_SET_GUEST_SYS_INFO  1u
 #define RPC_FN_ALLOC_MEMORY        4u
@@ -170,6 +175,21 @@ struct vgpu_rs_mdev {
 	u64 generation;
 	struct vgpu_slice_handle slice;
 	bool slice_valid;
+
+	/* Opt-in host-only linear BAR1 direct map of this VM's VRAM slice
+	 * (slice_direct_map module param).  slice_va is the ioremap_wc host CPU
+	 * window over [slice_map_va .. +slice.size) of physical BAR1; the PTEs
+	 * behind it map that VA back to [slice.base .. +slice.size) so slice
+	 * accesses bypass the 1 MiB PRAMIN BAR0 window moves.  Both are stable
+	 * for the mdev's whole active lifetime (set at create, cleared at remove). */
+	void __iomem *slice_va;
+	u64 slice_map_va;
+	bool had_direct_map;
+	bool slice_dm_quarantine; /* set if the direct-map revoke failed: quarantine the slice from reuse */
+	atomic64_t prof_direct_ops;
+	atomic64_t prof_direct_ns;
+	atomic64_t prof_pramin_rw_ops; /* fallback physical VRAM rw via PRAMIN window */
+	atomic64_t prof_pramin_rw_ns;
 
 	/* Pure-Rust GA102 guest BAR0 state machine */
 	struct vgpu_guest_bar0 *bar0_model;
@@ -318,10 +338,21 @@ struct vgpu_rs_mdev {
 	u8 *rpc_frame_buf;
 	u32 split_fn;
 	u32 split_seq;
-	size_t split_rem;
-	size_t split_first_len;
-	size_t split_exp_rem;
+	u32 split_qseq;      /* lead queue-element seqNum (GSPRM_ELEM_SEQ_OFF) */
+	u32 split_obs_qseq;  /* last observed continuation seqNum for abort logs */
+	size_t split_filled; /* bytes reassembled for the current transaction */
 	u8 split_hdr[32];
+	/* Denied >64K split RPC echo: reassemble the guest's full request payload
+	 * so we can reply with a correctly framed LARGE response.  Lazy kvmalloc,
+	 * freed at mdev release.  `split_filled` counts the bytes actually written
+	 * for the current transaction; a split completes only when split_filled ==
+	 * split_total (any short/excess continuation is malformed). */
+	u8 *split_buf;
+	size_t split_cap;
+	size_t split_total;
+	u32 split_cont;
+	u32 split_cmd;
+	bool split_overflow;
 
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
@@ -539,6 +570,15 @@ struct vgpu_rs_mdev {
 	atomic64_t prof_mmu_ns;
 	atomic64_t prof_large_sys_ok;
 	atomic64_t prof_large_sys_fallback;
+
+	/* BAR1 PT dirty-marking policy state (see vgpu_bar1_mark.h). */
+	u64 bar1_pt_last_mark_ns;         /* ktime_get_ns() at last BAR1 PT mark (WRITE_ONCE) */
+	atomic_t bar1_pt_inval_seen;      /* 1 = a guest TLB/MMU invalidate was observed (latch) */
+	atomic64_t prof_bar1_marks;       /* total number of BAR1 PT marks applied */
+	atomic64_t prof_bar1_mark_change;    /* marks triggered by BAR1 mapping change */
+	atomic64_t prof_bar1_mark_invalidate; /* marks triggered by guest invalidate */
+	atomic64_t prof_bar1_mark_period;     /* marks triggered by periodic safety net */
+	atomic64_t prof_bar1_mark_always;     /* marks triggered by mode-2 always */
 };
 
 struct vgpu_run_entry {
@@ -642,6 +682,10 @@ struct vgpu_singleton_slot {
  * Cross-TU shared state & prototypes
  * ------------------------------------------------------------------------- */
 
+/* Defined in mdev_rpc.c */
+void vgpu_split_state_reset(struct vgpu_rs_mdev *m);
+void vgpu_split_release(struct vgpu_rs_mdev *m);
+
 /* Defined in mdev_vfio.c */
 void mdev_inject_irq(struct vgpu_rs_mdev *m, u32 vector);
 bool mdev_hw_admitted_locked(struct vgpu_rs_mdev *m);
@@ -693,8 +737,13 @@ void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
-int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
+int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m, bool *changed);
 int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry);
+
+/* BAR1 PT dirty-marking policy helpers (defined in mdev_bar.c). */
+void mdev_bar1_note_invalidate(struct vgpu_rs_mdev *m);
+unsigned int mdev_bar1_apply_mark(struct vgpu_rs_mdev *m, unsigned int reasons);
+void mdev_bar1_maybe_mark(struct vgpu_rs_mdev *m, bool bar1_changed);
 
 struct vgpu_ce_retry_sem {
 	bool needed;
@@ -801,6 +850,25 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt);
 
+/* Opt-in host-only slice direct map (slice_direct_map).  See vgpu_rs_kmod.h
+ * for the per-parent VA pool and mdev_mmu.c for the implementation. */
+int vgpu_rs_vram_rw_m(struct vgpu_rs_mdev *m, u64 phys_fb_off,
+		     void *buf, size_t len, bool write);
+int mdev_dm_map_slice(struct vgpu_rs_mdev *m);
+/* Returns 0 on a clean revoke; <0 (and sets m->slice_dm_quarantine) if the
+ * MMU invalidation failed so the caller quarantines the slice instead of
+ * releasing its VA back to the pool. */
+int mdev_dm_unmap_slice(struct vgpu_rs_mdev *m);
+
+/* Self-test result: the direct-map self-test wrote a canary into a guest VRAM
+ * dword and then failed to restore the original (the restore write itself or
+ * its read-back verification failed), so the guest VRAM content is now
+ * untrusted.  The caller must revoke the mapping, quarantine the slice
+ * (m->slice_dm_quarantine) regardless of the revoke outcome, and unwind mdev
+ * creation rather than silently continue through the PRAMIN path. */
+#define VGPU_DM_ST_RESTORE_FAILED (-EUCLEAN)
+
+
 /* Small inline helpers shared across mdev translation units */
 /* Synchronized wrapper around Verus FbHeap in_slice (Astra #14: Rust &/&mut soundness) */
 static inline bool mdev_fbheap_in_slice(struct vgpu_rs_dev *d, const struct vgpu_slice_handle *slice,
@@ -886,6 +954,10 @@ static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 }
 
 extern bool vgpu_gb202_bar1_ept;
+/* BAR1 PT dirty-marking policy (module params bar1_pt_dirty_mode /
+ * bar1_pt_dirty_period_us; declared in mdev_vfio.c, read with READ_ONCE). */
+extern int vgpu_bar1_pt_dirty_mode;
+extern int vgpu_bar1_pt_dirty_period_us;
 
 static inline bool mdev_gb202_eng_to_runlist(u32 eng_type, bool allow_null_gr0,
 					     u32 *out_rl)

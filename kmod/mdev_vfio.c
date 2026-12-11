@@ -4,6 +4,8 @@
  */
 
 #include "vgpu_rs_mdev_internal.h"
+#include "vgpu_rs_mdev_profiles.h"
+#include "vgpu_bar1_mark.h"
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
@@ -11,14 +13,43 @@ bool vgpu_gb202_bar1_ept = true;
 module_param_named(gb202_bar1_ept, vgpu_gb202_bar1_ept, bool, 0444);
 MODULE_PARM_DESC(gb202_bar1_ept, "Expose sparse [8M..248M) native ReBAR EPT BAR1 on GB202 (set 0 for fully trapped BAR1 fallback; default 1)");
 
+/* BAR1 PT dirty-marking policy.  Read with READ_ONCE everywhere so it can be
+ * switched at runtime (0644).  See vgpu_bar1_mark.h for the reason encoding. */
+int vgpu_bar1_pt_dirty_mode = VGPU_BAR1_MARK_MODE_ALWAYS; /* 2 */
+module_param_named(bar1_pt_dirty_mode, vgpu_bar1_pt_dirty_mode, int, 0644);
+MODULE_PARM_DESC(bar1_pt_dirty_mode,
+		 "BAR1 PT dirty-marking policy: 2=mark on every doorbell (current/default), "
+		 "1=event-driven (mark only on BAR1 mapping change / guest TLB-MMU invalidate / "
+		 "periodic safety net), 0=never mark on doorbell (diagnostic only, unsafe for correctness). "
+		 "Writable at runtime.");
+
+int vgpu_bar1_pt_dirty_period_us = 2000;
+module_param_named(bar1_pt_dirty_period_us, vgpu_bar1_pt_dirty_period_us, int, 0644);
+MODULE_PARM_DESC(bar1_pt_dirty_period_us,
+		 "Periodic safety-net window (microseconds) for bar1_pt_dirty_mode=1: if more than this "
+		 "elapsed since the last BAR1 PT mark, the next doorbell marks anyway. Default 2000.");
+
+static bool vgpu_slice_direct_map = false;
+module_param_named(slice_direct_map, vgpu_slice_direct_map, bool, 0644);
+MODULE_PARM_DESC(slice_direct_map,
+		 "Opt-in host-only linear BAR1 direct map of each VM's VRAM slice for slice-internal "
+		 "host VRAM accesses, bypassing the GPU-wide PRAMIN window moves in vgpu_rs_phys_vram_rw "
+		 "(trapped guest BAR3 semaphore polling bottleneck). Read at mdev create; affects only "
+		 "newly created mdevs. Default 0 (off).");
+
 static struct vgpu_rs_dev *g_mdev_parent_dev;
 /* -------------------------------------------------------------------------
  * mdev type definitions (1/2/4/8 GiB real VRAM slices, bounded by FbHeap)
  * ------------------------------------------------------------------------- */
 
 #define VGPU_MDEV_MAX_VMS VGPU_FBHEAP_MAX_SLICES
+#define VGPU_MDEV_BUILTIN_TYPES 4u
 
-static struct vgpu_mdev_type_desc g_mdev_types[4] = {
+/* Built-in default type table (1g/2g/4g/8g).  This is the source of truth only
+ * when no `profiles` module parameter is supplied: a copy is made at init and
+ * the per-chip max_instances / pretty_name overrides are applied to that copy,
+ * so the static table itself is never mutated at runtime. */
+static struct vgpu_mdev_type_desc g_mdev_builtin_types[VGPU_MDEV_BUILTIN_TYPES] = {
 	{
 		.mtype = {
 			.sysfs_name = "1g",
@@ -53,12 +84,81 @@ static struct vgpu_mdev_type_desc g_mdev_types[4] = {
 	},
 };
 
-static struct mdev_type *g_mdev_type_ptrs[4] = {
-	&g_mdev_types[0].mtype,
-	&g_mdev_types[1].mtype,
-	&g_mdev_types[2].mtype,
-	&g_mdev_types[3].mtype,
-};
+/* Dynamically-built mdev type table and pointer array.  Both are kcalloc'd at
+ * init and freed at exit; g_mdev_type_ptrs[i] always aliases
+ * &g_mdev_types[i].mtype so find_type_desc()'s container_of() keeps working. */
+static struct vgpu_mdev_type_desc *g_mdev_types;
+static struct mdev_type **g_mdev_type_ptrs;
+static u32 g_mdev_type_count;
+
+/* -------------------------------------------------------------------------
+ * mdev type construction helpers
+ * ------------------------------------------------------------------------- */
+
+/* Human chip model used in per-type pretty_name (must stay in sync with the
+ * chip string emitted by vgpu_mdev_show_description()). */
+static const char *vgpu_mdev_chip_model(u32 profile_id)
+{
+	switch (profile_id) {
+	case VGPU_PROFILE_GB202_RTX5090:
+		return "RTX 5090";
+	case VGPU_PROFILE_GA106_RTX3060:
+		return "RTX 3060";
+	default:
+		return "RTX 3090";
+	}
+}
+
+/* Form the mdev sysfs_name suffix ("7g" or "7168m") and the pretty_name for a
+ * single custom slice size.  On success returns 0 and fills *sysfs_name /
+ * *pretty_name with freshly kstrdup'd strings that the caller must kfree. */
+static int vgpu_mdev_make_custom_names(u64 vram_bytes, u32 profile_id,
+				       const char **sysfs_name,
+				       const char **pretty_name)
+{
+	const char *desc;
+	unsigned long long n;
+
+	if (vram_bytes == 0)
+		return -EINVAL;
+
+	if ((vram_bytes % (1ULL << 30)) == 0ULL) {
+		n = vram_bytes >> 30;
+		desc = kasprintf(GFP_KERNEL, "%llug", n);
+	} else {
+		n = vram_bytes >> 20;
+		desc = kasprintf(GFP_KERNEL, "%llum", n);
+	}
+	if (!desc)
+		return -ENOMEM;
+
+	*sysfs_name = desc;
+	*pretty_name = kasprintf(GFP_KERNEL, "%s vGPU %s Slice (Verus-verified)",
+				 vgpu_mdev_chip_model(profile_id), desc);
+	if (!*pretty_name) {
+		kfree(desc);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+/* Free the dynamically-built type table and pointer array (idempotent). */
+static void vgpu_mdev_free_types(void)
+{
+	u32 i;
+
+	if (g_mdev_types) {
+		for (i = 0; i < g_mdev_type_count; i++) {
+			kfree(g_mdev_types[i].mtype.sysfs_name);
+			kfree(g_mdev_types[i].mtype.pretty_name);
+		}
+		kfree(g_mdev_types);
+		g_mdev_types = NULL;
+	}
+	kfree(g_mdev_type_ptrs);
+	g_mdev_type_ptrs = NULL;
+	g_mdev_type_count = 0;
+}
 
 /* -------------------------------------------------------------------------
  * IRQ injection helpers
@@ -289,7 +389,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 				bar1_wr_ok = false;
 		}
 		if (!bar1_wr_ok)
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
@@ -305,11 +405,11 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		if (st == VGPU_REL_STATE_PREEMPT_CONFIRMED) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_MARK_LEAVES_CLEARED, 1) != VGPU_OK) {
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		} else if (st < VGPU_REL_STATE_LEAVES_CLEARED || st == VGPU_REL_STATE_QUARANTINED) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 	}
 	{
@@ -323,17 +423,17 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, inv_ok ? 1u : 0u);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);
 		if (!inv_ok)
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		if (m->rel_fsm) {
 			if (vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_LEAVES_CLEARED) {
 				if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_INVALIDATE,
 						      inv_ok ? 1u : 0u) != VGPU_OK)
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 			}
 			if (vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_TLB_INVALIDATED) {
 				if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_VAS_FREED,
 						      (!m->teardown_quarantined && inv_ok) ? 1u : 0u) != VGPU_OK)
-					m->teardown_quarantined = true;
+					WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		}
 	}
@@ -440,7 +540,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	if (m->rel_fsm && vgpu_release_state(m->rel_fsm) == VGPU_REL_STATE_VAS_FREED) {
 		if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_MARK_SYS_UNPINNED, 1) != VGPU_OK) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 	}
 }
@@ -730,7 +830,7 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 		st = vgpu_release_state(m->rel_fsm);
 		if (st == VGPU_REL_STATE_QUARANTINED || m->teardown_quarantined) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 			return false;
 		}
@@ -746,11 +846,11 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 		if (st == VGPU_REL_STATE_ACTIVE) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CLOSE_ADMISSION, 1u) != VGPU_OK) {
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		} else if (st != VGPU_REL_STATE_ADMISSION_CLOSED) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 	}
 	mutex_unlock(&m->chan_lock);
@@ -768,7 +868,7 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			       m->vm_id, m->active_doorbells);
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 		mutex_unlock(&m->chan_lock);
 		if (still_active)
@@ -786,15 +886,15 @@ bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session)
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_PREEMPT,
 					      freed_ok ? 1u : 0u) != VGPU_OK || !freed_ok) {
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			}
 		} else if (st < VGPU_REL_STATE_PREEMPT_CONFIRMED ||
 			   st == VGPU_REL_STATE_QUARANTINED) {
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 		}
 		if (vgpu_release_is_quarantined(m->rel_fsm) != 0u)
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	mdev_unpin_all_locked(m);
 	if (restart_session && !m->teardown_quarantined && m->rel_fsm &&
@@ -848,8 +948,8 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	m->hmap = NULL;
 	kvfree(m->tmap);
 	m->tmap = NULL;
-	kvfree(m->rel_fsm);
-	m->rel_fsm = NULL;
+	kvfree(READ_ONCE(m->rel_fsm));
+	WRITE_ONCE(m->rel_fsm, NULL);
 	kvfree(m->fence_q);
 	m->fence_q = NULL;
 	kvfree(m->bar1_scratch);
@@ -865,6 +965,7 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	kvfree(m->rpc_tx_host_buf);
 	kvfree(m->rpc_rsp_buf);
 	kvfree(m->rpc_frame_buf);
+	vgpu_split_release(m);
 	kfree(m->q_ptes);
 }
 
@@ -916,7 +1017,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		WRITE_ONCE(m->queue_linked, false);
 		m->emul_golden_hc = 0;
 		m->emul_golden_ho = 0;
-		m->split_rem = 0;
+		vgpu_split_state_reset(m);
 		m->xp_cya1_init = false;
 		atomic_set(&m->doorbell_seen, 0);
 		spin_lock_irqsave(&m->bar_root_lock, flags);
@@ -930,6 +1031,9 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		(void)vgpu_bar1_sync_init(&m->bar1_sync);
 		(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
+		/* Reset BAR1 PT dirty-marking policy state for this open. */
+		WRITE_ONCE(m->bar1_pt_last_mark_ns, 0);
+		atomic_set(&m->bar1_pt_inval_seen, 0);
 		m->rpc_count = 0;
 		m->gsp_thread = kthread_run(vgpu_rs_gsp_thread, m,
 					    "vgpu_rs_vm%u", m->vm_id);
@@ -942,6 +1046,9 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		pr_info("vgpu_rs[vm%u]: VFIO open (slice=[0x%llx..0x%llx) %llu MiB)\n",
 			m->vm_id, m->slice.base, m->slice.base + m->slice.size,
 			m->slice.size >> 20);
+		pr_info("vgpu_rs[vm%u]: BAR1 PT dirty-marking mode=%d (0=never, 1=event-driven, 2=always) period_us=%d\n",
+			m->vm_id, READ_ONCE(vgpu_bar1_pt_dirty_mode),
+			READ_ONCE(vgpu_bar1_pt_dirty_period_us));
 	}
 	return 0;
 }
@@ -977,7 +1084,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 			bar1_wr_ok = false;
 	}
 	if (!bar1_wr_ok)
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
@@ -1005,7 +1112,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	if (!flush_ok) {
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 	}
 	mdev_mark_pt_full_resync(m);
 
@@ -1180,7 +1287,7 @@ static bool mdev_revoke_unmapped_ptes_locked(struct vgpu_rs_mdev *m,
 	if (!flush_ok) {
 		if (m->rel_fsm)
 			(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-		m->teardown_quarantined = true;
+		WRITE_ONCE(m->teardown_quarantined, true);
 	} else {
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].active && m->chans[ci].shadow)
@@ -1217,7 +1324,7 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 	}
 	if (m->rel_fsm)
 		(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-	m->teardown_quarantined = true;
+	WRITE_ONCE(m->teardown_quarantined, true);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].pending_submit_seq != 0ULL)
 			m->chans[ci].pending_submit_canceled = true;
@@ -1538,7 +1645,7 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 			mutex_lock(&m->chan_lock);
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 		}
 		mdev_quiesce_and_unpin(m, false);
@@ -1553,11 +1660,15 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 		{
 			u64 db_p50_us = 0, db_p99_us = 0, db_max_us = 0;
 			vgpu_db_lat_percentiles_us(&m->prof_db_lat, &db_p50_us, &db_p99_us, &db_max_us);
-			pr_info("vgpu_rs[vm%u]: PROF bar1=%lld(%lldms) bar3=%lld(%lldms) pramin=%lld(%lldms) db=%lld(%lldms p50=%lluus p99=%lluus max=%lluus) vas_fast=%lld vas_slow=%lld(%lldms full=%lld) ce=%lld(%lldms) shadow=(bytes=%llu peak_pb_dw=%u peak_gpe=%u stalls=%llu max_ret=%zu) mmu=%lld(%lldms) lg_sys=%lld/%lld\n",
+			pr_info("vgpu_rs[vm%u]: PROF bar1=%lld(%lldms) bar3=%lld(%lldms) pramin=%lld(%lldms) direct_map=%s direct_rw=%lld(%lldms) pramin_rw=%lld(%lldms) win_moves=%lld db=%lld(%lldms p50=%lluus p99=%lluus max=%lluus) vas_fast=%lld vas_slow=%lld(%lldms full=%lld) ce=%lld(%lldms) shadow=(bytes=%llu peak_pb_dw=%u peak_gpe=%u stalls=%llu max_ret=%zu) mmu=%lld(%lldms) lg_sys=%lld/%lld bar1_marks=%lld (chg=%lld inv=%lld per=%lld alw=%lld)\n",
 				m->vm_id,
 				atomic64_read(&m->prof_bar1_ops), atomic64_read(&m->prof_bar1_ns) / 1000000LL,
 				atomic64_read(&m->prof_bar3_ops), atomic64_read(&m->prof_bar3_ns) / 1000000LL,
 				atomic64_read(&m->prof_pramin_ops), atomic64_read(&m->prof_pramin_ns) / 1000000LL,
+				m->had_direct_map ? "yes" : "no",
+				atomic64_read(&m->prof_direct_ops), atomic64_read(&m->prof_direct_ns) / 1000000LL,
+				atomic64_read(&m->prof_pramin_rw_ops), atomic64_read(&m->prof_pramin_rw_ns) / 1000000LL,
+				atomic64_read(&m->parent->pramin_window_moves),
 				atomic64_read(&m->prof_db_ops), atomic64_read(&m->prof_db_ns) / 1000000LL,
 				db_p50_us, db_p99_us, db_max_us,
 				atomic64_read(&m->prof_vas_fast),
@@ -1568,7 +1679,12 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 				m->prof_shadow_peak_gpe, m->prof_shadow_stalls,
 				m->prof_shadow_max_retained_bytes,
 				atomic64_read(&m->prof_mmu_ops), atomic64_read(&m->prof_mmu_ns) / 1000000LL,
-				atomic64_read(&m->prof_large_sys_ok), atomic64_read(&m->prof_large_sys_fallback));
+				atomic64_read(&m->prof_large_sys_ok), atomic64_read(&m->prof_large_sys_fallback),
+				atomic64_read(&m->prof_bar1_marks),
+				atomic64_read(&m->prof_bar1_mark_change),
+				atomic64_read(&m->prof_bar1_mark_invalidate),
+				atomic64_read(&m->prof_bar1_mark_period),
+				atomic64_read(&m->prof_bar1_mark_always));
 		}
 		pr_info("vgpu_rs[vm%u]: VFIO close cleanly completed\n", m->vm_id);
 	}
@@ -1977,7 +2093,7 @@ static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d)
 			mutex_lock(&sib->chan_lock);
 			if (sib->rel_fsm)
 				(void)vgpu_release_step(sib->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			sib->teardown_quarantined = true;
+			WRITE_ONCE(sib->teardown_quarantined, true);
 			mutex_unlock(&sib->chan_lock);
 			if (cnt < ARRAY_SIZE(snap)) {
 				atomic_inc(&sib->drain_readers);
@@ -2340,7 +2456,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 
 			if (m->rel_fsm)
 				(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-			m->teardown_quarantined = true;
+			WRITE_ONCE(m->teardown_quarantined, true);
 			mutex_unlock(&m->chan_lock);
 			roots_freed = guest_free_all_root_clients(m);
 			mutex_lock(&m->chan_lock);
@@ -2592,8 +2708,13 @@ static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 {
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
-	const char *chip = (d && d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
-			   ? "GB202" : "GA102";
+	const char *chip;
+	if (d && d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
+		chip = "GB202";
+	else if (d && d->chip.profile_id == VGPU_PROFILE_GA106_RTX3060)
+		chip = "GA106";
+	else
+		chip = "GA102";
 
 	return sysfs_emit(buf, "framebuffer=%lluM, max_instance=%u, chip=%s\n",
 			  td->vram_bytes >> 20, td->max_instances, chip);
@@ -2676,7 +2797,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->bar0_model = kvzalloc(vgpu_guest_bar0_storage_size(), GFP_KERNEL);
 	m->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
 	m->tmap = kvzalloc(vgpu_tokenmap_storage_size(), GFP_KERNEL);
-	m->rel_fsm = kvzalloc(vgpu_release_storage_size(), GFP_KERNEL);
+	WRITE_ONCE(m->rel_fsm, kvzalloc(vgpu_release_storage_size(), GFP_KERNEL));
 	m->fence_q = kvzalloc(vgpu_fence_queue_storage_size(), GFP_KERNEL);
 	m->bar1_scratch = kvzalloc(vgpu_bar1_scratch_size(), GFP_KERNEL);
 	m->vas_scratch = kvzalloc(vgpu_vas_scratch_size(), GFP_KERNEL);
@@ -2755,6 +2876,22 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	(void)vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
 				m->slice.base, m->slice.size);
 
+	/* Opt-in host-only linear BAR1 direct map of this VM's slice: allocated
+	 * now (after the slice is leased, before the guest touches it).  On a
+	 * recoverable failure the mdev still works through PRAMIN
+	 * (mdev_dm_map_slice logs why), but a self-test restore failure leaves the
+	 * guest dword untrusted, so mdev creation must unwind (quarantine) rather
+	 * than continue via PRAMIN. */
+	if (vgpu_slice_direct_map) {
+		int dmrc = mdev_dm_map_slice(m);
+		if (dmrc == VGPU_DM_ST_RESTORE_FAILED) {
+			pr_err("vgpu_rs[vm%u]: slice direct map self-test restore failed - unwinding mdev creation\n",
+			       m->vm_id);
+			rc = -EIO;
+			goto err_slice;
+		}
+	}
+
 	rc = vgpu_guest_bar0_init_profile(m->bar0_model, m->slice.size, d->chip.profile_id);
 	if (rc != VGPU_OK)
 		goto err_slice;
@@ -2797,9 +2934,17 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	return 0;
 
 err_slice:
+	/* Tear down the opt-in host-only slice direct map before the slice's VRAM
+	 * is released so no BAR1 window outlives the slice lease on this failure
+	 * path (mirrors vgpu_mdev_remove).  A failed revoke leaves a stale PD1/leaf
+	 * mapping and a BAR1 VA still reserved (never reused), so the slice must be
+	 * quarantined rather than handed back to another mdev. */
+	if (mdev_dm_unmap_slice(m) != 0)
+		m->slice_dm_quarantine = true;
 	if (m->slice_valid) {
 		mutex_lock(&d->heap_lock);
-		vgpu_fbheap_release_slice(d->fbheap, &m->slice, 1);
+		vgpu_fbheap_release_slice(d->fbheap, &m->slice,
+					   m->slice_dm_quarantine ? 0 : 1);
 		mutex_unlock(&d->heap_lock);
 		m->slice_valid = false;
 	}
@@ -2850,6 +2995,13 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 	mdev_quiesce_and_unpin(m, false);
 	mdev_clear_irqs(m);
 
+	/* Tear down the opt-in host-only slice direct map BEFORE the slice's VRAM is
+	 * scrubbed/freed so no stale BAR1 window outlives the slice lease.  A failed
+	 * revoke leaves the BAR1 VA reserved and a stale PD1/leaf mapping, so the
+	 * slice must be quarantined rather than reused by another mdev. */
+	if (mdev_dm_unmap_slice(m) != 0)
+		m->slice_dm_quarantine = true;
+
 	if (m->slice_valid && d->fbheap) {
 		u32 first_blk = (u32)(m->slice.base >> 21);
 		u32 blk_cnt = (u32)(m->slice.size >> 21);
@@ -2861,7 +3013,8 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 
 		mutex_lock(&m->chan_lock);
 		quar = m->teardown_quarantined ||
-		       (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u);
+		       (m->rel_fsm && vgpu_release_is_quarantined(m->rel_fsm) != 0u) ||
+		       m->slice_dm_quarantine;
 		mutex_unlock(&m->chan_lock);
 
 		mutex_lock(&d->heap_lock);
@@ -2896,9 +3049,9 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		if (m->rel_fsm) {
 			if (vgpu_release_step(m->rel_fsm, VGPU_REL_OP_CONFIRM_SCRUB,
 					      (scrub_started && zrc == 0) ? 1u : 0u) != VGPU_OK)
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 			if (vgpu_release_is_quarantined(m->rel_fsm) != 0u)
-				m->teardown_quarantined = true;
+				WRITE_ONCE(m->teardown_quarantined, true);
 		}
 		mutex_unlock(&m->chan_lock);
 		m->slice_valid = false;
@@ -3024,38 +3177,161 @@ static int mdev_test_reclaim_suppressed_quarantine(void *ctx)
 }
 #endif
 
+/* Build the built-in default type table (1g/2g/4g/8g) with the per-chip
+ * pretty_name / max_instances overrides applied to a kcalloc'd copy. */
+static int vgpu_mdev_build_builtin(struct vgpu_rs_dev *d)
+{
+	const char *pretty[VGPU_MDEV_BUILTIN_TYPES];
+	u32 max_inst[VGPU_MDEV_BUILTIN_TYPES];
+	u32 i;
+
+	if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
+		pretty[0] = "RTX 5090 1GiB VRAM Slice (Verus-verified)";
+		max_inst[0] = VGPU_FBHEAP_MAX_SLICES;
+		pretty[1] = "RTX 5090 2GiB VRAM Slice (Verus-verified)";
+		max_inst[1] = 14;
+		pretty[2] = "RTX 5090 4GiB VRAM Slice (Verus-verified)";
+		max_inst[2] = 7;
+		pretty[3] = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
+		max_inst[3] = 3;
+	} else if (d->chip.profile_id == VGPU_PROFILE_GA106_RTX3060) {
+		pretty[0] = "RTX 3060 1GiB VRAM Slice (Verus-verified)";
+		max_inst[0] = VGPU_FBHEAP_MAX_SLICES;
+		pretty[1] = "RTX 3060 2GiB VRAM Slice (Verus-verified)";
+		max_inst[1] = 6;
+		pretty[2] = "RTX 3060 4GiB VRAM Slice (Verus-verified)";
+		max_inst[2] = 3;
+		pretty[3] = "RTX 3060 8GiB VRAM Slice (Verus-verified)";
+		max_inst[3] = 1;
+	} else {
+		pretty[0] = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
+		max_inst[0] = VGPU_FBHEAP_MAX_SLICES;
+		pretty[1] = "RTX 3090 2GiB VRAM Slice (Verus-verified)";
+		max_inst[1] = 10;
+		pretty[2] = "RTX 3090 4GiB VRAM Slice (Verus-verified)";
+		max_inst[2] = 5;
+		pretty[3] = "RTX 3090 8GiB VRAM Slice (Verus-verified)";
+		max_inst[3] = 2;
+	}
+
+	g_mdev_types = kcalloc(VGPU_MDEV_BUILTIN_TYPES, sizeof(*g_mdev_types), GFP_KERNEL);
+	if (!g_mdev_types)
+		return -ENOMEM;
+	g_mdev_type_ptrs = kcalloc(VGPU_MDEV_BUILTIN_TYPES, sizeof(*g_mdev_type_ptrs), GFP_KERNEL);
+	if (!g_mdev_type_ptrs) {
+		kfree(g_mdev_types);
+		g_mdev_types = NULL;
+		return -ENOMEM;
+	}
+	g_mdev_type_count = VGPU_MDEV_BUILTIN_TYPES;
+	for (i = 0; i < VGPU_MDEV_BUILTIN_TYPES; i++) {
+		g_mdev_types[i].vram_bytes = g_mdev_builtin_types[i].vram_bytes;
+		g_mdev_types[i].max_instances = max_inst[i];
+		g_mdev_types[i].mtype.sysfs_name =
+			kstrdup(g_mdev_builtin_types[i].mtype.sysfs_name, GFP_KERNEL);
+		g_mdev_types[i].mtype.pretty_name = kstrdup(pretty[i], GFP_KERNEL);
+		if (!g_mdev_types[i].mtype.sysfs_name ||
+		    !g_mdev_types[i].mtype.pretty_name) {
+			vgpu_mdev_free_types();
+			return -ENOMEM;
+		}
+		g_mdev_type_ptrs[i] = &g_mdev_types[i].mtype;
+	}
+	return 0;
+}
+
+/* Build the type table from operator-supplied `profiles` sizes.  Each size has
+ * already passed the pure parser's grammar checks; here we additionally enforce
+ * that a slice never exceeds the usable heap and derive max_instances from the
+ * usable heap and the global VM cap (the same rule get_available() relies on). */
+static int vgpu_mdev_build_custom(struct vgpu_rs_dev *d,
+				  const u64 *sizes, u32 count)
+{
+	u32 i;
+
+	g_mdev_types = kcalloc(count, sizeof(*g_mdev_types), GFP_KERNEL);
+	if (!g_mdev_types)
+		return -ENOMEM;
+	g_mdev_type_ptrs = kcalloc(count, sizeof(*g_mdev_type_ptrs), GFP_KERNEL);
+	if (!g_mdev_type_ptrs) {
+		kfree(g_mdev_types);
+		g_mdev_types = NULL;
+		return -ENOMEM;
+	}
+	g_mdev_type_count = count;
+	for (i = 0; i < count; i++) {
+		u64 heap_slices;
+		int nrc;
+
+		if (sizes[i] > d->usable_size) {
+			pr_err("vgpu_rs: profiles[%u]: slice %llu MiB exceeds usable heap %llu MiB\n",
+			       i, sizes[i] >> 20, d->usable_size >> 20);
+			vgpu_mdev_free_types();
+			return -EINVAL;
+		}
+		heap_slices = d->usable_size / sizes[i];
+		if (heap_slices > VGPU_MDEV_MAX_VMS)
+			heap_slices = VGPU_MDEV_MAX_VMS;
+
+		g_mdev_types[i].vram_bytes = sizes[i];
+		g_mdev_types[i].max_instances = (u32)heap_slices;
+		nrc = vgpu_mdev_make_custom_names(sizes[i], d->chip.profile_id,
+						  &g_mdev_types[i].mtype.sysfs_name,
+						  &g_mdev_types[i].mtype.pretty_name);
+		if (nrc) {
+			vgpu_mdev_free_types();
+			return nrc;
+		}
+		g_mdev_type_ptrs[i] = &g_mdev_types[i].mtype;
+	}
+	return 0;
+}
+
 int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 {
+	const char *prof;
 	int rc;
 
 	/* Fail closed unless a single PF with a validated profile is active. */
 	if (!d || !d->chip_detected ||
 	    (d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	     d->chip.profile_id != VGPU_PROFILE_GA106_RTX3060 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090))
 		return -EOPNOTSUPP;
 	if (g_mdev_parent_dev != NULL)
 		return -EBUSY;
 
 	g_mdev_parent_dev = d;
-	if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
-		g_mdev_types[0].mtype.pretty_name = "RTX 5090 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 5090 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].max_instances = 14;
-		g_mdev_types[2].mtype.pretty_name = "RTX 5090 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].max_instances = 7;
-		g_mdev_types[3].mtype.pretty_name = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].max_instances = 3;
+
+	prof = vgpu_rs_profiles_param();
+	if (prof && *prof) {
+		u64 sizes[VGPU_MDEV_MAX_TYPES];
+		unsigned int count = 0;
+
+		rc = vgpu_rs_mdev_parse_profiles(prof, sizes, &count);
+		if (rc) {
+			pr_err("vgpu_rs: invalid profiles=\"%s\" (rc=%d): expected 1..%u comma-separated sizes like \"7g,3g,2g,1g\" or \"7168m,2048m\" (each >= 1 GiB, 2 MiB aligned, no duplicates, no overflow)\n",
+			       prof, rc, VGPU_MDEV_MAX_TYPES);
+			g_mdev_parent_dev = NULL;
+			return -EINVAL;
+		}
+		if (count == 0) {
+			/* Blank profiles -> built-in default set. */
+			rc = vgpu_mdev_build_builtin(d);
+		} else {
+			rc = vgpu_mdev_build_custom(d, sizes, count);
+		}
 	} else {
-		g_mdev_types[0].mtype.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 3090 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].max_instances = 10;
-		g_mdev_types[2].mtype.pretty_name = "RTX 3090 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].max_instances = 5;
-		g_mdev_types[3].mtype.pretty_name = "RTX 3090 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].max_instances = 2;
+		/* No profiles module param -> built-in default set. */
+		rc = vgpu_mdev_build_builtin(d);
 	}
+	if (rc) {
+		if (rc == -ENOMEM)
+			pr_err("vgpu_rs: failed to allocate mdev type table (rc=%d)\n", rc);
+		g_mdev_parent_dev = NULL;
+		return rc;
+	}
+
 	mutex_lock(&g_singleton_lock);
 	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
 	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));
@@ -3076,26 +3352,44 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	if (rc) {
 		pr_err("vgpu_rs: mdev_register_driver FAILED rc=%d\n", rc);
 		vgpu_hw_bar1_fini(d);
+		vgpu_mdev_free_types();
+		g_mdev_parent_dev = NULL;
 		return rc;
 	}
 	d->mdev_driver_registered = true;
 
 	rc = mdev_register_parent(&d->mdev_parent, &d->pdev->dev,
 				  &vgpu_rs_mdev_driver,
-				  g_mdev_type_ptrs, ARRAY_SIZE(g_mdev_type_ptrs));
+				  g_mdev_type_ptrs, g_mdev_type_count);
 	if (rc) {
 		pr_err("vgpu_rs: mdev_register_parent FAILED rc=%d\n", rc);
 		mdev_unregister_driver(&vgpu_rs_mdev_driver);
 		d->mdev_driver_registered = false;
 		vgpu_hw_bar1_fini(d);
+		vgpu_mdev_free_types();
+		g_mdev_parent_dev = NULL;
 		return rc;
 	}
 	d->mdev_parent_registered = true;
 #ifdef VGPU_FAULT_TEST
 	vgpu_fault_test_set_reclaim_cb(mdev_test_reclaim_suppressed_quarantine, d);
 #endif
-	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: 1g x20, 2g x10, 4g x5, 8g x2; max %u VMs)\n",
-		pci_name(d->pdev), VGPU_MDEV_MAX_VMS);
+	{
+		char tbuf[192] = "";
+		size_t off = 0;
+		u32 i;
+
+		for (i = 0; i < g_mdev_type_count; i++) {
+			int len = snprintf(tbuf + off, sizeof(tbuf) - off,
+					   (i ? ", pci-%s x%u" : "pci-%s x%u"),
+					   g_mdev_types[i].mtype.sysfs_name,
+					   g_mdev_types[i].max_instances);
+			if (len > 0 && (size_t)len < sizeof(tbuf) - off)
+				off += (size_t)len;
+		}
+		pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: %s; max %u VMs)\n",
+			pci_name(d->pdev), tbuf, VGPU_MDEV_MAX_VMS);
+	}
 	return 0;
 }
 
@@ -3116,5 +3410,6 @@ void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d)
 		d->mdev_driver_registered = false;
 	}
 	vgpu_hw_bar1_fini(d);
+	vgpu_mdev_free_types();
 	g_mdev_parent_dev = NULL;
 }

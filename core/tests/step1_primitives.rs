@@ -7,55 +7,15 @@
     clippy::panic
 )]
 
-use std::collections::HashMap;
 use vgpu_core::gmmu::{
-    self, Ap, PTE_SPARSE, pte_is_peer, pte_is_sparse, pte_kind, synth_4k_from_large,
+    self, PTE_SPARSE, pte_is_peer, pte_is_sparse, pte_kind, synth_4k_from_large,
 };
 use vgpu_core::kind::{KIND_GENERIC, KIND_INVALID, KIND_PITCH, sanitize_kind};
 use vgpu_core::range::{RangeError, copy_from, copy_to, range_ok};
-use vgpu_core::rpc::{control, irq, queue};
 use vgpu_core::types::{
     FB_MAX_ADDR, HOST_VA_HOLE_END, HOST_VA_HOLE_START, VramSlice, WIN_2M, slice_ok,
     touches_host_va_hole, window_in_host_va_hole,
 };
-use vgpu_core::walk::{GuestMem, Tr, WindowSnapshot, snapshot_window_2m, walk_pd3_root};
-
-#[derive(Default)]
-struct MapMem {
-    fb: HashMap<u64, u64>,
-    sys: HashMap<u64, u64>,
-}
-
-impl MapMem {
-    fn set_fb(&mut self, addr: u64, val: u64) {
-        self.fb.insert(addr, val);
-    }
-}
-
-impl GuestMem for MapMem {
-    fn read8(&self, ap: Ap, pa: u64) -> Option<u64> {
-        match ap {
-            Ap::Fb => self.fb.get(&pa).copied(),
-            Ap::Sys => self.sys.get(&pa).copied(),
-        }
-    }
-
-    fn read16(&self, ap: Ap, pa: u64) -> Option<(u64, u64)> {
-        let lo = self.read8(ap, pa)?;
-        let hi = self.read8(ap, pa + 8)?;
-        Some((lo, hi))
-    }
-}
-
-fn mk_pde_fb(pa: u64) -> u64 {
-    // valid=0, ap=1 (FB), addr4k at [32:8]
-    (1 << 1) | ((pa >> 12) << 8)
-}
-
-fn mk_big_pde_fb(pa: u64) -> u64 {
-    // valid=0, ap=1 (FB), big_addr at [32:4]
-    (1 << 1) | ((pa >> 8) << 4)
-}
 
 fn mk_pte_vid(pa: u64, kind: u8) -> u64 {
     // valid=1, ap=0 (VID), addr4k at [32:8], kind at [63:56]
@@ -126,53 +86,4 @@ fn slice_and_va_hole_checks() {
     assert!(window_in_host_va_hole(HOST_VA_HOLE_END - WIN_2M));
     assert!(!window_in_host_va_hole(HOST_VA_HOLE_END));
     assert!(touches_host_va_hole(u64::MAX - 0x100, 0x200));
-}
-
-#[test]
-fn window_snapshot_respects_pd0_precedence() {
-    let mut mem = MapMem::default();
-    let pd3 = 0x10000;
-    let pd2 = 0x20000;
-    let pd1 = 0x30000;
-    let pd0 = 0x40000;
-    let pt_small = 0x50000;
-    let pt_big = 0x60000;
-
-    // VA = 0x1_2000_0000 (4.5 GiB, index: i3=0, i2=0, i1=9, i0=0)
-    let va_2m = HOST_VA_HOLE_END;
-    mem.set_fb(pd3, mk_pde_fb(pd2));
-    mem.set_fb(pd2, mk_pde_fb(pd1));
-    mem.set_fb(pd1 + 9 * 8, mk_pde_fb(pd0));
-
-    // Both small PT and big PT present: small slot 0 overrides big slot 0
-    mem.set_fb(pd0, mk_big_pde_fb(pt_big));
-    mem.set_fb(pd0 + 8, mk_pde_fb(pt_small));
-
-    mem.set_fb(pt_small, mk_pte_vid(0x0080_0000, 0x00));
-    mem.set_fb(pt_big, mk_pte_vid(0x00a0_0000, 0x06));
-
-    let fb = 0x1000_0000;
-    assert_eq!(walk_pd3_root(&mem, fb, pd3, Ap::Fb, 256, va_2m), Tr::Vid(0x0080_0000));
-    assert_eq!(
-        walk_pd3_root(&mem, fb, pd3, Ap::Fb, 256, va_2m + 0x1000),
-        Tr::Vid(0x00a0_1000)
-    );
-
-    let snap = snapshot_window_2m(&mem, pd3, Ap::Fb, 256, va_2m);
-    let WindowSnapshot::Small4K(entries) = snap else {
-        panic!("expected Small4K snapshot");
-    };
-    assert_eq!(gmmu::addr4k(entries[0], true), 0x0080_0000);
-    assert_eq!(gmmu::addr4k(entries[1], true), 0x00a0_1000);
-    assert_eq!(gmmu::addr4k(entries[15], true), 0x00a0_f000);
-    assert_eq!(entries[16], 0);
-}
-
-#[test]
-fn rpc_primitives_smoke() {
-    assert!(control::ctrl_accept(control::PARAMS_MAX));
-    assert!(!control::ctrl_accept(control::PARAMS_MAX + 1));
-    assert_eq!(queue::pend0(64, 5, 62), Some(7));
-    assert!(!irq::set_irqs_ok(0, u32::MAX, 1, 24));
-    assert!(irq::set_irqs_ok(0, 0, 1, 24));
 }

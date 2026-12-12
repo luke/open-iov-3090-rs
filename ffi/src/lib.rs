@@ -15,7 +15,6 @@ use core::ptr;
 use vgpu_core::allowlist::{
     Action, EffectiveDecision, PolicyMode, decide_alloc_class, decide_rm_control, decide_rpc_fn,
 };
-use vgpu_core::ce_guard::{CeGuard, CeHit, CeMode, CeVerdict, plan_phys_ce_vid_copy};
 use vgpu_core::kind::sanitize_kind;
 use vgpu_core::leaf::{VolPolicy, build_vid_leaf, vid_leaf_in_slice};
 use vgpu_core::range::{page_span_count, range_ok};
@@ -89,24 +88,6 @@ pub const VGPU_VOL_FORCE1: u32 = 1;
 /// `VolPolicy::Force0`: force `VOL = 0` on host VID leaf.
 pub const VGPU_VOL_FORCE0: u32 = 2;
 
-/// `CeMode::Inc` (`INC_METHOD`).
-pub const VGPU_CE_MODE_INC: u8 = 0;
-/// `CeMode::NonInc` (`NON_INC_METHOD`).
-pub const VGPU_CE_MODE_NON_INC: u8 = 1;
-/// `CeMode::OneInc` (`ONE_INC`).
-pub const VGPU_CE_MODE_ONE_INC: u8 = 2;
-
-/// `CeVerdict::Ok`.
-pub const VGPU_CE_VERDICT_OK: u32 = 0;
-/// `CeVerdict::PhysLaunch`.
-pub const VGPU_CE_VERDICT_PHYS_LAUNCH: u32 = 1;
-/// `CeVerdict::BadHeader`.
-pub const VGPU_CE_VERDICT_BAD_HEADER: u32 = 2;
-/// `CeVerdict::CondOpen`.
-pub const VGPU_CE_VERDICT_COND_OPEN: u32 = 3;
-/// `CeVerdict::TailOpen`.
-pub const VGPU_CE_VERDICT_TAIL_OPEN: u32 = 4;
-
 /// `PolicyMode::PassthroughRecord`.
 pub const VGPU_POLICY_PASSTHROUGH_RECORD: u32 = 0;
 /// `PolicyMode::ShadowVerify`.
@@ -150,50 +131,6 @@ pub const VGPU_BOOT_STATE_INVALID: u32 = u32::MAX;
 // ---------------------------------------------------------------------------
 // C ABI structs
 // ---------------------------------------------------------------------------
-
-/// C-layout mirror of [`CeGuard`].
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VgpuCeGuard {
-    /// Remaining data words owed to an open method run (`<= 0x1fff`).
-    pub left: u32,
-    /// Next method byte address (`<= 0x3ffc`, 4-byte aligned).
-    pub addr: u32,
-    /// Active subchannel (`0..=7`).
-    pub subch: u8,
-    /// Addressing mode (`VGPU_CE_MODE_*`).
-    pub mode: u8,
-    /// Bitmask of subchannels that may currently hold a DMA_COPY (`xxB5`) class.
-    pub maybe_ce: u8,
-    /// Non-zero after `END_PB_SEGMENT` until the next GP entry.
-    pub seg_end: u8,
-}
-
-/// C-layout mirror of [`CeHit`].
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VgpuCeHit {
-    /// Verdict (`VGPU_CE_VERDICT_*`).
-    pub verdict: u32,
-    /// Offending subchannel (`0..=7`).
-    pub subch: u8,
-    /// Explicit padding for C ABI stability.
-    pub reserved: [u8; 3],
-    /// Offending method byte address.
-    pub addr: u32,
-    /// Offending data word, header dword, or open count.
-    pub data: u32,
-}
-
-/// Relocated host physical-mode CE VID->VID copy endpoints.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VgpuPhysCePlan {
-    /// Host FB physical source address (`slice.base + guest_src`).
-    pub host_src: u64,
-    /// Host FB physical destination address (`slice.base + guest_dst`).
-    pub host_dst: u64,
-}
 
 /// C-layout mirror of [`EffectiveDecision`].
 #[repr(C)]
@@ -366,57 +303,6 @@ const fn map_decision(d: EffectiveDecision) -> VgpuAllowlistDecision {
         strict_action: map_action(d.strict_action),
         log: if d.log { 1 } else { 0 },
         would_deny: if d.would_deny { 1 } else { 0 },
-    }
-}
-
-const fn ce_guard_from_c(c: VgpuCeGuard) -> Option<CeGuard> {
-    if c.left > 0x1fff || c.addr > 0x3ffc || (c.addr & 3) != 0 || c.subch >= 8 {
-        return None;
-    }
-    let mode = match c.mode {
-        VGPU_CE_MODE_INC => CeMode::Inc,
-        VGPU_CE_MODE_NON_INC => CeMode::NonInc,
-        VGPU_CE_MODE_ONE_INC => CeMode::OneInc,
-        _ => return None,
-    };
-    Some(CeGuard {
-        left: c.left,
-        addr: c.addr,
-        subch: c.subch,
-        mode,
-        maybe_ce: c.maybe_ce,
-        seg_end: c.seg_end != 0,
-    })
-}
-
-const fn ce_guard_to_c(g: CeGuard) -> VgpuCeGuard {
-    VgpuCeGuard {
-        left: g.left,
-        addr: g.addr,
-        subch: g.subch,
-        mode: match g.mode {
-            CeMode::Inc => VGPU_CE_MODE_INC,
-            CeMode::NonInc => VGPU_CE_MODE_NON_INC,
-            CeMode::OneInc => VGPU_CE_MODE_ONE_INC,
-        },
-        maybe_ce: g.maybe_ce,
-        seg_end: if g.seg_end { 1 } else { 0 },
-    }
-}
-
-const fn ce_hit_to_c(h: CeHit) -> VgpuCeHit {
-    VgpuCeHit {
-        verdict: match h.verdict {
-            CeVerdict::Ok => VGPU_CE_VERDICT_OK,
-            CeVerdict::PhysLaunch => VGPU_CE_VERDICT_PHYS_LAUNCH,
-            CeVerdict::BadHeader => VGPU_CE_VERDICT_BAD_HEADER,
-            CeVerdict::CondOpen => VGPU_CE_VERDICT_COND_OPEN,
-            CeVerdict::TailOpen => VGPU_CE_VERDICT_TAIL_OPEN,
-        },
-        subch: h.subch,
-        reserved: [0; 3],
-        addr: h.addr,
-        data: h.data,
     }
 }
 
@@ -808,126 +694,6 @@ pub unsafe extern "C" fn vgpu_sanitize_kind(
         }
     }
     res.kind
-}
-
-/// Initializes `*guard` to the fresh-channel state (`maybe_ce = 0xff`, `left = 0`).
-///
-/// # Safety
-/// If `guard` is non-null, it must be valid for aligned writes of `VgpuCeGuard`.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_ce_guard_init(guard: *mut VgpuCeGuard) -> i32 {
-    if guard.is_null() || !guard.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: `guard` was checked non-null and aligned above.
-    unsafe {
-        ptr::write(guard, ce_guard_to_c(CeGuard::new()));
-    }
-    VGPU_OK
-}
-
-/// Steps the PBDMA pushbuffer CE guard by one 32-bit dword (SPEC I4).
-///
-/// Returns `VGPU_OK` if accepted, `VGPU_ERR_DENIED` if refused (writing
-/// diagnostic details to `*out_hit` when non-null), or `VGPU_ERR_INVAL` if
-/// `guard` is null/misaligned or carries an out-of-range state.
-///
-/// # Safety
-/// `guard` (if non-null) must be valid for aligned reads/writes of `VgpuCeGuard`.
-/// `out_hit` (if non-null) must be valid for aligned writes of `VgpuCeHit`.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_ce_guard_step(
-    guard: *mut VgpuCeGuard,
-    dword: u32,
-    out_hit: *mut VgpuCeHit,
-) -> i32 {
-    if guard.is_null() || !guard.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    if !out_hit.is_null() && !out_hit.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: `guard` was checked non-null and aligned above.
-    let raw = unsafe { ptr::read(guard) };
-    let Some(mut g) = ce_guard_from_c(raw) else {
-        return VGPU_ERR_INVAL;
-    };
-    let res = g.step_dword(dword);
-    #[allow(unsafe_code)]
-    // SAFETY: `guard` was checked non-null and aligned above.
-    unsafe {
-        ptr::write(guard, ce_guard_to_c(g));
-    }
-    match res {
-        Ok(()) => {
-            if !out_hit.is_null() {
-                let ok_hit = VgpuCeHit {
-                    verdict: VGPU_CE_VERDICT_OK,
-                    subch: 0,
-                    reserved: [0; 3],
-                    addr: 0,
-                    data: 0,
-                };
-                #[allow(unsafe_code)]
-                // SAFETY: `out_hit` was checked non-null and aligned above.
-                unsafe {
-                    ptr::write(out_hit, ok_hit);
-                }
-            }
-            VGPU_OK
-        }
-        Err(hit) => {
-            if !out_hit.is_null() {
-                #[allow(unsafe_code)]
-                // SAFETY: `out_hit` was checked non-null and aligned above.
-                unsafe {
-                    ptr::write(out_hit, ce_hit_to_c(hit));
-                }
-            }
-            VGPU_ERR_DENIED
-        }
-    }
-}
-
-/// Validates and relocates a guest physical-mode CE VID->VID copy snapshot
-/// against `[slice_base, slice_base + slice_size)` (SPEC I4).
-///
-/// Returns `VGPU_OK` and writes `(host_src, host_dst)` to `*out_plan`,
-/// `VGPU_ERR_INVAL` if `out_plan` is null/misaligned, or `VGPU_ERR_DENIED` if
-/// the slice or either endpoint range is out of bounds.
-///
-/// # Safety
-/// If `out_plan` is non-null, it must be valid for aligned writes of `VgpuPhysCePlan`.
-#[allow(unsafe_code)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn vgpu_phys_ce_plan(
-    slice_base: u64,
-    slice_size: u64,
-    guest_src: u64,
-    guest_dst: u64,
-    len: u64,
-    out_plan: *mut VgpuPhysCePlan,
-) -> i32 {
-    if out_plan.is_null() || !out_plan.is_aligned() {
-        return VGPU_ERR_INVAL;
-    }
-    let sl = VramSlice {
-        base: slice_base,
-        size: slice_size,
-    };
-    let Some((host_src, host_dst)) = plan_phys_ce_vid_copy(sl, guest_src, guest_dst, len) else {
-        return VGPU_ERR_DENIED;
-    };
-    #[allow(unsafe_code)]
-    // SAFETY: `out_plan` was checked non-null and aligned above.
-    unsafe {
-        ptr::write(out_plan, VgpuPhysCePlan { host_src, host_dst });
-    }
-    VGPU_OK
 }
 
 /// Evaluates the deny-by-default guest RPC / RM_ALLOC / RM_CONTROL allow-list

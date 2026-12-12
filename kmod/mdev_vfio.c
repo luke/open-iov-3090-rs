@@ -1029,14 +1029,7 @@ int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma
 	 * bytes that could smuggle subcontext PDBs or SC_PDB_VALID). Mark all 64
 	 * subcontext PDB entries INVALID (0x1 at 0x2a0 + i*16) when size covers RAMIN. */
 	memset(cpu, 0, alloc_sz);
-	if (alloc_sz >= 0x6a0u) {
-		u32 sci;
-		for (sci = 0; sci < 64u; sci++) {
-			u32 inv = 0x00000001u;
-			memcpy((u8 *)cpu + 0x2a0u + sci * 16u, &inv, 4u);
-		}
-	}
-	dma_wmb();
+	mdev_ramin_mem_invalidate_pdbs(cpu, alloc_sz, false);
 	ce = kzalloc(sizeof(*ce), GFP_KERNEL);
 	if (!ce) {
 		dma_free_coherent(&d->pdev->dev, alloc_sz, cpu, dma);

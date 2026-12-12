@@ -46,16 +46,6 @@ extern "C" {
 #define VGPU_VOL_FORCE1         1u
 #define VGPU_VOL_FORCE0         2u
 
-#define VGPU_CE_MODE_INC        0u
-#define VGPU_CE_MODE_NON_INC    1u
-#define VGPU_CE_MODE_ONE_INC    2u
-
-#define VGPU_CE_VERDICT_OK          0u
-#define VGPU_CE_VERDICT_PHYS_LAUNCH 1u
-#define VGPU_CE_VERDICT_BAD_HEADER  2u
-#define VGPU_CE_VERDICT_COND_OPEN   3u
-#define VGPU_CE_VERDICT_TAIL_OPEN   4u
-
 #define VGPU_POLICY_PASSTHROUGH_RECORD 0u
 #define VGPU_POLICY_SHADOW_VERIFY      1u
 #define VGPU_POLICY_ENFORCED           2u
@@ -83,28 +73,6 @@ extern "C" {
 /* -------------------------------------------------------------------------
  * C ABI structs
  * ------------------------------------------------------------------------- */
-
-struct vgpu_ce_guard {
-    uint32_t left;
-    uint32_t addr;
-    uint8_t  subch;
-    uint8_t  mode;
-    uint8_t  maybe_ce;
-    uint8_t  seg_end;
-};
-
-struct vgpu_ce_hit {
-    uint32_t verdict;
-    uint8_t  subch;
-    uint8_t  reserved[3];
-    uint32_t addr;
-    uint32_t data;
-};
-
-struct vgpu_phys_ce_plan {
-    uint64_t host_src;
-    uint64_t host_dst;
-};
 
 struct vgpu_allowlist_decision {
     uint8_t action;
@@ -182,23 +150,6 @@ uint8_t vgpu_sanitize_kind(
     uint8_t  raw_kind,
     uint8_t *out_changed,
     uint8_t *out_unknown
-);
-
-int32_t vgpu_ce_guard_init(struct vgpu_ce_guard *guard);
-
-int32_t vgpu_ce_guard_step(
-    struct vgpu_ce_guard *guard,
-    uint32_t              dword,
-    struct vgpu_ce_hit   *out_hit
-);
-
-int32_t vgpu_phys_ce_plan(
-    uint64_t                  slice_base,
-    uint64_t                  slice_size,
-    uint64_t                  guest_src,
-    uint64_t                  guest_dst,
-    uint64_t                  len,
-    struct vgpu_phys_ce_plan *out_plan
 );
 
 int32_t vgpu_allowlist_decide(

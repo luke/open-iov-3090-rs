@@ -1324,6 +1324,74 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 	return 0;
 }
 
+/* Synchronize (invalidate == false) or clear/invalidate (invalidate == true)
+ * NV_RAMIN_PAGE_DIR_BASE (+0x200) and NV_RAMIN_SC_PAGE_DIR_BASE(0..63) (+0x2a0..+0x69f)
+ * in a discrete-FB channel's VRAM instance block. */
+int mdev_ramin_vram_update_pdbs(struct vgpu_rs_mdev *m, u64 inst_base,
+				const u32 new_pdb[2], bool invalidate)
+{
+	struct vgpu_rs_dev *d;
+	u32 primary[2];
+
+	if (!m || !m->parent || !inst_base)
+		return -EINVAL;
+	d = m->parent;
+	if (invalidate) {
+		primary[0] = 0u;
+		primary[1] = 0u;
+	} else {
+		primary[0] = new_pdb[0];
+		primary[1] = new_pdb[1];
+	}
+
+	if (mdev_fbheap_in_slice(d, &m->slice,
+				 m->slice.base + inst_base + VGPU_RAMIN_PDB_OFF,
+				 VGPU_RAMIN_PDB_SIZE)) {
+		if (vgpu_rs_phys_vram_rw(d, m->slice.base + inst_base + VGPU_RAMIN_PDB_OFF,
+					 primary, sizeof(primary), true) != 0)
+			return -EIO;
+	} else if (!invalidate) {
+		return -EFAULT;
+	}
+
+	if (mdev_fbheap_in_slice(d, &m->slice,
+				 m->slice.base + inst_base + VGPU_RAMIN_SC_PDB_OFF,
+				 VGPU_RAMIN_SC_PDB_SIZE)) {
+		u32 blk;
+
+		for (blk = 0; blk < 16u; blk++) {
+			u32 sc_chunk[16];
+			u64 off = inst_base + VGPU_RAMIN_SC_PDB_OFF + (u64)blk * 64ULL;
+			bool dirty = false;
+			u32 j;
+
+			if (vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+						 sc_chunk, sizeof(sc_chunk), false) != 0)
+				return -EIO;
+			for (j = 0; j < 4u; j++) {
+				u32 idx = j * 4u;
+
+				if (invalidate) {
+					sc_chunk[idx] = VGPU_RAMIN_SC_PDB_INVALID;
+					sc_chunk[idx + 1u] = 0u;
+					dirty = true;
+				} else if ((sc_chunk[idx] & 3u) != VGPU_RAMIN_SC_PDB_INVALID &&
+					   (sc_chunk[idx] != new_pdb[0] ||
+					    sc_chunk[idx + 1u] != new_pdb[1])) {
+					sc_chunk[idx] = new_pdb[0];
+					sc_chunk[idx + 1u] = new_pdb[1];
+					dirty = true;
+				}
+			}
+			if (dirty &&
+			    vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+						 sc_chunk, sizeof(sc_chunk), true) != 0)
+				return -EIO;
+		}
+	}
+	return 0;
+}
+
 static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			      u64 pre_mirrored_pa, bool pre_mirrored_sys,
 			      u64 pre_mirrored_pd3_dma, u64 pre_mirror_gen,
@@ -1521,10 +1589,9 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		new_pdb[1] = (u32)(install_pd3_dma >> 32);
 		if (ch->shadow && ch->shadow->hw_inst_cpu) {
 			u32 cur_pdb[2];
-			u32 sci;
-			bool sc_dirty = false;
 
-			memcpy(cur_pdb, (const u8 *)ch->shadow->hw_inst_cpu + 0x200u, 8u);
+			memcpy(cur_pdb, (const u8 *)ch->shadow->hw_inst_cpu + VGPU_RAMIN_PDB_OFF,
+			       VGPU_RAMIN_PDB_SIZE);
 			if (!need_install && (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
 				pr_warn("vgpu_rs[vm%u]: SHADOW hw_inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
 					m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
@@ -1534,25 +1601,10 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 			 * with the non-shadowed h_pd3 during channel alloc / SET_PAGE_DIRECTORY.
 			 * Keep every valid subcontext PDB synchronized with priv_pd3 (new_pdb) so
 			 * HOST PBDMA on Turing/Volta+ never walks h_pd3 (missing 0xff_e000_0000). */
-			for (sci = 0; sci < 64u; sci++) {
-				u32 sc_cur[2];
-				memcpy(sc_cur, (const u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, 8u);
-				if ((sc_cur[0] & 3u) != 1u &&
-				    (sc_cur[0] != new_pdb[0] || sc_cur[1] != new_pdb[1])) {
-					sc_dirty = true;
-					break;
-				}
-			}
-			if (sc_dirty)
+			if (mdev_ramin_mem_sc_pdbs_dirty(ch->shadow->hw_inst_cpu, PAGE_SIZE, new_pdb))
 				need_install = true;
 			if (need_install) {
-				memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x200u, new_pdb, 8u);
-				for (sci = 0; sci < 64u; sci++) {
-					u32 sc_lo = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u);
-					if ((sc_lo & 3u) != 1u)
-						memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, new_pdb, 8u);
-				}
-				dma_wmb();
+				mdev_ramin_mem_sync_pdbs(ch->shadow->hw_inst_cpu, PAGE_SIZE, new_pdb);
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
@@ -1572,41 +1624,20 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					mres.vid_cnt, mres.sys_cnt);
 			return 0;
 		}
-		if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
+		if (ch->hw_inst_cpu && ch->hw_inst_sz >= VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE) {
 			u32 cur_pdb[2];
-			bool sc_dirty = false;
 
-			memcpy(cur_pdb, (const u8 *)ch->hw_inst_cpu + 0x200u, 8u);
+			memcpy(cur_pdb, (const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF,
+			       VGPU_RAMIN_PDB_SIZE);
 			if (!need_install && (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
 				pr_warn("vgpu_rs[vm%u]: 0FB hw_inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
 					m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
 				need_install = true;
 			}
-			if (ch->hw_inst_sz >= 0x6a0u) {
-				u32 sci;
-				for (sci = 0; sci < 64u; sci++) {
-					u32 sc_cur[2];
-					memcpy(sc_cur, (const u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, 8u);
-					if ((sc_cur[0] & 3u) != 1u &&
-					    (sc_cur[0] != new_pdb[0] || sc_cur[1] != new_pdb[1])) {
-						sc_dirty = true;
-						break;
-					}
-				}
-			}
-			if (sc_dirty)
+			if (mdev_ramin_mem_sc_pdbs_dirty(ch->hw_inst_cpu, ch->hw_inst_sz, new_pdb))
 				need_install = true;
 			if (need_install) {
-				memcpy((u8 *)ch->hw_inst_cpu + 0x200u, new_pdb, 8u);
-				if (ch->hw_inst_sz >= 0x6a0u) {
-					u32 sci;
-					for (sci = 0; sci < 64u; sci++) {
-						u32 sc_lo = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u);
-						if ((sc_lo & 3u) != 1u)
-							memcpy((u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, new_pdb, 8u);
-					}
-				}
-				dma_wmb();
+				mdev_ramin_mem_sync_pdbs(ch->hw_inst_cpu, ch->hw_inst_sz, new_pdb);
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
@@ -1628,50 +1659,15 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 			return 0;
 		}
 		if (!ch->inst_is_sys &&
-		    mdev_fbheap_in_slice(d, &m->slice, m->slice.base + ch->inst_base + 0x200u, 8)) {
+		    mdev_fbheap_in_slice(d, &m->slice,
+					 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
+					 VGPU_RAMIN_PDB_SIZE)) {
 			if (need_install) {
-				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u,
-							 new_pdb, 8, true) != 0) {
+				int rrc = mdev_ramin_vram_update_pdbs(m, ch->inst_base,
+								      new_pdb, false);
+				if (rrc != 0) {
 					mutex_unlock(&m->pt_lock);
-					return -EIO;
-				}
-				/* Also synchronize all valid NV_RAMIN_SC_PAGE_DIR_BASE(0..63)
-				 * slots (+0x2a0..+0x69f) on unshadowed discrete-FB channels so
-				 * subcontext PDBs cannot point to unmirrored/forged page tables. */
-				if (mdev_fbheap_in_slice(d, &m->slice,
-							 m->slice.base + ch->inst_base + 0x2a0u,
-							 0x400u)) {
-					u32 blk;
-					for (blk = 0; blk < 16u; blk++) {
-						u32 sc_chunk[16];
-						u64 off = ch->inst_base + 0x2a0u + (u64)blk * 64ULL;
-						bool dirty = false;
-						u32 j;
-
-						if (vgpu_rs_phys_vram_rw(d, m->slice.base + off,
-									 sc_chunk, sizeof(sc_chunk),
-									 false) != 0) {
-							mutex_unlock(&m->pt_lock);
-							return -EIO;
-						}
-						for (j = 0; j < 4u; j++) {
-							u32 idx = j * 4u;
-							if ((sc_chunk[idx] & 3u) != 1u &&
-							    (sc_chunk[idx] != new_pdb[0] ||
-							     sc_chunk[idx + 1u] != new_pdb[1])) {
-								sc_chunk[idx] = new_pdb[0];
-								sc_chunk[idx + 1u] = new_pdb[1];
-								dirty = true;
-							}
-						}
-						if (dirty &&
-						    vgpu_rs_phys_vram_rw(d, m->slice.base + off,
-									 sc_chunk, sizeof(sc_chunk),
-									 true) != 0) {
-							mutex_unlock(&m->pt_lock);
-							return -EIO;
-						}
-					}
+					return rrc;
 				}
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
@@ -2478,8 +2474,8 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					}
 					/* Never allow raw guest bytes into NV_RAMIN_SC_PAGE_DIR_BASE(0..63)
 					 * at inst_base + 0x2a0..+0x69f via PRAMIN/BAR1 (Astra PR28 P0). */
-					if (pa < ch->inst_base + 0x6a0ULL &&
-					    pa + len > ch->inst_base + 0x2a0ULL) {
+					if (pa < ch->inst_base + VGPU_RAMIN_SC_PDB_END &&
+					    pa + len > ch->inst_base + VGPU_RAMIN_SC_PDB_OFF) {
 						any_protected = true;
 					}
 				}
@@ -2499,10 +2495,10 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 							u64 ps;
 							if (!ch->active || ch->inst_is_sys || !ch->inst_base)
 								continue;
-							ps = ch->inst_base + 0x200u;
-							if ((cur >= ps && cur < ps + 8ULL) ||
-							    (cur >= ch->inst_base + 0x2a0ULL &&
-							     cur < ch->inst_base + 0x6a0ULL)) {
+							ps = ch->inst_base + VGPU_RAMIN_PDB_OFF;
+							if ((cur >= ps && cur < ps + VGPU_RAMIN_PDB_SIZE) ||
+							    (cur >= ch->inst_base + VGPU_RAMIN_SC_PDB_OFF &&
+							     cur < ch->inst_base + VGPU_RAMIN_SC_PDB_END)) {
 								blocked = true;
 								break;
 							}
@@ -2594,10 +2590,10 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						       ch->guest_pdb + (ov_lo - pdb_start),
 						       (size_t)(ov_hi - ov_lo));
 					}
-					sc_start = ch->inst_base + 0x2a0u;
-					if (pa < sc_start + 0x400ULL && pa + len > sc_start) {
+					sc_start = ch->inst_base + VGPU_RAMIN_SC_PDB_OFF;
+					if (pa < sc_start + VGPU_RAMIN_SC_PDB_SIZE && pa + len > sc_start) {
 						u64 ov_lo = max(pa, sc_start);
-						u64 ov_hi = min(pa + len, sc_start + 0x400ULL);
+						u64 ov_hi = min(pa + len, sc_start + VGPU_RAMIN_SC_PDB_SIZE);
 						memset((u8 *)buf + (ov_lo - pa), 0,
 						       (size_t)(ov_hi - ov_lo));
 					}

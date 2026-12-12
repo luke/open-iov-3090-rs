@@ -655,9 +655,6 @@ static int run_verified_core_selftest(void)
 	uint64_t gpte_vid = 0x1ULL | ((0x40000ULL >> 12) << 8) | (0x08ULL << 56);
 	uint64_t hpte = 0;
 	uint8_t changed = 0, unknown = 0, sk;
-	struct vgpu_ce_guard guard;
-	struct vgpu_ce_hit hit;
-	struct vgpu_phys_ce_plan plan;
 	struct vgpu_allowlist_decision dec;
 	int32_t rc;
 
@@ -676,20 +673,6 @@ static int run_verified_core_selftest(void)
 	sk = vgpu_sanitize_kind(0x08u, &changed, &unknown);
 	if (sk != 0x06u || !changed || unknown)
 		return -EINVAL;
-
-	if (vgpu_ce_guard_init(&guard) != VGPU_OK)
-		return -EINVAL;
-	if (vgpu_ce_guard_step(&guard, 0x200100c0u, &hit) != VGPU_OK)
-		return -EINVAL;
-	if (vgpu_ce_guard_step(&guard, (1u << 12), &hit) != VGPU_ERR_DENIED ||
-	    hit.verdict != VGPU_CE_VERDICT_PHYS_LAUNCH)
-		return -EACCES;
-
-	rc = vgpu_phys_ce_plan(slice_base, slice_size, 0x1000ULL, 0x2000ULL,
-			       0x1000ULL, &plan);
-	if (rc != VGPU_OK || plan.host_src != slice_base + 0x1000ULL ||
-	    plan.host_dst != slice_base + 0x2000ULL)
-		return -EFAULT;
 
 	rc = vgpu_allowlist_decide(VGPU_POLICY_ENFORCED, VGPU_ALLOW_KIND_RM_CONTROL,
 				   0xdeadbeefu, &dec);

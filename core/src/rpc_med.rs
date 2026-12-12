@@ -260,8 +260,9 @@ pub fn validate_guest_root_alloc_handle(
 /// bank overflow occurs.
 pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
     ensures
-        (cflags & 0x0020_0000u32) == 0u32 ==> r == Some((cflags, false)),
-        ((cflags & 0x0020_0000u32) != 0u32 && ((cflags >> 12u32) & 0x1ffu32) >= 16u32)
+        vm_id == 0u32 ==> r.is_none(),
+        (vm_id >= 1u32 && (cflags & 0x0020_0000u32) == 0u32) ==> r == Some((cflags, false)),
+        (vm_id >= 1u32 && (cflags & 0x0020_0000u32) != 0u32 && ((cflags >> 12u32) & 0x1ffu32) >= 16u32)
             ==> r.is_none(),
         r matches Some((hc, true)) ==> (
             vm_id > 1u32
@@ -270,6 +271,9 @@ pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
                     == (((cflags >> 12u32) & 0x1ffu32) as int) + ((vm_id - 1u32) as int) * 16
         ),
 {
+    if vm_id == 0u32 {
+        return None;
+    }
     if (cflags & 0x0020_0000u32) == 0u32 {
         return Some((cflags, false));
     }
@@ -277,7 +281,7 @@ pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
     if upg >= 16u32 {
         return None;
     }
-    if vm_id <= 1u32 {
+    if vm_id == 1u32 {
         return Some((cflags, false));
     }
     let vm_idx = vm_id - 1u32;
@@ -304,21 +308,25 @@ pub fn remap_chan_upg(cflags: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
 /// Returns `Some((host_chid, patched))` on success, `None` if `chid >= 128` or overflow.
 pub fn remap_chan_chid(chid: u32, vm_id: u32) -> (r: Option<(u32, bool)>)
     ensures
-        chid == 0xffff_ffffu32 ==> r == Some((0xffff_ffffu32, false)),
-        (chid != 0xffff_ffffu32 && chid >= 128u32) ==> r.is_none(),
+        vm_id == 0u32 ==> r.is_none(),
+        (vm_id >= 1u32 && chid == 0xffff_ffffu32) ==> r == Some((0xffff_ffffu32, false)),
+        (vm_id >= 1u32 && chid != 0xffff_ffffu32 && chid >= 128u32) ==> r.is_none(),
         r matches Some((h, true)) ==> (
             vm_id > 1u32
                 && chid < 128u32
                 && (h as int) == (chid as int) + ((vm_id - 1u32) as int) * 128
         ),
 {
+    if vm_id == 0u32 {
+        return None;
+    }
     if chid == 0xffff_ffffu32 {
         return Some((0xffff_ffffu32, false));
     }
     if chid >= 128u32 {
         return None;
     }
-    if vm_id <= 1u32 {
+    if vm_id == 1u32 {
         return Some((chid, false));
     }
     let vm_idx = vm_id - 1u32;
@@ -428,20 +436,55 @@ pub fn validate_rpc_fb_buf(
     sl.base.checked_add(gpa)
 }
 
+/// Spec: little-endian `u32` encoded at `buf[off..off+4]`.
+pub open spec fn spec_le32(buf: Seq<u8>, off: int) -> u32 {
+    (buf[off] as u32)
+        | ((buf[off + 1] as u32) << 8u32)
+        | ((buf[off + 2] as u32) << 16u32)
+        | ((buf[off + 3] as u32) << 24u32)
+}
+
+/// Spec: little-endian `u64` encoded at `buf[off..off+8]`.
+pub open spec fn spec_le64(buf: Seq<u8>, off: int) -> u64 {
+    (spec_le32(buf, off) as u64) | ((spec_le32(buf, off + 4) as u64) << 32u64)
+}
+
 /// Helper: write a little-endian `u32` at `buf[off..off+4]` (panic-free).
 #[inline]
 fn put_le32(buf: &mut [u8], off: usize, v: u32)
     requires
+        off <= usize::MAX - 4usize,
         off + 4 <= old(buf)@.len(),
     ensures
         final(buf)@.len() == old(buf)@.len(),
+        spec_le32(final(buf)@, off as int) == v,
+        forall|k: int| 0 <= k < old(buf)@.len() && (k < off as int || k >= off as int + 4)
+            ==> final(buf)@[k] == old(buf)@[k],
 {
     if let Some(end) = off.checked_add(4) {
         if end <= buf.len() {
+            proof {
+                assert((v & 0xffu32) <= 0xffu32) by (bit_vector);
+                assert(((v >> 8u32) & 0xffu32) <= 0xffu32) by (bit_vector);
+                assert(((v >> 16u32) & 0xffu32) <= 0xffu32) by (bit_vector);
+                assert(((v >> 24u32) & 0xffu32) <= 0xffu32) by (bit_vector);
+            }
             buf[off] = (v & 0xffu32) as u8;
             buf[off + 1] = ((v >> 8) & 0xffu32) as u8;
             buf[off + 2] = ((v >> 16) & 0xffu32) as u8;
             buf[off + 3] = ((v >> 24) & 0xffu32) as u8;
+            proof {
+                let b0 = buf@[off as int] as u32;
+                let b1 = buf@[off as int + 1] as u32;
+                let b2 = buf@[off as int + 2] as u32;
+                let b3 = buf@[off as int + 3] as u32;
+                assert((b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)) == v) by (bit_vector)
+                    requires
+                        b0 == (v & 0xffu32),
+                        b1 == ((v >> 8u32) & 0xffu32),
+                        b2 == ((v >> 16u32) & 0xffu32),
+                        b3 == ((v >> 24u32) & 0xffu32);
+            }
         }
     }
 }
@@ -454,20 +497,36 @@ fn put_le64(buf: &mut [u8], off: usize, v: u64)
         off + 8 <= old(buf)@.len(),
     ensures
         final(buf)@.len() == old(buf)@.len(),
+        spec_le64(final(buf)@, off as int) == v,
+        forall|k: int| 0 <= k < old(buf)@.len() && (k < off as int || k >= off as int + 8)
+            ==> final(buf)@[k] == old(buf)@[k],
 {
     proof {
         assert((v & 0xffff_ffffu64) <= 0xffff_ffffu64) by (bit_vector);
         assert((v >> 32u64) <= 0xffff_ffffu64) by (bit_vector);
     }
-    put_le32(buf, off, (v & 0xffff_ffffu64) as u32);
-    put_le32(buf, off + 4, (v >> 32) as u32);
+    let lo = (v & 0xffff_ffffu64) as u32;
+    let hi = (v >> 32) as u32;
+    put_le32(buf, off, lo);
+    put_le32(buf, off + 4, hi);
+    proof {
+        assert(spec_le32(buf@, off as int) == lo);
+        assert(spec_le32(buf@, off as int + 4) == hi);
+        assert(((lo as u64) | ((hi as u64) << 32u64)) == v) by (bit_vector)
+            requires
+                (lo as u64) == (v & 0xffff_ffffu64),
+                (hi as u64) == (v >> 32u64);
+    }
 }
 
 /// Helper: read a little-endian `u32` at `buf[off..off+4]` (panic-free).
 #[inline]
 fn get_le32(buf: &[u8], off: usize) -> (v: u32)
     requires
+        off <= usize::MAX - 4usize,
         off + 4 <= buf@.len(),
+    ensures
+        v == spec_le32(buf@, off as int),
 {
     if let Some(end) = off.checked_add(4) {
         if end <= buf.len() {
@@ -483,11 +542,26 @@ fn get_le32(buf: &[u8], off: usize) -> (v: u32)
 /// Patch a `GET_GSP_STATIC_INFO` (`fn = 65`) response buffer in place to expose
 /// only the VM's isolated VRAM slice `[0 .. slice_size)` and carveout offsets.
 ///
-/// Proves zero out-of-bounds accesses and zero underflow on carveout subtraction.
+/// Proves zero out-of-bounds accesses, zero underflow on carveout subtraction,
+/// and exact patched slice bounds (`region_cnt == 1`, `[0..slice_size-1]`,
+/// `supportCompressed == 0`, `fb_length == slice_size`, `bar1/bar2/WPR` offsets).
 pub fn patch_gsp_static_info(buf: &mut [u8], slice_size: u64) -> (ok: bool)
     ensures
         final(buf)@.len() == old(buf)@.len(),
         ok == (old(buf)@.len() >= STATIC_INFO_MIN_LEN && slice_size >= STATIC_INFO_MIN_SLICE),
+        ok ==> (
+            spec_le32(final(buf)@, 344) == 1u32
+                && spec_le64(final(buf)@, 352) == 0u64
+                && spec_le64(final(buf)@, 360) == slice_size - 1u64
+                && final(buf)@[380] == 0u8
+                && final(buf)@[381] == 1u8
+                && final(buf)@[382] == 0u8
+                && spec_le64(final(buf)@, 1224) == slice_size
+                && spec_le64(final(buf)@, 1536) == slice_size - 0x0020_0000u64
+                && spec_le64(final(buf)@, 1544) == slice_size - 0x001f_f000u64
+                && spec_le64(final(buf)@, 1640) == slice_size - 0x0100_0000u64
+                && spec_le64(final(buf)@, 1648) == slice_size - 0x0010_0000u64
+        ),
 {
     if buf.len() < STATIC_INFO_MIN_LEN || slice_size < STATIC_INFO_MIN_SLICE {
         return false;
@@ -532,6 +606,13 @@ pub fn patch_pci_bar1_info(buf: &mut [u8], guest_bar1_bytes: u64) -> (patched: b
     ensures
         final(buf)@.len() == old(buf)@.len(),
         old(buf)@.len() < PCI_BAR_INFO_MIN_LEN ==> !patched,
+        patched ==> (
+            old(buf)@.len() >= PCI_BAR_INFO_MIN_LEN
+                && spec_le32(old(buf)@, 12) == 0u32
+                && spec_le32(old(buf)@, 24) >= 2u32
+                && spec_le32(final(buf)@, 60) == ((guest_bar1_bytes >> 20u64) & 0xffff_ffffu64) as u32
+                && spec_le64(final(buf)@, 64) == guest_bar1_bytes
+        ),
 {
     if buf.len() < PCI_BAR_INFO_MIN_LEN {
         return false;

@@ -129,11 +129,23 @@ pub open spec fn spec_v3_big_addr(e: u64, vid: bool) -> u64 {
 }
 
 pub open spec fn spec_v3_vid_leaf_in_slice(slice_base: u64, slice_size: u64, hpte: u64) -> bool {
+    spec_v3_vid_leaf_in_slice_sized(slice_base, slice_size, hpte, PAGE_4K)
+}
+
+pub open spec fn spec_v3_vid_leaf_in_slice_sized(
+    slice_base: u64,
+    slice_size: u64,
+    hpte: u64,
+    leaf_bytes: u64,
+) -> bool {
     spec_slice_ok(VramSlice { base: slice_base, size: slice_size })
+        && spec_leaf_size_ok(leaf_bytes)
         && v3_bit0(hpte)
         && spec_v3_pte_ap(hpte) == Some(Ap::Fb)
         && spec_v3_addr4k(hpte, true) >= slice_base
-        && (spec_v3_addr4k(hpte, true) as int) + 4096 <= (slice_base as int) + (slice_size as int)
+        && (spec_v3_addr4k(hpte, true) as int) + (leaf_bytes as int)
+            <= (slice_base as int) + (slice_size as int)
+        && (spec_v3_addr4k(hpte, true) & ((leaf_bytes - 1u64) as u64)) == 0u64
 }
 
 // ---------------------------------------------------------------------------
@@ -541,7 +553,18 @@ pub fn v3_build_sys_leaf(
 /// or 512 MiB) by adding `sub_4k_idx * 4096` to the base address.
 pub fn v3_synth_4k_from_large(large_pte: u64, sub_4k_idx: u64) -> (r: Option<u64>)
     ensures
-        r.is_some() ==> v3_bit0(r.unwrap()),
+        r matches Some(hpte) ==> (
+            v3_bit0(hpte)
+                && spec_v3_pte_ap(hpte) == spec_v3_pte_ap(large_pte)
+                && spec_v3_pte_kind(hpte) == spec_v3_pte_kind(large_pte)
+                && match spec_v3_pte_ap(large_pte) {
+                    Some(Ap::Fb) => spec_v3_addr4k(hpte, true)
+                        == spec_v3_addr4k(large_pte, true) + (sub_4k_idx << 12u64),
+                    Some(Ap::Sys) => spec_v3_addr4k(hpte, false)
+                        == spec_v3_addr4k(large_pte, false) + (sub_4k_idx << 12u64),
+                    None => false,
+                }
+        ),
 {
     if !v3_entry_valid(large_pte) {
         return None;
@@ -562,6 +585,7 @@ pub fn v3_synth_4k_from_large(large_pte: u64, sub_4k_idx: u64) -> (r: Option<u64
     }
     let new_pa = base_pa + delta;
     let attr = large_pte & 0x0fffu64;
+    let out = attr | new_pa;
     proof {
         assert(((sub_4k_idx << 12u64) & 0xfffu64) == 0) by (bit_vector);
         assert(
@@ -572,13 +596,33 @@ pub fn v3_synth_4k_from_large(large_pte: u64, sub_4k_idx: u64) -> (r: Option<u64
             (large_pte & 1u64) != 0 && (new_pa & 0xfffu64) == 0
             ==> (((large_pte & 0x0fffu64) | new_pa) & 1u64) != 0
         ) by (bit_vector);
+        assert(
+            (new_pa & 0xfffu64) == 0 ==> (
+                ((((large_pte & 0x0fffu64) | new_pa) >> 1u64) & 3u64) == ((large_pte >> 1u64) & 3u64)
+                && ((((large_pte & 0x0fffu64) | new_pa) >> 8u64) & 0x0fu64) == ((large_pte >> 8u64) & 0x0fu64)
+            )
+        ) by (bit_vector);
+        assert(
+            is_vid && (new_pa & 0xfffu64) == 0 && new_pa <= 0x0000_00ff_ffff_f000u64
+            ==> (((large_pte & 0x0fffu64) | new_pa) & 0x0000_00ff_ffff_f000u64) == new_pa
+        ) by (bit_vector);
+        assert(
+            !is_vid && (new_pa & 0xfffu64) == 0 && new_pa <= 0x000f_ffff_ffff_f000u64
+            ==> (((large_pte & 0x0fffu64) | new_pa) & 0x000f_ffff_ffff_f000u64) == new_pa
+        ) by (bit_vector);
     }
-    Some(attr | new_pa)
+    Some(out)
 }
 
 /// Builds a VER3 8-byte PDE pointing to a 4 KiB-aligned child directory.
 /// Uses `PCF = 0x2` (`VALID_CACHED_ATS_NOT_ALLOWED`) or `0x3` (`UNCACHED_ATS_NOT_ALLOWED`).
 pub fn v3_make_pde(ap: Ap, pa: u64, uncached: bool) -> (r: Option<u64>)
+    ensures
+        r matches Some(pde) ==> (
+            !v3_bit0(pde)
+                && spec_v3_pde_ap(pde) == Some(ap)
+                && spec_v3_addr4k(pde, ap == Ap::Fb) == pa
+        ),
 {
     if (pa & 0xfff) != 0 {
         return None;
@@ -595,12 +639,38 @@ pub fn v3_make_pde(ap: Ap, pa: u64, uncached: bool) -> (r: Option<u64>)
         Ap::Sys => 2u64 << 1,
     };
     let pcf_bits: u64 = if uncached { 3u64 << 3 } else { 2u64 << 3 };
-    Some(ap_bits | pcf_bits | pa)
+    let out = ap_bits | pcf_bits | pa;
+    proof {
+        assert((1u64 << 1u64) == 2u64 && (2u64 << 1u64) == 4u64) by (bit_vector);
+        assert((2u64 << 3u64) == 16u64 && (3u64 << 3u64) == 24u64) by (bit_vector);
+        assert(
+            (pa & 0xfffu64) == 0u64 && pa <= 0x0000_00ff_ffff_f000u64 && (pcf_bits == 16u64 || pcf_bits == 24u64)
+            ==> ({
+                let o = 2u64 | pcf_bits | pa;
+                (o & 1u64) == 0u64 && ((o >> 1u64) & 3u64) == 1u64 && (o & 0x0000_00ff_ffff_f000u64) == pa
+            })
+        ) by (bit_vector);
+        assert(
+            (pa & 0xfffu64) == 0u64 && pa <= 0x000f_ffff_ffff_f000u64 && (pcf_bits == 16u64 || pcf_bits == 24u64)
+            ==> ({
+                let o = 4u64 | pcf_bits | pa;
+                (o & 1u64) == 0u64 && ((o >> 1u64) & 3u64) == 2u64 && (o & 0x000f_ffff_ffff_f000u64) == pa
+            })
+        ) by (bit_vector);
+    }
+    Some(out)
 }
 
 /// Builds a VER3 16-byte Dual PDE (`[lo, hi]`) with small-only (4 KiB PT) pointer
 /// in `hi` and invalid big PT in `lo` (matching host mirror convention).
 pub fn v3_make_dual_pde_small_only(small_ap: Ap, small_pa: u64, uncached: bool) -> (r: Option<(u64, u64)>)
+    ensures
+        r matches Some((lo, hi)) ==> (
+            lo == 0u64
+                && !v3_bit0(hi)
+                && spec_v3_pde_ap(hi) == Some(small_ap)
+                && spec_v3_addr4k(hi, small_ap == Ap::Fb) == small_pa
+        ),
 {
     let hi = v3_make_pde(small_ap, small_pa, uncached)?;
     Some((0u64, hi))
@@ -643,15 +713,26 @@ pub enum V3Pd0BigEntry {
 pub fn decode_v3_pde(entry: u64, is_big_pt: bool) -> (r: V3PdeTarget)
     ensures
         v3_bit0(entry) ==> matches!(r, V3PdeTarget::Invalid),
+        (r == V3PdeTarget::Sparse) <==> (
+            !v3_bit0(entry)
+                && spec_v3_pde_ap(entry).is_none()
+                && ((entry >> 3u64) & 1u64) != 0u64
+        ),
+        (r == V3PdeTarget::Invalid) <==> (
+            v3_bit0(entry)
+                || (spec_v3_pde_ap(entry).is_none() && ((entry >> 3u64) & 1u64) == 0u64)
+        ),
         r matches V3PdeTarget::Vid(pa) ==> (
             !v3_bit0(entry)
                 && spec_v3_pde_ap(entry) == Some(Ap::Fb)
+                && pa == (if is_big_pt { spec_v3_big_addr(entry, true) } else { spec_v3_addr4k(entry, true) })
                 && ((!is_big_pt && (pa & 0xfffu64) == 0u64 && pa <= V3_VID_ADDR_MASK)
                     || (is_big_pt && (pa & 0xffu64) == 0u64 && pa <= V3_VID_BIG_MASK))
         ),
         r matches V3PdeTarget::Sys(pa) ==> (
             !v3_bit0(entry)
                 && spec_v3_pde_ap(entry) == Some(Ap::Sys)
+                && pa == (if is_big_pt { spec_v3_big_addr(entry, false) } else { spec_v3_addr4k(entry, false) })
                 && ((!is_big_pt && (pa & 0xfffu64) == 0u64 && pa <= V3_SYS_ADDR_MASK)
                     || (is_big_pt && (pa & 0xffu64) == 0u64 && pa <= V3_SYS_BIG_MASK))
         ),
@@ -692,6 +773,8 @@ pub fn decode_v3_leaf(entry: u64) -> (r: V3LeafTarget)
     ensures
         spec_v3_pte_is_sparse(entry) ==> matches!(r, V3LeafTarget::Sparse),
         spec_v3_pte_is_peer(entry) ==> matches!(r, V3LeafTarget::Invalid),
+        (v3_bit0(entry) && !matches!(r, V3LeafTarget::Vid(_)) && !matches!(r, V3LeafTarget::Sys(_)))
+            ==> (r == V3LeafTarget::Invalid && spec_v3_pte_ap(entry).is_none()),
         r matches V3LeafTarget::Vid(pa) ==> (
             v3_bit0(entry)
                 && spec_v3_pte_ap(entry) == Some(Ap::Fb)
@@ -723,6 +806,18 @@ pub fn decode_v3_leaf(entry: u64) -> (r: V3LeafTarget)
 /// Decode a VER3 `PD0` big half entry, strictly discriminating 2 MiB leaf (`bit 0 == 1`)
 /// from 64 KiB `PT_BIG` directory (`bit 0 == 0`).
 pub fn decode_v3_pd0_big(entry: u64) -> (r: V3Pd0BigEntry)
+    ensures
+        v3_bit0(entry) ==> (
+            (r matches V3Pd0BigEntry::LeafVid(pa) && spec_v3_pte_ap(entry) == Some(Ap::Fb) && pa == spec_v3_addr4k(entry, true))
+            || (r matches V3Pd0BigEntry::LeafSys(pa) && spec_v3_pte_ap(entry) == Some(Ap::Sys) && pa == spec_v3_addr4k(entry, false))
+            || (r == V3Pd0BigEntry::Invalid && spec_v3_pte_ap(entry).is_none())
+        ),
+        !v3_bit0(entry) ==> (
+            (r matches V3Pd0BigEntry::DirVid(pa) && spec_v3_pde_ap(entry) == Some(Ap::Fb) && pa == spec_v3_big_addr(entry, true))
+            || (r matches V3Pd0BigEntry::DirSys(pa) && spec_v3_pde_ap(entry) == Some(Ap::Sys) && pa == spec_v3_big_addr(entry, false))
+            || (r == V3Pd0BigEntry::Sparse && spec_v3_pde_ap(entry).is_none() && ((entry >> 3u64) & 1u64) != 0u64)
+            || (r == V3Pd0BigEntry::Invalid && spec_v3_pde_ap(entry).is_none() && ((entry >> 3u64) & 1u64) == 0u64)
+        ),
 {
     if v3_entry_valid(entry) {
         match decode_v3_leaf(entry) {
@@ -864,7 +959,8 @@ pub fn v3_build_vid_leaf_aligned(
     ensures
         !spec_leaf_size_ok(leaf_bytes) ==> r.is_none(),
         r matches Some(hpte) ==> (
-            spec_v3_vid_leaf_in_slice(sl.base, sl.size, hpte)
+            spec_v3_vid_leaf_in_slice_sized(sl.base, sl.size, hpte, leaf_bytes)
+                && spec_v3_addr4k(hpte, true) == sl.base + spec_v3_addr4k(gpte, true)
                 && is_uncompressed_kind(spec_v3_pte_kind(hpte))
                 && (force_ro ==> (hpte & V3_PTE_PCF_RO_BIT) != 0u64)
         ),
@@ -1036,7 +1132,7 @@ pub fn v3_translate_bar1_vid_leaf(
         inst_cnt <= insts@.len(),
     ensures
         hpte != 0u64 ==> (
-            spec_v3_vid_leaf_in_slice(sl.base, sl.size, hpte)
+            spec_v3_vid_leaf_in_slice_sized(sl.base, sl.size, hpte, leaf_bytes)
                 && !spec_overlaps_any_inst(spec_v3_addr4k(gpte, true), leaf_bytes, insts@, inst_cnt as int)
         ),
         (v3_bit0(gpte)
@@ -1073,7 +1169,7 @@ pub fn v3_translate_vas_vid_leaf(
     requires
         inst_cnt <= insts@.len(),
     ensures
-        hpte != 0u64 ==> spec_v3_vid_leaf_in_slice(sl.base, sl.size, hpte),
+        hpte != 0u64 ==> spec_v3_vid_leaf_in_slice_sized(sl.base, sl.size, hpte, leaf_bytes),
         (hpte != 0u64
             && spec_overlaps_any_inst(spec_v3_addr4k(gpte, true), leaf_bytes, insts@, inst_cnt as int))
             ==> (hpte & V3_PTE_PCF_RO_BIT) != 0u64,

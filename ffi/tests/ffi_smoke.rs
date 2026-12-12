@@ -18,14 +18,13 @@ use core::ffi::c_void;
 use core::ptr;
 use std::collections::{HashMap, VecDeque};
 
-use vgpu_core::ce_guard::{LAUNCH_SRC_PHYS, M_LAUNCH_DMA};
 use vgpu_core::types::{HOST_VA_HOLE_END, HOST_VA_HOLE_START, WIN_2M};
 use vgpu_ffi::{
     VGPU_ACTION_DENY, VGPU_ACTION_EMULATE, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS,
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_BOARD_CLEAN, VGPU_BOOT_STATE_BOOTER_LOADED,
     VGPU_BOOT_STATE_FWSEC_FRTS_DONE, VGPU_BOOT_STATE_INVALID, VGPU_BOOT_STATE_PREBOOT_RPCS_QUEUED,
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
+    VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
     VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE, VGPU_CHIP_PROFILE_TU102_RTX2080TI,
     VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_ERR_UNSUPPORTED,
     VGPU_FW_MANIFEST_AD102_570_144, VGPU_FW_MANIFEST_GA102_570_144,
@@ -34,15 +33,15 @@ use vgpu_ffi::{
     VGPU_REG_STATE_UNREAD, VGPU_REG_STATE_VALID, VGPU_VOL_FORCE1, VgpuAllowlistDecision,
     VgpuGuestBar0, VgpuRpcMedOpsC, VgpuRpcVmCfgC, VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle,
     VgpuBar1MirrorOpsC, VgpuBar1MirrorStatsC, VgpuBar1Scratch,
-    VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard, VgpuCeHit, VgpuCeScanOpsC,
+    VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeScanOpsC,
     VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuChipFwPathsV1, VgpuChipInfoV1,
-    VgpuChipProbeV1, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuPhysCePlan, VgpuQueueOps,
+    VgpuChipProbeV1, VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuQueueOps,
     VgpuWprLayout, vgpu_allowlist_decide, vgpu_bar1_mirror_pd0_v1, vgpu_bar1_mirror_pd0_v3_ept,
     vgpu_bar1_scratch_size, vgpu_boot_booter_load, vgpu_boot_check_clean,
     vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs, vgpu_boot_state,
     vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
-    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1, vgpu_ce_guard_init,
-    vgpu_ce_guard_step, vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
+    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1,
+    vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
     vgpu_fbheap_build, vgpu_fbheap_init, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
     vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
     vgpu_guest_bar0_init_chip_v1, vgpu_guest_bar0_read32, vgpu_guest_bar0_storage_size,
@@ -50,7 +49,7 @@ use vgpu_ffi::{
     vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
     vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_slot_v1, vgpu_ce_shadow_reserve_v1,
     vgpu_ce_shadow_retire_v1, vgpu_ce_shadow_seal_v1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
-    vgpu_pci_candidate_v1, vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
+    vgpu_pci_candidate_v1, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok,
     vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice, vgpu_window_in_host_va_hole,
 };
 use vgpu_hw::ga102::{
@@ -107,51 +106,6 @@ fn pure_ffi_exports_and_null_checks() {
         assert_eq!(vgpu_sanitize_kind(0x08, &raw mut changed, &raw mut unknown), 0x06);
         assert_eq!(changed, 1);
         assert_eq!(unknown, 0);
-    }
-
-    // CE guard step refuses physical LAUNCH_DMA
-    let mut g = VgpuCeGuard {
-        left: 0,
-        addr: 0,
-        subch: 0,
-        mode: 0,
-        maybe_ce: 0,
-        seg_end: 0,
-    };
-    let mut hit = VgpuCeHit {
-        verdict: 0,
-        subch: 0,
-        reserved: [0; 3],
-        addr: 0,
-        data: 0,
-    };
-    let hdr = (1u32 << 29) | (1u32 << 16) | (4u32 << 13) | (M_LAUNCH_DMA >> 2);
-    unsafe {
-        assert_eq!(vgpu_ce_guard_init(&raw mut g), VGPU_OK);
-        assert_eq!(vgpu_ce_guard_step(&raw mut g, hdr, &raw mut hit), VGPU_OK);
-        assert_eq!(
-            vgpu_ce_guard_step(&raw mut g, LAUNCH_SRC_PHYS, &raw mut hit),
-            VGPU_ERR_DENIED
-        );
-        assert_eq!(hit.verdict, VGPU_CE_VERDICT_PHYS_LAUNCH);
-    }
-
-    // Physical CE relocation planner
-    let mut plan = VgpuPhysCePlan {
-        host_src: 0,
-        host_dst: 0,
-    };
-    unsafe {
-        assert_eq!(
-            vgpu_phys_ce_plan(base, size, 0x1000, 0x2000, 0x4000, &raw mut plan),
-            VGPU_OK
-        );
-        assert_eq!(plan.host_src, base + 0x1000);
-        assert_eq!(plan.host_dst, base + 0x2000);
-        assert_eq!(
-            vgpu_phys_ce_plan(base, size, size, 0, 0x1000, &raw mut plan),
-            VGPU_ERR_DENIED
-        );
     }
 
     // Allow-list all 3 modes

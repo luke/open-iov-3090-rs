@@ -6,7 +6,7 @@
 
 **Experimental Rust vGPU with a Verus-verified isolation core (`core/`, ~22% of the codebase) for NVIDIA Turing (`TU10x`/`TU11x`, verified on RTX 2080 SUPER Max-Q `TU104`), Ampere (`GA10x`, verified on RTX 3090 `GA102`), Ada Lovelace (`AD10x`), Blackwell (`GB20x`, verified on RTX 5090 `GB202`), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
-`open-iov-rs` partitions discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across up to 16 isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, ~16.7k LoC), partial Kani coverage on the `unsafe` C ABI (`ffi/`, 31 harnesses across 66/179 exports), an unverified `hw/` Rust hardware/driver-protocol layer (~24.0k LoC), and an unverified Linux VFIO-mdev C kernel module (`kmod/`, ~22.3k LoC). See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties, assumptions, and audit gaps.
+`open-iov-rs` partitions discrete RTX 20xx/30xx/40xx/50xx GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1 (or legacy 256 MiB BAR1 EPT), and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across up to 16 isolated KVM guests over IOMMU-pinned guest sysmem — combining a Verus-verified `#![no_std]` `#![forbid(unsafe_code)]` Rust isolation core (`core/`, `14.5k` LoC, 17/17 modules live-wired), Kani bounded model checking on the `unsafe` C ABI (`ffi/`, `43` harnesses covering `85/85` `TCB_SYMS` and `117/176` exports), an unverified `hw/` Rust hardware/driver-protocol layer (`24.0k` LoC), and an unverified Linux VFIO-mdev C kernel module (`kmod/`, `22.3k` LoC). See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact proved properties, assumptions, and verification boundaries.
 
 Built as part of the **[User & Agents](https://userandagents.org)** community — an open, non-profit community shaping the future of user-agent systems and building software that gives people agency, control, and choice in their digital lives across **Web Platform Change**, **End-User Programming**, and **User-Centered AI** (private, local AI infrastructure and cognitive augmentations).
 
@@ -141,7 +141,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 **What the results do and do not show**
 
 - Every benchmark and isolation result here is the author's own, from the author's own machines. Nobody has independently reproduced them yet.
-- Formal verification covers `core/` (~22% of LoC, Verus) and a partial subset of `ffi/` (`31` Kani harnesses across `66 / 179` exports). It does **not** cover `hw/` (~24k LoC Rust), `kmod/` (~22.3k LoC concurrent Linux C), the remaining FFI wrappers, the hardware, or NVIDIA's firmware — see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact trust boundary and known spec gaps.
+- Formal verification covers `core/` (~20% of LoC, Verus, 100% live-wired) and `ffi/` (`43` Kani harnesses across `85 / 85` `TCB_SYMS` and `117 / 176` exports). It does **not** cover `hw/` (`24.0k` LoC Rust), `kmod/` (`22.3k` LoC concurrent Linux C), the remaining non-TCB boot/BAR0/RM FFI wrappers, the hardware, or NVIDIA's firmware — see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the exact trust boundary.
 - Security review so far has been AI-assisted. There has been no independent human audit.
 
 **Known limits**
@@ -170,19 +170,19 @@ See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the full modu
 
 | Check | Result | Target & Scope |
 | :--- | :--- | :--- |
-| **Verus** (CI-enforced) | **940 verified, 0 errors** (`0` `assume`/`admit`/`external_body`) | `core/src/` (`16.7k` LoC, ~22% of repo; sequential invariants only) |
-| **Kani** (CI-enforced) | **31 / 31 harnesses verified** | `ffi/src/` (`66 / 179` `extern "C"` exports, `52 / 88` `TCB_SYMS`; partial coverage) |
-| **Unit & E2E tests** (CI-enforced) | **75 / 75 passing** (`cargo test --locked`) | Workspace (`core/`, `hw/`, `ffi/`) |
+| **Verus** (CI-enforced) | **780 verified, 0 errors** (`0` `assume`/`admit`/`external_body`) | `core/src/` (`14.5k` LoC, 17/17 modules live-wired; sequential invariants only) |
+| **Kani** (CI-enforced) | **43 / 43 harnesses verified** | `ffi/src/` (**`85 / 85` (`100%`) `TCB_SYMS`**, `117 / 176` (`66.5%`) total `extern "C"` exports) |
+| **Unit & E2E tests** (CI-enforced) | **71 / 71 passing** (`cargo test --locked`) | Workspace (`core/`, `hw/`, `ffi/`) |
 | **Clippy** (CI-enforced) | **0 warnings** (`--all-targets -- -D warnings`) | Workspace |
-| **TCB_SYMS & ELF audit** | **88 / 88 exports verified** (`panic-never` + 3/3 negatives, both `x86_64` & `aarch64`), `ELF AUDIT PASS` | `ffi/` + `kmod/vgpu_rs.ko` |
+| **TCB_SYMS & ELF audit** | **85 / 85 exports verified** (`panic-never` + 3/3 negatives, both `x86_64` & `aarch64`), `ELF AUDIT PASS` | `ffi/` + `kmod/vgpu_rs.ko` |
 
 ---
 
 ## Architecture
 
-- **`core/` (`vgpu-core`, `16.7k` LoC, Verus-verified):** `#![no_std]`, `#![forbid(unsafe_code)]` isolation primitives and state machines — `ArchProfile` (Turing, Ampere, Ada, Blackwell, GB10 `0FB`), `FbHeap` (disjoint VRAM slices past reserved regions, scrub & poison state machine), GMMU v2/v3 leaf relocation & sanitization helpers, ReBAR/legacy BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist, and release/submission state machines. *(Note: `core::walk`, `core::mirror`, `core::rpc::*`, and `core::ce_guard` are standalone/selftest-only models not wired into the live data plane; see [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md).)*
+- **`core/` (`vgpu-core`, `14.5k` LoC, Verus-verified, 100% live-wired):** `#![no_std]`, `#![forbid(unsafe_code)]` isolation primitives and state machines — `ArchProfile` (Turing, Ampere, Ada, Blackwell, GB10 `0FB`), `FbHeap` (disjoint VRAM slices past reserved regions, scrub & poison state machine, O(1) `in_slice_range_with_blocks`), GMMU v2/v3 leaf relocation & sanitization helpers, ReBAR/legacy BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist & mediation, and release/submission state machines.
 - **`hw/` (`vgpu-hw`, `24.0k` LoC, unverified Rust):** `#![no_std]`, `#![forbid(unsafe_code)]` — Turing direct Falcon PIO, GA102/AD102 Booter-Load, GB202 FSP-COT (`570.144`), and GB10/GB20B SEC2-COT-v2 (`580.178.04`) GSP-RM bring-up/teardown FSMs, WPR2/sysmem layout & ELF/FMC staging, R570/R580 RPC codec & mediator (`vgpu_mdev_handle_rpc_v2`), unified `GmmuFmt` V2/V3 VAS & BAR1 mirror engine, CE shadow scanner, and guest emulated BAR0/GSP model.
-- **`ffi/` (`vgpu-ffi`, `12.5k` LoC, partial Kani coverage) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `179` `extern "C"` exports; `31` Kani harnesses covering `66/179` exports and `52/88` `TCB_SYMS`), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`88` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
+- **`ffi/` (`vgpu-ffi`, `13.4k` LoC incl. Kani harnesses) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `176` `extern "C"` exports; `43` Kani harnesses covering `85/85` `TCB_SYMS` and `117/176` total exports), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`85` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
 - **`kmod/` (`vgpu_rs.ko`, `22.3k` LoC, unverified Linux C):** Linux VFIO-mdev kernel module (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) handling locking, VFIO pinning/unmap, DMA, PRAMIN, VAS fast-verify, and DKMS packaging (`kmod/Kbuild`, `kmod/dkms.conf`).
 
 See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the formal verification scope and trust boundary, [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the full verified & experimental GPU list, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.

@@ -48,14 +48,15 @@ use crate::ga102::{
     RISCV_BROM_CURR_UCODE_ID_OFF, RISCV_BROM_ENGIDMASK_OFF, RISCV_BROM_MOD_SEL_OFF,
     RISCV_BROM_MOD_SEL_RSA3K, RISCV_BROM_PARAADDR0_OFF, RISCV_CPUCTL_ACTIVE_STAT, SEC2_FALCON_BASE,
     SEC2_RISCV_BASE, WPR2_ADDR_VAL_MASK, WPR2_ADDR_VAL_SHIFT, WprLayout, decode_hsfw_fuse_version,
-    gsp_ucode_fuse_reg, is_ga102_boot0, is_pri_error, sec2_ucode_fuse_reg, select_fuse_sig_idx,
+    gsp_ucode_fuse_reg, is_ga10x_boot0, is_gb20x_boot0, is_pri_error, sec2_ucode_fuse_reg,
+    select_fuse_sig_idx,
 };
 use crate::fw::HSFW_FLCN_DMEM_VA_INVALID;
 use crate::gb10::{GB20B_ARCH_IMPL, sec2_boot_gsp_fmc, teardown_gb20b as gb20b_wait_gsp_halt};
 use crate::gb202::{
-    GB202_ARCH_IMPL, GB202_FSP_BOOT_COMPLETE_OK, PRIV_ERR_TARGET_LOCKED,
-    PRIV_ERR_TARGET_LOCKED_MASK, REG_GB202_THERM_I2CS_SCRATCH, fsp_boot_gsp_fmc,
-    fsp_clear_frts_sysmem, gb202_wait_gsp_halt, seed_gb202_sys_timer,
+    GB202_FSP_BOOT_COMPLETE_OK, PRIV_ERR_TARGET_LOCKED, PRIV_ERR_TARGET_LOCKED_MASK,
+    REG_GB202_THERM_I2CS_SCRATCH, fsp_boot_gsp_fmc, fsp_clear_frts_sysmem, gb202_wait_gsp_halt,
+    seed_gb202_sys_timer,
 };
 use crate::rpc_codec::{
     EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY,
@@ -327,7 +328,7 @@ impl HostBootFsm {
         let boot0 = read_mmio_checked(mmio, REG_PMC_BOOT_0)?;
         match self.profile {
             SupportedProfile::Ga102Rtx3090 => {
-                if !is_ga102_boot0(boot0) {
+                if !is_ga10x_boot0(boot0) {
                     self.state = HostBootState::Faulted;
                     return Err(HwError::UnsupportedHardware);
                 }
@@ -345,9 +346,7 @@ impl HostBootFsm {
                 }
             }
             SupportedProfile::Gb202Rtx5090 => {
-                let arch_impl = (boot0.wrapping_shr(20) & 0x1ff)
-                    | ((boot0.wrapping_shr(8) & 1).wrapping_shl(9));
-                if arch_impl != GB202_ARCH_IMPL {
+                if !is_gb20x_boot0(boot0) {
                     self.state = HostBootState::Faulted;
                     return Err(HwError::UnsupportedHardware);
                 }

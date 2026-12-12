@@ -1535,10 +1535,13 @@ fn prove_ce_shadow_final_gpe_abort_leaves_batch_unpublished() {
 
 #[kani::proof]
 fn prove_pci_candidate_and_chip_detect_v1() {
+    use vgpu_hw::chip::{ChipId, pci_expected_chip};
+
     let ven: u16 = kani::any();
     let dev: u16 = kani::any();
+    let expected_chip = pci_expected_chip(dev);
     let cand = vgpu_pci_candidate_v1(ven, dev);
-    if ven == 0x10de && (dev == 0x2204 || dev == 0x2b85 || dev == 0x2e12) {
+    if ven == 0x10de && expected_chip.is_some() {
         assert_eq!(cand, VGPU_OK);
     } else {
         assert_eq!(cand, VGPU_ERR_UNSUPPORTED);
@@ -1574,19 +1577,28 @@ fn prove_pci_candidate_and_chip_detect_v1() {
             assert_eq!(probe.boot42_state, VGPU_REG_STATE_VALID);
             let boot0_10b = ((probe.boot0_raw >> 20) & 0x1ff) | (((probe.boot0_raw >> 8) & 1) << 9);
             let boot42_10b = (probe.boot42_raw >> 20) & 0x3ff;
+            assert_eq!(boot0_10b, boot42_10b);
+            let exp = expected_chip.unwrap();
+            assert_eq!(boot0_10b, exp as u32);
+            assert_eq!(info.chip_id, exp as u32);
+            assert_eq!(info.guest_pci_vendor, 0x10de);
+            assert_eq!(info.guest_pci_device, probe.pci_device);
             assert_eq!(info.reg_vf_doorbell, 0x00bb_0090);
             assert_eq!(info.reg_mmu_inv_trigger, 0x00b8_30b0);
             if info.profile_id == VGPU_CHIP_PROFILE_GA102_RTX3090 {
-                assert_eq!(probe.pci_device, 0x2204);
-                assert_eq!(boot0_10b, 0x172);
-                assert_eq!(boot42_10b, 0x172);
+                assert!(matches!(
+                    exp,
+                    ChipId::Ga102
+                        | ChipId::Ga103
+                        | ChipId::Ga104
+                        | ChipId::Ga106
+                        | ChipId::Ga107
+                ));
                 assert_eq!(info.gpu_va_bits, 49);
                 assert_eq!(info.gpfifo_va_bits, 40);
                 assert_eq!(info.dma_mask_bits, 40);
             } else if info.profile_id == VGPU_CHIP_PROFILE_GB202_RTX5090 {
-                assert_eq!(probe.pci_device, 0x2b85);
-                assert_eq!(boot0_10b, 0x1b2);
-                assert_eq!(boot42_10b, 0x1b2);
+                assert!(matches!(exp, ChipId::Gb202 | ChipId::Gb203 | ChipId::Gb205));
                 assert_eq!(info.gpu_va_bits, 57);
                 assert_eq!(info.gpfifo_va_bits, 40);
                 assert_eq!(info.dma_mask_bits, 52);

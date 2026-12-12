@@ -26,8 +26,9 @@ use crate::{
     VgpuClockOps, VgpuHostBoot, VgpuMmioOps, VgpuQueueOps, fsm_mut, map_hw_error,
 };
 
-/// Maximum 2 MiB blocks stored in [`VgpuFbHeap`] (16,384 blocks = 32 GiB VRAM).
-const HEAP_MAX_BLOCKS_32G: usize = 16_384;
+/// Maximum 2 MiB blocks stored in [`VgpuFbHeap`] (65,536 blocks = 128 GiB VRAM,
+/// matching `vgpu_core::fbheap::MAX_BLOCKS` so 48 GiB A6000/A40 and 96 GiB RTX PRO 6000 work).
+const HEAP_MAX_BLOCKS_128G: usize = 65_536;
 
 /// Magic sentinel proving [`VgpuFbHeap`] was initialized via [`vgpu_fbheap_init`].
 const VGPU_FBHEAP_MAGIC: u64 = 0x5647_5055_4845_4150;
@@ -36,13 +37,13 @@ const VGPU_FBHEAP_MAGIC: u64 = 0x5647_5055_4845_4150;
 const RM_RPC_TIMEOUT_US: u64 = 30_000_000;
 
 /// Heap-allocated opaque storage holding the Verus-verified [`FbHeap`] plus
-/// its per-2 MiB block state and owner arrays (supports up to 32 GiB VRAM).
+/// its per-2 MiB block state and owner arrays (supports up to 128 GiB VRAM).
 #[repr(C)]
 pub struct VgpuFbHeap {
     magic: u64,
     heap: FbHeap,
-    bstate: [BlockState; HEAP_MAX_BLOCKS_32G],
-    bowner: [u8; HEAP_MAX_BLOCKS_32G],
+    bstate: [BlockState; HEAP_MAX_BLOCKS_128G],
+    bowner: [u8; HEAP_MAX_BLOCKS_128G],
 }
 
 /// C-layout mirror of [`SliceHandle`].
@@ -319,9 +320,9 @@ pub unsafe extern "C" fn vgpu_fbheap_init(storage: *mut VgpuFbHeap) -> i32 {
     // SAFETY: Caller guarantees valid writable aligned storage for `VgpuFbHeap`.
     let bstate_arr = unsafe { &raw mut (*storage).bstate };
     let bstate_ptr = bstate_arr.cast::<BlockState>();
-    for i in 0..HEAP_MAX_BLOCKS_32G {
+    for i in 0..HEAP_MAX_BLOCKS_128G {
         #[allow(unsafe_code)]
-        // SAFETY: `i < HEAP_MAX_BLOCKS_32G` lies within `storage.bstate`.
+        // SAFETY: `i < HEAP_MAX_BLOCKS_128G` lies within `storage.bstate`.
         let elem_ptr = unsafe { bstate_ptr.add(i) };
         #[allow(unsafe_code)]
         // SAFETY: `elem_ptr` is aligned and writable within `storage.bstate`.
@@ -336,7 +337,7 @@ pub unsafe extern "C" fn vgpu_fbheap_init(storage: *mut VgpuFbHeap) -> i32 {
     #[allow(unsafe_code)]
     // SAFETY: Zeroing `bowner` array in place.
     unsafe {
-        ptr::write_bytes(bowner_ptr, 0, HEAP_MAX_BLOCKS_32G);
+        ptr::write_bytes(bowner_ptr, 0, HEAP_MAX_BLOCKS_128G);
     }
     VGPU_OK
 }

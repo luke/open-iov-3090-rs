@@ -25,12 +25,13 @@ use vgpu_ffi::{
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_BOARD_CLEAN, VGPU_BOOT_STATE_BOOTER_LOADED,
     VGPU_BOOT_STATE_FWSEC_FRTS_DONE, VGPU_BOOT_STATE_INVALID, VGPU_BOOT_STATE_PREBOOT_RPCS_QUEUED,
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_NONE,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_GA102_RTX3090,
+    VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE,
     VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_ERR_UNSUPPORTED,
     VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
     VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_REG_STATE_FAILED,
     VGPU_REG_STATE_UNREAD, VGPU_REG_STATE_VALID, VGPU_VOL_FORCE1, VgpuAllowlistDecision,
-    VgpuRpcMedOpsC, VgpuRpcVmCfgC, VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle,
+    VgpuGuestBar0, VgpuRpcMedOpsC, VgpuRpcVmCfgC, VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle,
     VgpuBar1MirrorOpsC, VgpuBar1MirrorStatsC, VgpuBar1Scratch,
     VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeGuard, VgpuCeHit, VgpuCeScanOpsC,
     VgpuCeShadowReservationC, VgpuCeShadowRetireC, VgpuChipFwPathsV1, VgpuChipInfoV1,
@@ -43,6 +44,7 @@ use vgpu_ffi::{
     vgpu_ce_guard_step, vgpu_ce_scan_pb_v1, vgpu_fbheap_alloc_slice, vgpu_fbheap_avail_slices_v1,
     vgpu_fbheap_build, vgpu_fbheap_init, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
     vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
+    vgpu_guest_bar0_init_chip_v1, vgpu_guest_bar0_read32, vgpu_guest_bar0_storage_size,
     vgpu_mdev_handle_rpc_v2,
     vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1, vgpu_ce_shadow_init_v1,
     vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_slot_v1, vgpu_ce_shadow_reserve_v1,
@@ -793,11 +795,16 @@ fn ce_shadow_completion_ends_on_sem_execute_and_next_batch_restores_sticky_regs(
 
 #[test]
 fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2204), VGPU_OK);
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2204), VGPU_OK); // RTX 3090 (GA102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2206), VGPU_OK); // RTX 3080 (GA102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2504), VGPU_OK); // RTX 3060 LHR (GA106)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x25a0), VGPU_OK); // RTX 3050 Ti Mobile (GA107)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2b85), VGPU_OK); // RTX 5090 (GB202)
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2c02), VGPU_ERR_UNSUPPORTED); // RTX 5080
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_ERR_UNSUPPORTED); // RTX 4090
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2c02), VGPU_OK); // RTX 5080 (GB203)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2f04), VGPU_OK); // RTX 5070 (GB205)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_ERR_UNSUPPORTED); // RTX 4090 (AD102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x28a3), VGPU_ERR_UNSUPPORTED); // RTX 3050 A (AD107M)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti (TU102)
 
     let mut info = VgpuChipInfoV1::default();
     let good = VgpuChipProbeV1 {
@@ -895,6 +902,62 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert!(fw.bootloader.starts_with(b"nvidia/ga102/gsp/bootloader-570.144.bin\0"));
     assert!(fw.booter_load.starts_with(b"nvidia/ga102/gsp/booter_load-570.144.bin\0"));
     assert!(fw.booter_unload.starts_with(b"nvidia/ga102/gsp/booter_unload-570.144.bin\0"));
+
+    // Sibling SKU (RTX 5080 GB203) chip detection + vgpu_guest_bar0_init_chip_v1 end-to-end.
+    let probe_5080 = VgpuChipProbeV1 {
+        pci_vendor: 0x10de,
+        pci_device: 0x2c02,
+        boot0_state: VGPU_REG_STATE_VALID,
+        boot0_raw: 0x1b30_00a1,
+        boot42_state: VGPU_REG_STATE_VALID,
+        boot42_raw: 0x1b3a_1000,
+    };
+    let mut info_5080 = VgpuChipInfoV1::default();
+    let mut bar0_buf = vec![0u64; vgpu_guest_bar0_storage_size().div_ceil(8)];
+    let bar0_ptr = bar0_buf.as_mut_ptr().cast::<VgpuGuestBar0>();
+    let mut reg_val = 0u32;
+    unsafe {
+        assert_eq!(
+            vgpu_chip_detect_v1(&raw const probe_5080, &raw mut info_5080),
+            VGPU_OK
+        );
+        assert_eq!(info_5080.profile_id, VGPU_CHIP_PROFILE_GB202_RTX5090);
+        assert_eq!(info_5080.chip_id, 0x1b3);
+        assert_eq!(info_5080.guest_pci_device, 0x2c02);
+        assert_eq!(info_5080.guest_bar0_pmc_boot_0, 0x1b30_00a1);
+        assert_eq!(info_5080.guest_bar0_pmc_boot_42, 0x1b3a_1000);
+        assert_eq!(
+            vgpu_guest_bar0_init_chip_v1(bar0_ptr, 4u64 << 30, &raw const info_5080),
+            VGPU_OK
+        );
+        assert_eq!(vgpu_guest_bar0_read32(bar0_ptr, 0x0000, 0, &raw mut reg_val), 1);
+        assert_eq!(reg_val, 0x1b30_00a1);
+        assert_eq!(vgpu_guest_bar0_read32(bar0_ptr, 0x0a00, 0, &raw mut reg_val), 1);
+        assert_eq!(reg_val, 0x1b3a_1000);
+        // Blackwell REG_GSP_RESET_PLM (0x0011_03c4) must report all-enabled on GB203 too!
+        assert_eq!(
+            vgpu_guest_bar0_read32(bar0_ptr, 0x0011_03c4, 0, &raw mut reg_val),
+            1
+        );
+        assert_ne!(reg_val, 0);
+        // Zeroed/invalid VgpuChipInfoV1 must fail closed.
+        let bad_info = VgpuChipInfoV1::default();
+        assert_eq!(
+            vgpu_guest_bar0_init_chip_v1(bar0_ptr, 4u64 << 30, &raw const bad_info),
+            VGPU_ERR_INVAL
+        );
+    }
+
+    // 96 GiB workstation card (e.g. RTX PRO 6000 Blackwell) must build cleanly in VgpuFbHeap.
+    let mut big_buf = vec![0u64; vgpu_fbheap_storage_size().div_ceil(8)];
+    let big_h = big_buf.as_mut_ptr().cast::<VgpuFbHeap>();
+    let fb_96g = 96u64 << 30;
+    let usable_94g = 94u64 << 30;
+    let usable_base_1g = 1u64 << 30;
+    unsafe {
+        assert_eq!(vgpu_fbheap_init(big_h), VGPU_OK);
+        assert_eq!(vgpu_fbheap_build(big_h, fb_96g, usable_base_1g, usable_94g), VGPU_OK);
+    }
 }
 
 #[test]

@@ -2691,6 +2691,7 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	};
 	const struct firmware *fw_gsp = NULL, *fw_bl = NULL;
 	const struct firmware *fw_load = NULL, *fw_unload = NULL, *fw_fmc = NULL;
+	struct device *fw_dev = NULL;
 	struct vgpu_chip_probe_v1 cprobe;
 	struct vgpu_chip_info_v1 cinfo;
 	struct vgpu_chip_fw_paths_v1 fw_paths;
@@ -2854,24 +2855,36 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 			pci_name(d->pdev), sc15, (sc15 >> 29) & 0x7u);
 	}
 
-	rc = request_firmware(&fw_gsp, fw_paths.gsp, &d->pdev->dev);
-	if (rc)
+	/* Load firmware through an ephemeral module-owned virtual device rather
+	 * than `&d->pdev->dev` so Linux's firmware loader (`fw_add_devm_name`)
+	 * never leaves devres nodes on `d->pdev->dev.devres_head` after unload
+	 * (Linux 7.0 `really_probe()` rejects rebinding `vfio-pci`/`nvidia` with
+	 * `Resources present before probing` if `pdev->dev.devres_head` is non-empty). */
+	fw_dev = root_device_register("vgpu_rs_fw");
+	if (IS_ERR(fw_dev)) {
+		rc = PTR_ERR(fw_dev);
+		fw_dev = NULL;
 		return rc;
-	rc = request_firmware(&fw_bl, fw_paths.bootloader, &d->pdev->dev);
+	}
+
+	rc = request_firmware(&fw_gsp, fw_paths.gsp, fw_dev);
+	if (rc)
+		goto out_fw;
+	rc = request_firmware(&fw_bl, fw_paths.bootloader, fw_dev);
 	if (rc)
 		goto out_fw;
 	if (fw_paths.has_booter_load) {
-		rc = request_firmware(&fw_load, fw_paths.booter_load, &d->pdev->dev);
+		rc = request_firmware(&fw_load, fw_paths.booter_load, fw_dev);
 		if (rc)
 			goto out_fw;
 	}
 	if (fw_paths.has_booter_unload) {
-		rc = request_firmware(&fw_unload, fw_paths.booter_unload, &d->pdev->dev);
+		rc = request_firmware(&fw_unload, fw_paths.booter_unload, fw_dev);
 		if (rc)
 			goto out_fw;
 	}
 	if (fw_paths.has_fmc) {
-		rc = request_firmware(&fw_fmc, fw_paths.fmc, &d->pdev->dev);
+		rc = request_firmware(&fw_fmc, fw_paths.fmc, fw_dev);
 		if (rc)
 			goto out_fw;
 	}
@@ -2921,6 +2934,8 @@ out_fw:
 	release_firmware(fw_load);
 	release_firmware(fw_bl);
 	release_firmware(fw_gsp);
+	if (fw_dev)
+		root_device_unregister(fw_dev);
 	return rc;
 }
 
@@ -2970,7 +2985,7 @@ static int __init vgpu_rs_init(void)
 	}
 
 	if (!hazard_ack) {
-		pr_err("vgpu_rs: refusing load without hazard_ack=1\n");
+		pr_err("vgpu_rs: refusing load without hazard_ack=1 (pass bdf=0000:xx:xx.0 hazard_ack=1 boot_gsp=1 or use scripts/vgpu-rs-ctl.sh load <BDF>)\n");
 		return -EPERM;
 	}
 	rc = parse_bdf(bdf, &dom, &bus, &dev, &fn);

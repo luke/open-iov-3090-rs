@@ -176,6 +176,13 @@ jobs:
           sudo dkms add -m vgpu_rs -v "${VER}"
           sudo dkms build -m vgpu_rs -v "${VER}"
           sudo dkms install -m vgpu_rs -v "${VER}"
+
+          # Load on your target GPU (make sure your host display is NOT on this GPU before --unbind):
+          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh load <BDF> --unbind
+          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh status <BDF>
+          sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh unload <BDF> --force
+          # Or via modprobe directly after unbinding nvidia/nouveau:
+          # sudo modprobe vgpu_rs bdf=<BDF> hazard_ack=1 boot_gsp=1
           \`\`\`
 
           *(Hosts with UEFI Secure Boot enabled must enroll a MOK key for DKMS signing or disable Secure Boot before loading \`vgpu_rs.ko\`.)*

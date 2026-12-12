@@ -21,7 +21,8 @@ use core::cell::Cell;
 use vgpu_core::types::WIN_2M;
 
 use crate::chip::{
-    GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY, GuestIdentityProfile,
+    GA102_GUEST_IDENTITY, GA106_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY,
+    GuestIdentityProfile,
 };
 use crate::gb10::{
     REG_PSEC_EMEMC_0, REG_PSEC_EMEMD_0, REG_PSEC_MSGQ_HEAD_0, REG_PSEC_MSGQ_TAIL_0,
@@ -369,6 +370,12 @@ impl GuestBar0Model {
     #[must_use]
     pub fn new(fb_bytes: u64) -> Self {
         Self::new_with_identity(fb_bytes, GA102_GUEST_IDENTITY)
+    }
+
+    /// Create a new GA106 RTX 3060 12 GB LHR BAR0 model seeded for a guest with `fb_bytes` of VRAM.
+    #[must_use]
+    pub fn new_ga106(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, GA106_GUEST_IDENTITY)
     }
 
     /// Create a new GB202 RTX 5090 BAR0 model seeded for a guest with `fb_bytes` of VRAM.

@@ -158,11 +158,11 @@ check_firmware_files() {
     if [[ "${vendor}" == "0x10de" && "${device}" == "0x2b85" ]]; then
         chip="GB202"
         fw_list=("${REQUIRED_FW_GB202[@]}")
-    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2204" ]]; then
-        chip="GA102"
+    elif [[ "${vendor}" == "0x10de" && ( "${device}" == "0x2204" || "${device}" == "0x2504" ) ]]; then
+        chip="GA10x"
         fw_list=("${REQUIRED_FW_GA102[@]}")
     elif [[ -n "${vendor}" && -n "${device}" ]]; then
-        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204) or GB202 (0x10de:0x2b85)."
+        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204), GA106 (0x10de:0x2504), or GB202 (0x10de:0x2b85)."
     fi
 
     local missing=()

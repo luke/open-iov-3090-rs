@@ -1500,6 +1500,7 @@ int32_t  vgpu_boot_teardown_gb202(
 
 /* GB20B (DGX Spark GB10, 580.178.04, 0FB unified sysmem) */
 #define VGPU_PROFILE_GB10_DGX_SPARK  3u
+#define VGPU_PROFILE_GA106_RTX3060   4u
 #define VGPU_FW_MANIFEST_GB20B_580   3u
 #define VGPU_MEM_MODEL_DISCRETE_FB   1u
 #define VGPU_MEM_MODEL_UNIFIED_0FB   2u

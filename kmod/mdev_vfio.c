@@ -3644,6 +3644,7 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	/* Fail closed unless a single PF with a validated profile is active. */
 	if (!d || !d->chip_detected ||
 	    (d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	     d->chip.profile_id != VGPU_PROFILE_GA106_RTX3060 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB10_DGX_SPARK))
 		return -EOPNOTSUPP;
@@ -3677,6 +3678,19 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		g_mdev_types[3].mtype.pretty_name = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
 		g_mdev_types[3].vram_bytes = 8ULL << 30;
 		g_mdev_types[3].max_instances = 3;
+	} else if (d->chip.profile_id == VGPU_PROFILE_GA106_RTX3060) {
+		g_mdev_types[0].mtype.pretty_name = "RTX 3060 1GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[0].vram_bytes = 1ULL << 30;
+		g_mdev_types[0].max_instances = 10;
+		g_mdev_types[1].mtype.pretty_name = "RTX 3060 2GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[1].vram_bytes = 2ULL << 30;
+		g_mdev_types[1].max_instances = 5;
+		g_mdev_types[2].mtype.pretty_name = "RTX 3060 4GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[2].vram_bytes = 4ULL << 30;
+		g_mdev_types[2].max_instances = 2;
+		g_mdev_types[3].mtype.pretty_name = "RTX 3060 8GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[3].vram_bytes = 8ULL << 30;
+		g_mdev_types[3].max_instances = 1;
 	} else {
 		g_mdev_types[0].mtype.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
 		g_mdev_types[0].vram_bytes = 1ULL << 30;

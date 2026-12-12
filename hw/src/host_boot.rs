@@ -767,14 +767,21 @@ impl HostBootFsm {
             BROM_HALT_TIMEOUT_US,
         )?;
 
+        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_hi_val = wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_hi_val != 0 {
+            // WPR2 is now armed (GSP RISC-V has NOT booted); record FwsecFrtsDone
+            // before subsequent checks so teardown runs FWSEC-SB + Booter Unload to
+            // drop WPR2 cleanly rather than falsely quarantining a BoardClean state.
+            self.state = HostBootState::FwsecFrtsDone;
+        }
+
         let scratch_0e = read_mmio_checked(mmio, REG_VBIOS_SCRATCH_0E)?;
         let frts_err = scratch_0e.wrapping_shr(16);
         if frts_err != 0 {
             return Err(HwError::GspStatus(frts_err));
         }
 
-        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
-        let wpr2_hi_val = wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
         if wpr2_hi_val == 0 {
             return Err(HwError::GspStatus(wpr2_hi));
         }
@@ -1030,6 +1037,11 @@ impl HostBootFsm {
             return Err(HwError::GspStatus(mb0));
         }
 
+        // Booter Load succeeded and launched GSP RISC-V into WPR2 + host DMA queues.
+        // Record BooterLoaded BEFORE polling RISCV_STATUS so a poll timeout or PRI
+        // error routes teardown through the BooterLoaded Rule #7 live-RISC-V check.
+        self.state = HostBootState::BooterLoaded;
+
         mmio.write32(REG_GSP_FALCON_OS, app_version);
         poll_reg(
             mmio,
@@ -1040,7 +1052,6 @@ impl HostBootFsm {
             |v| (v & TU102_RISCV_STATUS_ACTIVE_BIT) != 0,
         )?;
 
-        self.state = HostBootState::BooterLoaded;
         Ok(())
     }
 

@@ -1334,9 +1334,18 @@ mod tests {
             rtx2080_model.mmio_read32(REG_TU102_GSP_RISCV_IRQDEST, 0) & FALCON_IRQ_SWGEN0,
             0
         );
+    }
 
-        // PTIMER TIME_0 / VF_TIME_0 low 5 bits must be masked (0) across all profiles (Issue #32).
-        for m in [&rtx2080_model, &ga102, &rtx4090_model, &rtx5080_model, &mmio.model] {
+    #[test]
+    fn ptimer_time0_masks_low_5_bits_across_all_profiles() {
+        let models = [
+            GuestBar0Model::new_tu102(4u64 << 30),
+            GuestBar0Model::new(4u64 << 30),
+            GuestBar0Model::new_ad102(4u64 << 30),
+            GuestBar0Model::new_gb202(4u64 << 30),
+            GuestBar0Model::new_gb20b(),
+        ];
+        for m in &models {
             assert_eq!(m.mmio_read32(REG_PTIMER_TIME_0, 0x1234_567f), 0x1234_5660);
             assert_eq!(m.mmio_read32(REG_VF_TIME_0, 0x1234_567f), 0x1234_5660);
         }

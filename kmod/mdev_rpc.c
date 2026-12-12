@@ -1489,8 +1489,19 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			if (!ch->inst_is_sys && ch->inst_base) {
 				set_bit((unsigned long)(((ch->inst_base + 0x200u) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
-				set_bit((unsigned long)(((ch->inst_base + 0x207u) >> 12) & 0xfffULL),
+				set_bit((unsigned long)(((ch->inst_base + 0x69fu) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
+			}
+			/* If this channel joins a TSG, GSP-RM may update sibling channels'
+			 * NV_RAMIN_SC_PAGE_DIR_BASE(0..63); re-sync their mirrored PDBs once. */
+			if (ch->hp && ch->hp != ch->h_dev) {
+				u32 si;
+				for (si = 0; si < m->chan_hi_water; si++) {
+					struct vgpu_guest_chan *s = &m->chans[si];
+					if (s != ch && s->active &&
+					    s->hc == ch->hc && s->hp == ch->hp)
+						s->mirror_installed = false;
+				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
@@ -2607,7 +2618,41 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 			dma_wmb();
 		} else if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
 			memset((u8 *)ch->hw_inst_cpu + 0x200u, 0, 8u);
+			if (ch->hw_inst_sz >= 0x6a0u) {
+				u32 sci;
+				for (sci = 0; sci < 64u; sci++) {
+					u32 inv[2] = { 0x00000001u, 0u };
+					memcpy((u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, inv, 8u);
+				}
+			}
 			dma_wmb();
+		} else if (!ch->inst_is_sys && ch->inst_base && m->parent) {
+			struct vgpu_rs_dev *d = m->parent;
+			u32 zero[2] = { 0u, 0u };
+			if (mdev_fbheap_in_slice(d, &m->slice,
+						 m->slice.base + ch->inst_base + 0x200u, 8u))
+				(void)vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u,
+							   zero, sizeof(zero), true);
+			if (mdev_fbheap_in_slice(d, &m->slice,
+						 m->slice.base + ch->inst_base + 0x2a0u, 0x400u)) {
+				u32 blk;
+				for (blk = 0; blk < 16u; blk++) {
+					u32 sc_chunk[16];
+					u64 off = ch->inst_base + 0x2a0u + (u64)blk * 64ULL;
+					u32 j;
+					if (vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+								 sc_chunk, sizeof(sc_chunk),
+								 false) != 0)
+						break;
+					for (j = 0; j < 4u; j++) {
+						sc_chunk[j * 4u] = 0x00000001u;
+						sc_chunk[j * 4u + 1u] = 0u;
+					}
+					(void)vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+								   sc_chunk, sizeof(sc_chunk),
+								   true);
+				}
+			}
 		}
 	}
 	atomic_inc(&m->va_tlb_gen);

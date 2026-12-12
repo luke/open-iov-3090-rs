@@ -655,6 +655,7 @@ int32_t vgpu_rm_free_object(
 struct vgpu_guest_bar0;
 struct vgpu_handlemap;
 struct vgpu_tokenmap;
+struct vgpu_chip_info_v1;
 
 struct vgpu_guest_trap_action {
     uint32_t kind;
@@ -664,6 +665,7 @@ struct vgpu_guest_trap_action {
 
 size_t  vgpu_guest_bar0_storage_size(void);
 int32_t vgpu_guest_bar0_init_profile(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, uint32_t profile_id);
+int32_t vgpu_guest_bar0_init_chip_v1(struct vgpu_guest_bar0 *storage, uint64_t fb_bytes, const struct vgpu_chip_info_v1 *chip);
 int32_t vgpu_guest_bar0_mark_gb202_halted(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_reset(struct vgpu_guest_bar0 *g);
 int32_t vgpu_guest_bar0_read32(const struct vgpu_guest_bar0 *g, uint32_t off, uint64_t now_ns, uint32_t *out_val);
@@ -1374,6 +1376,8 @@ struct vgpu_chip_info_v1 {
     uint8_t  guest_pci_rev;
     uint8_t  memory_model;
     uint8_t  pad0[2];
+    uint32_t guest_bar0_pmc_boot_0;
+    uint32_t guest_bar0_pmc_boot_42;
 };
 
 struct vgpu_chip_fw_paths_v1 {

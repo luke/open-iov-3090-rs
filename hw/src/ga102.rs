@@ -604,6 +604,31 @@ pub const fn is_ga102_boot0(pmc_boot_0: u32) -> bool {
     !is_pri_error(pmc_boot_0) && extract_arch_impl(pmc_boot_0) == GA102_ARCH_IMPL
 }
 
+/// Extracts the full 10-bit architecture/implementation code from
+/// `NV_PMC_BOOT_0` (`[28:20]` plus bit 8 `ARCHITECTURE_1` as MSB).
+#[must_use]
+pub const fn extract_arch_impl_10b(pmc_boot_0: u32) -> u32 {
+    extract_arch_impl(pmc_boot_0) | ((pmc_boot_0.wrapping_shr(8) & 1).wrapping_shl(9))
+}
+
+/// Returns `true` iff `pmc_boot_0` is not a PRI error and identifies discrete
+/// Ampere `GA10x` silicon (`GA102`/`GA103`/`GA104`/`GA106`/`GA107`).
+#[must_use]
+pub const fn is_ga10x_boot0(pmc_boot_0: u32) -> bool {
+    !is_pri_error(pmc_boot_0)
+        && matches!(
+            extract_arch_impl_10b(pmc_boot_0),
+            0x172 | 0x173 | 0x174 | 0x176 | 0x177
+        )
+}
+
+/// Returns `true` iff `pmc_boot_0` is not a PRI error and identifies discrete
+/// Blackwell `GB20x` silicon supported by `570.144` (`GB202`/`GB203`/`GB205`).
+#[must_use]
+pub const fn is_gb20x_boot0(pmc_boot_0: u32) -> bool {
+    !is_pri_error(pmc_boot_0) && matches!(extract_arch_impl_10b(pmc_boot_0), 0x1b2 | 0x1b3 | 0x1b5)
+}
+
 /// Computes the BAR0 offset of the GSP ucode fuse register for 1-based
 /// `ucode_id` (`1..=16`): `0x8241c0 + 4 * (ucode_id - 1)`.
 #[must_use]

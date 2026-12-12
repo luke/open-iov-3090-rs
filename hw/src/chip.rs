@@ -27,22 +27,21 @@ use vgpu_core::arch::{
 
 use crate::ga102::{
     BAR0_SIZE, FW_BOOTER_LOAD_PATH, FW_BOOTER_UNLOAD_PATH, FW_BOOTLOADER_PATH, FW_GSP_PATH,
-    GA102_ARCH_IMPL, GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, MMU_INV_TRIGGER_ALL, PCI_DEVICE_GA102,
-    PCI_REV_A1, PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK,
-    PMC_BOOT_0_ARCH_IMPL_SHIFT, PRAMIN_SIZE, REG_FUSE_GSP_DEBUG_DIS, REG_FUSE_GSP_UCODE1,
-    REG_FUSE_SEC2_UCODE1, REG_GFW_BOOT_PROGRESS, REG_GSP_RISCV_CPUCTL, REG_LOCAL_MEMORY_RANGE,
-    REG_MMU_INV_HI, REG_MMU_INV_LO, REG_MMU_INV_TRIGGER, REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0,
-    REG_PMC_BOOT_42, REG_PRAMIN_BASE, REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI,
-    REG_WPR2_ADDR_LO, is_pri_error,
+    GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, MMU_INV_TRIGGER_ALL, PCI_DEVICE_GA102, PCI_REV_A1,
+    PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK, PMC_BOOT_0_ARCH_IMPL_SHIFT, PRAMIN_SIZE,
+    REG_FUSE_GSP_DEBUG_DIS, REG_FUSE_GSP_UCODE1, REG_FUSE_SEC2_UCODE1, REG_GFW_BOOT_PROGRESS,
+    REG_GSP_RISCV_CPUCTL, REG_LOCAL_MEMORY_RANGE, REG_MMU_INV_HI, REG_MMU_INV_LO,
+    REG_MMU_INV_TRIGGER, REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0, REG_PMC_BOOT_42, REG_PRAMIN_BASE,
+    REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI, REG_WPR2_ADDR_LO, is_pri_error,
 };
 use crate::gb10::{
-    FW_GB20B_BUNDLE_PATH, FW_GB20B_GSP_PATH, GB20B_ARCH_IMPL, GB20B_BAR0_SIZE, GB20B_PMC_BOOT_0,
-    GB20B_PMC_BOOT_42, PCI_DEVICE_GB20B,
+    FW_GB20B_BUNDLE_PATH, FW_GB20B_GSP_PATH, GB20B_BAR0_SIZE, GB20B_PMC_BOOT_0, GB20B_PMC_BOOT_42,
+    PCI_DEVICE_GB20B,
 };
 use crate::gb202::{
-    FW_GB202_BOOTLOADER_PATH, FW_GB202_FMC_PATH, FW_GB202_GSP_PATH, GB202_ARCH_IMPL,
-    GB202_BAR0_SIZE, GB202_PMC_BOOT_0, GB202_PMC_BOOT_42, PCI_DEVICE_GB202,
-    REG_GB202_BAR0_WINDOW, REG_GB202_FUSE_GSP_DEBUG_DIS, REG_GB202_THERM_I2CS_SCRATCH,
+    FW_GB202_BOOTLOADER_PATH, FW_GB202_FMC_PATH, FW_GB202_GSP_PATH, GB202_BAR0_SIZE,
+    GB202_PMC_BOOT_0, GB202_PMC_BOOT_42, PCI_DEVICE_GB202, REG_GB202_BAR0_WINDOW,
+    REG_GB202_FUSE_GSP_DEBUG_DIS, REG_GB202_THERM_I2CS_SCRATCH,
 };
 
 // ---------------------------------------------------------------------------
@@ -162,6 +161,7 @@ pub enum ChipId {
     Tu116 = 0x168,
     // RTX 30xx (Ampere, arch 0x17)
     Ga102 = 0x172,
+    Ga103 = 0x173,
     Ga104 = 0x174,
     Ga106 = 0x176,
     Ga107 = 0x177,
@@ -191,6 +191,7 @@ pub const fn chip_from_arch_impl(code: u16) -> ChipId {
         0x167 => ChipId::Tu117,
         0x168 => ChipId::Tu116,
         0x172 => ChipId::Ga102,
+        0x173 => ChipId::Ga103,
         0x174 => ChipId::Ga104,
         0x176 => ChipId::Ga106,
         0x177 => ChipId::Ga107,
@@ -217,7 +218,9 @@ pub const fn chip_series(chip: ChipId) -> GpuSeries {
         ChipId::Tu102 | ChipId::Tu104 | ChipId::Tu106 | ChipId::Tu116 | ChipId::Tu117 => {
             GpuSeries::Turing20
         }
-        ChipId::Ga102 | ChipId::Ga104 | ChipId::Ga106 | ChipId::Ga107 => GpuSeries::Ampere30,
+        ChipId::Ga102 | ChipId::Ga103 | ChipId::Ga104 | ChipId::Ga106 | ChipId::Ga107 => {
+            GpuSeries::Ampere30
+        }
         ChipId::Ad102 | ChipId::Ad103 | ChipId::Ad104 | ChipId::Ad106 | ChipId::Ad107 => {
             GpuSeries::Ada40
         }
@@ -556,17 +559,70 @@ pub struct MeasuredPfResources {
 // Early PCI candidate prefilter & silicon identity validation
 // ---------------------------------------------------------------------------
 
+/// Map an admitted NVIDIA PCI device ID to its expected silicon die ([`ChipId`]).
+///
+/// Sourced directly from the official NVIDIA Linux `570.144` supported-chips
+/// table cross-referenced with `pci.ids` (covering desktop, workstation, and
+/// mobile `GA10x` and `GB20x` GPUs that use the `ga102`/`gb202` `570.144` GSP
+/// firmware family), plus `0x2e12` (`GB20B` DGX Spark, `580.178.04`).
+///
+/// Any Turing, Ada (including `AD106M`/`AD107M` RTX 3050 A Laptop), datacenter
+/// (`GA100`/`GH100`/`GB100`), or post-`570.144` (`GB206`/`GB207`) PCI ID
+/// returns `None` and fails closed before unbinding or MMIO access.
+#[must_use]
+pub const fn pci_expected_chip(pci_device: u16) -> Option<ChipId> {
+    match pci_device {
+        // GA102 (0x172): GeForce RTX 3090 Ti / 3090 / 3080 Ti / 3080 / 3070 Ti (GA102),
+        // CMP 90HX, RTX A6000 / A5500 / A5000 / A4500, A40 / A10 / A10G / A10M
+        0x2203 | 0x2204 | 0x2206 | 0x2207 | 0x2208 | 0x220a | 0x220d | 0x2216 | 0x2230
+        | 0x2231 | 0x2232 | 0x2233 | 0x2235 | 0x2236 | 0x2237 | 0x2238 => Some(ChipId::Ga102),
+
+        // GA103 (0x173): GeForce RTX 3060 Ti (GA103), RTX 3080 Ti Laptop, RTX A5500 Laptop
+        0x2414 | 0x2420 | 0x2438 | 0x2460 => Some(ChipId::Ga103),
+
+        // GA104 (0x174): GeForce RTX 3070 Ti / 3070 / 3060 Ti / 3060 (GA104), CMP 70HX,
+        // RTX 3080 / 3070 Ti / 3070 Laptop, RTX A4000 / A4000H / A4500 Embedded,
+        // RTX A5000 / A4500 / A4000 / A3000 Laptop
+        0x2482 | 0x2484 | 0x2486 | 0x2487 | 0x2488 | 0x2489 | 0x248a | 0x249c | 0x249d
+        | 0x24a0 | 0x24b0 | 0x24b1 | 0x24b6 | 0x24b7 | 0x24b8 | 0x24b9 | 0x24ba | 0x24bb
+        | 0x24c7 | 0x24c9 | 0x24dc | 0x24dd | 0x24e0 | 0x24fa => Some(ChipId::Ga104),
+
+        // GA106 (0x176): GeForce RTX 3060 / 3050 / 3050 OEM, RTX 3060 / 3050 Ti Laptop,
+        // RTX A2000 / A2000 12GB
+        0x2503 | 0x2504 | 0x2507 | 0x2508 | 0x2520 | 0x2521 | 0x2523 | 0x2531 | 0x2544
+        | 0x2560 | 0x2563 | 0x2571 => Some(ChipId::Ga106),
+
+        // GA107 (0x177): GeForce RTX 3050 8GB / 6GB, RTX 3050 Ti / 3050 / 2050 / MX570 Laptop,
+        // RTX A2000 / A1000 / A500 / A400 (Desktop/Laptop/Embedded), A2 / A16
+        0x2582 | 0x2584 | 0x25a0 | 0x25a2 | 0x25a5 | 0x25a6 | 0x25a7 | 0x25a9 | 0x25aa
+        | 0x25ab | 0x25ac | 0x25ad | 0x25b0 | 0x25b2 | 0x25b6 | 0x25b8 | 0x25b9 | 0x25ba
+        | 0x25bb | 0x25bc | 0x25bd | 0x25e0 | 0x25e2 | 0x25e5 | 0x25ec | 0x25ed | 0x25f9
+        | 0x25fa | 0x25fb => Some(ChipId::Ga107),
+
+        // GB202 (0x1b2): GeForce RTX 5090 / 5090 D, RTX PRO 6000 Blackwell Workstation / Max-Q
+        0x2b85 | 0x2b87 | 0x2bb1 | 0x2bb4 => Some(ChipId::Gb202),
+
+        // GB203 (0x1b3): GeForce RTX 5080 / 5070 Ti, RTX 5090 / 5080 Laptop
+        0x2c02 | 0x2c05 | 0x2c18 | 0x2c19 | 0x2c58 | 0x2c59 => Some(ChipId::Gb203),
+
+        // GB205 (0x1b5): GeForce RTX 5070, RTX 5070 Ti Laptop
+        0x2f04 | 0x2f18 | 0x2f58 => Some(ChipId::Gb205),
+
+        // GB20B (0x1bb): DGX Spark GB10 (0FB unified sysmem)
+        PCI_DEVICE_GB20B => Some(ChipId::Gb20b),
+
+        _ => None,
+    }
+}
+
 /// Pure early PCI prefilter called immediately after BDF lookup and BEFORE
 /// power management, driver unbind, BAR1 resize, or MMIO mapping.
 ///
-/// Enables ONLY validated PCI IDs: `10de:2204` (GA102 RTX 3090),
-/// `10de:2b85` (GB202 RTX 5090), and `10de:2e12` (GB20B DGX Spark).
+/// Admits only NVIDIA PCI IDs in [`pci_expected_chip`] (`GA10x`, `GB20x`, and
+/// `GB20B`). All other PCI IDs fail closed with zero host side effects.
 #[must_use]
 pub const fn pci_is_supported_candidate(pci_vendor: u16, pci_device: u16) -> bool {
-    pci_vendor == PCI_VENDOR_NVIDIA
-        && (pci_device == PCI_DEVICE_GA102
-            || pci_device == PCI_DEVICE_GB202
-            || pci_device == PCI_DEVICE_GB20B)
+    pci_vendor == PCI_VENDOR_NVIDIA && pci_expected_chip(pci_device).is_some()
 }
 
 /// Inputs to silicon identity detection after BAR0 is legally mapped for read.
@@ -605,14 +661,26 @@ pub enum ChipDetectError {
     UnsupportedSilicon(ChipId),
 }
 
+const fn host_derived_guest_id(pci_device: u16, boot0_raw: u32, boot42_raw: u32) -> GuestIdentityProfile {
+    GuestIdentityProfile {
+        pci_vendor: PCI_VENDOR_NVIDIA,
+        pci_device,
+        pci_subsys_vendor: PCI_VENDOR_NVIDIA,
+        pci_subsys_device: pci_device,
+        pci_rev: PCI_REV_A1,
+        bar0_pmc_boot_0: boot0_raw,
+        bar0_pmc_boot_42: boot42_raw,
+    }
+}
+
 /// Validate PCI candidate and `BOOT_0` + `BOOT_42` silicon identity.
 ///
 /// Fails closed on:
-/// - Any PCI ID outside the enabled candidate set (`10de:2204` in PR #5)
+/// - Any PCI ID outside the enabled candidate set ([`pci_expected_chip`])
 /// - Any unread, failed, zero, all-ones, or PRI-sentinel identity register
 /// - Contradictory full 10-bit `BOOT_0` (`[28:20]` + bit 8 MSB) vs full 10-bit
 ///   `BOOT_42[29:20]` (including bit 8 of `BOOT_0` and bit 29 of `BOOT_42`)
-/// - Valid PCI ID paired with non-GA102 silicon (e.g. GB202, AD102, GA104, TU102)
+/// - Any PCI ID paired with mismatched silicon die (cross-die mismatch fails closed)
 pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectError> {
     if !pci_is_supported_candidate(input.pci_vendor, input.pci_device) {
         return Err(ChipDetectError::UnsupportedPciId);
@@ -620,23 +688,16 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
 
     let raw_boot0 = match input.boot0 {
         RegReadState::Unread => return Err(ChipDetectError::MissingIdentity),
-        RegReadState::ReadFailed => return Err(ChipDetectError::InvalidRegisterRead),
-        RegReadState::Valid(v) => {
-            if is_invalid_identity_reg(v) {
-                return Err(ChipDetectError::InvalidRegisterRead);
-            }
-            v
+        RegReadState::Valid(v) if !is_invalid_identity_reg(v) => v,
+        RegReadState::ReadFailed | RegReadState::Valid(_) => {
+            return Err(ChipDetectError::InvalidRegisterRead);
         }
     };
-
     let raw_boot42 = match input.boot42 {
         RegReadState::Unread => return Err(ChipDetectError::MissingIdentity),
-        RegReadState::ReadFailed => return Err(ChipDetectError::InvalidRegisterRead),
-        RegReadState::Valid(v) => {
-            if is_invalid_identity_reg(v) {
-                return Err(ChipDetectError::InvalidRegisterRead);
-            }
-            v
+        RegReadState::Valid(v) if !is_invalid_identity_reg(v) => v,
+        RegReadState::ReadFailed | RegReadState::Valid(_) => {
+            return Err(ChipDetectError::InvalidRegisterRead);
         }
     };
 
@@ -650,49 +711,56 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
     }
 
     let chip_id = chip_from_arch_impl(b42.arch_impl_10b);
-    let arch_impl = u32::from(b0.arch_impl_10b);
-    match (input.pci_device, chip_id) {
-        (PCI_DEVICE_GA102, ChipId::Ga102) if arch_impl == GA102_ARCH_IMPL => {
-            let profile = SupportedProfile::Ga102Rtx3090;
-            let caps = profile_caps(profile);
-            Ok(DetectedChip {
-                descriptor: GA102_DESCRIPTOR,
-                profile,
-                caps,
-                regs: GA102_REG_MAP,
-                guest_id: GA102_GUEST_IDENTITY,
-                boot0: b0,
-                boot42: b42,
-            })
-        }
-        (PCI_DEVICE_GB202, ChipId::Gb202) if arch_impl == GB202_ARCH_IMPL => {
-            let profile = SupportedProfile::Gb202Rtx5090;
-            let caps = profile_caps(profile);
-            Ok(DetectedChip {
-                descriptor: GB202_DESCRIPTOR,
-                profile,
-                caps,
-                regs: GB202_REG_MAP,
-                guest_id: GB202_GUEST_IDENTITY,
-                boot0: b0,
-                boot42: b42,
-            })
-        }
-        (PCI_DEVICE_GB20B, ChipId::Gb20b) if arch_impl == GB20B_ARCH_IMPL => {
-            let profile = SupportedProfile::Gb10DgxSpark;
-            let caps = profile_caps(profile);
-            Ok(DetectedChip {
-                descriptor: GB20B_DESCRIPTOR,
-                profile,
-                caps,
-                regs: GB20B_REG_MAP,
-                guest_id: GB20B_GUEST_IDENTITY,
-                boot0: b0,
-                boot42: b42,
-            })
-        }
-        _ => Err(ChipDetectError::UnsupportedSilicon(chip_id)),
+    let Some(expected_chip) = pci_expected_chip(input.pci_device) else {
+        return Err(ChipDetectError::UnsupportedPciId);
+    };
+    if chip_id != expected_chip {
+        return Err(ChipDetectError::UnsupportedSilicon(chip_id));
     }
+
+    let (profile, base_desc, regs, guest_id) = match chip_id {
+        ChipId::Ga102 | ChipId::Ga103 | ChipId::Ga104 | ChipId::Ga106 | ChipId::Ga107 => (
+            SupportedProfile::Ga102Rtx3090,
+            GA102_DESCRIPTOR,
+            GA102_REG_MAP,
+            if input.pci_device == PCI_DEVICE_GA102 {
+                GA102_GUEST_IDENTITY
+            } else {
+                host_derived_guest_id(input.pci_device, b0.raw, b42.raw)
+            },
+        ),
+        ChipId::Gb202 | ChipId::Gb203 | ChipId::Gb205 => (
+            SupportedProfile::Gb202Rtx5090,
+            GB202_DESCRIPTOR,
+            GB202_REG_MAP,
+            if input.pci_device == PCI_DEVICE_GB202 {
+                GB202_GUEST_IDENTITY
+            } else {
+                host_derived_guest_id(input.pci_device, b0.raw, b42.raw)
+            },
+        ),
+        ChipId::Gb20b => (
+            SupportedProfile::Gb10DgxSpark,
+            GB20B_DESCRIPTOR,
+            GB20B_REG_MAP,
+            GB20B_GUEST_IDENTITY,
+        ),
+        _ => return Err(ChipDetectError::UnsupportedSilicon(chip_id)),
+    };
+    let descriptor = ChipDescriptor {
+        chip_id,
+        guest_id: Some(guest_id),
+        ..base_desc
+    };
+    Ok(DetectedChip {
+        descriptor,
+        profile,
+        caps: profile_caps(profile),
+        regs,
+        guest_id,
+        boot0: b0,
+        boot42: b42,
+    })
 }
 
 #[cfg(test)]
@@ -1001,14 +1069,15 @@ mod tests {
             }
         }
 
-        // 1. Known unsupported PCI IDs across 20xx, 30xx sibling, 40xx, 50xx sibling, and non-NVIDIA
-        //    MUST trigger ZERO power locks, ZERO unbinds, ZERO resizes, ZERO MMIO ops, ZERO FW loads!
+        // 1. Known unsupported PCI IDs across 20xx, 40xx (including AD107M 3050 A),
+        //    datacenter GA100, post-570.144 GB206, and non-NVIDIA MUST trigger ZERO
+        //    power locks, ZERO unbinds, ZERO resizes, ZERO MMIO ops, ZERO FW loads!
         for &(ven, dev) in &[
             (0x10deu16, 0x1e04u16), // RTX 2080 Ti (TU102)
-            (0x10deu16, 0x2206u16), // RTX 3080 (GA102 different SKU)
-            (0x10deu16, 0x2484u16), // RTX 3070 (GA104)
+            (0x10deu16, 0x20b0u16), // A100 (GA100 datacenter)
             (0x10deu16, 0x2684u16), // RTX 4090 (AD102)
-            (0x10deu16, 0x2c02u16), // RTX 5080 (GB203)
+            (0x10deu16, 0x28a3u16), // RTX 3050 A Laptop (AD107M — Ada, not Ampere!)
+            (0x10deu16, 0x2d04u16), // RTX 5060 Ti (GB206 — post-570.144)
             (0x8086u16, 0x2204u16), // non-NVIDIA vendor with matching device ID
         ] {
             let mut p = FakeProbe::new(
@@ -1151,5 +1220,47 @@ mod tests {
         assert_eq!(cross_spark.resizes, 0);
         assert_eq!(cross_spark.bus_master_enables, 0);
         assert_eq!(cross_spark.fw_requests, 0);
+
+        // 7. Family-level GA10x & GB20x SKUs resolve to their family profile with
+        //    host-derived guest identity while still rejecting cross-die mismatches.
+        for &(dev, b0, b42, expect_chip, expect_profile, expect_fw_cnt) in &[
+            (0x2206u16, 0x1720_00a1u32, 0x172a_1000u32, ChipId::Ga102, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3080
+            (0x2414u16, 0x1730_00a1u32, 0x173a_1000u32, ChipId::Ga103, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3060 Ti GA103
+            (0x2484u16, 0x1740_00a1u32, 0x174a_1000u32, ChipId::Ga104, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3070
+            (0x2504u16, 0x1760_00a1u32, 0x176a_1000u32, ChipId::Ga106, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3060 LHR
+            (0x2584u16, 0x1770_00a1u32, 0x177a_1000u32, ChipId::Ga107, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3050 6GB
+            (0x25a0u16, 0x1770_00a1u32, 0x177a_1000u32, ChipId::Ga107, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3050 Ti Mobile
+            (0x2bb1u16, 0x1b20_00a1u32, 0x1b2a_1000u32, ChipId::Gb202, SupportedProfile::Gb202Rtx5090, 3u32), // RTX PRO 6000
+            (0x2c02u16, 0x1b30_00a1u32, 0x1b3a_1000u32, ChipId::Gb203, SupportedProfile::Gb202Rtx5090, 3u32), // RTX 5080
+            (0x2f04u16, 0x1b50_00a1u32, 0x1b5a_1000u32, ChipId::Gb205, SupportedProfile::Gb202Rtx5090, 3u32), // RTX 5070
+        ] {
+            let mut fp = FakeProbe::new(
+                PCI_VENDOR_NVIDIA,
+                dev,
+                RegReadState::Valid(b0),
+                RegReadState::Valid(b42),
+            );
+            let det = run_probe_admission(&mut fp).unwrap();
+            assert_eq!(det.descriptor.chip_id, expect_chip);
+            assert_eq!(det.profile, expect_profile);
+            assert_eq!(det.guest_id.pci_device, dev);
+            assert_eq!(det.guest_id.bar0_pmc_boot_0, b0);
+            assert_eq!(det.guest_id.bar0_pmc_boot_42, b42);
+            assert_eq!(fp.fw_requests, expect_fw_cnt);
+        }
+
+        // Cross-die mismatch within the same family (RTX 5080 PCI ID 0x2c02 on GB202 silicon)
+        // MUST fail closed!
+        let mut cross_5080 = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            0x2c02,
+            RegReadState::Valid(GB202_PMC_BOOT_0),
+            RegReadState::Valid(GB202_PMC_BOOT_42),
+        );
+        assert_eq!(
+            run_probe_admission(&mut cross_5080),
+            Err(ChipDetectError::UnsupportedSilicon(ChipId::Gb202))
+        );
+        assert_eq!(cross_5080.fw_requests, 0);
     }
 }

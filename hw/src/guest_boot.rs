@@ -457,6 +457,16 @@ impl GuestBar0Model {
         *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
     }
 
+    #[must_use]
+    const fn is_blackwell(&self) -> bool {
+        ((self.guest_id.bar0_pmc_boot_42 >> 24) & 0x3f) == 0x1b
+    }
+
+    #[must_use]
+    const fn is_gb20b(&self) -> bool {
+        ((self.guest_id.bar0_pmc_boot_42 >> 20) & 0x3ff) == 0x1bb
+    }
+
     /// Returns the current `PBUS_BAR0_WINDOW` (`0x1700`) value.
     #[must_use]
     pub fn bar0_window(&self) -> u32 {
@@ -544,21 +554,15 @@ impl GuestBar0Model {
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
             REG_PFB_NISO_FLUSH_SYSMEM_ADDR => Some(self.pfb_niso_flush_sysmem_lo),
             REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI => Some(self.pfb_niso_flush_sysmem_hi),
-            0x0000_05e0 if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
-                Some(0x0000_00ff)
-            }
-            0x0009_206c if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
-                Some(0x0000_0103)
-            }
-            0x0009_2070 if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
-                Some(0x0103_0000)
-            }
+            0x0000_05e0 if self.is_gb20b() => Some(0x0000_00ff),
+            0x0009_206c if self.is_gb20b() => Some(0x0000_0103),
+            0x0009_2070 if self.is_gb20b() => Some(0x0103_0000),
             REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
 
             REG_PTIMER_TIME_0 | REG_VF_TIME_0 | REG_PGC6_SCI_SEC_TIMER_TIME_0 => {
-                if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device {
+                if self.is_gb20b() {
                     // `tmrGetTimeEx_GH100` requires TIME_0 low 5 bits == 0 (`NSEC_SHIFT_MASK`).
                     Some(lo32(now_ns) & !0x1fu32)
                 } else {
@@ -621,7 +625,7 @@ impl GuestBar0Model {
             REG_GSP_MAILBOX1 => Some(self.gsp_mailbox1),
             REG_GSP_FALCON_OS => Some(self.gsp_falcon_os),
             REG_GSP_HWCFG2 | REG_SEC2_HWCFG2 => {
-                if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device {
+                if self.is_gb20b() {
                     Some(if self.state == GuestBootState::Idle {
                         0x8187_a7f7
                     } else {
@@ -631,12 +635,7 @@ impl GuestBar0Model {
                     Some(GA102_HWCFG2_SEED)
                 }
             }
-            REG_GSP_RESET_PLM
-                if self.guest_id.pci_device == GB202_GUEST_IDENTITY.pci_device
-                    || self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device =>
-            {
-                Some(FALCON_RESET_PLM_ALL_ENABLED)
-            }
+            REG_GSP_RESET_PLM if self.is_blackwell() => Some(FALCON_RESET_PLM_ALL_ENABLED),
             REG_GSP_CPUCTL | REG_GSP_CPUCTL_ALIAS => Some(self.gsp_cpuctl),
             REG_GSP_DMATRFCMD | REG_SEC2_DMATRFCMD => Some(FALCON_DMATRFCMD_IDLE),
             REG_GSP_QUEUE_HEAD0 => Some(self.gsp_queue_head0),
@@ -863,7 +862,7 @@ impl GuestBar0Model {
         if req_nvdm == NVDM_TYPE_COT {
             // NVDM_PAYLOAD_COT starts at byte 8 (emem[2]); boot_args_gpa is at +0x354 -> emem[215..216].
             let fmc_boot_params_gpa = join_u64(self.fsp_emem_tx[216], self.fsp_emem_tx[215]);
-            if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device {
+            if self.is_gb20b() {
                 // GB20B 0FB SoC has no discrete VRAM WPR2 region.
                 self.wpr2_lo = 0;
                 self.wpr2_hi = 0;
@@ -1210,6 +1209,26 @@ mod tests {
         );
         let ga102 = GuestBar0Model::new(4u64 << 30);
         assert_eq!(ga102.mmio_read32(REG_GSP_RESET_PLM, 0), 0);
+
+        // Sibling Blackwell GB203 (RTX 5080) must also receive Blackwell BAR0 semantics.
+        let rtx5080_model = GuestBar0Model::new_with_identity(
+            4u64 << 30,
+            GuestIdentityProfile {
+                pci_vendor: 0x10de,
+                pci_device: 0x2c02,
+                pci_subsys_vendor: 0x10de,
+                pci_subsys_device: 0x2c02,
+                pci_rev: 0xa1,
+                bar0_pmc_boot_0: 0x1b30_00a1,
+                bar0_pmc_boot_42: 0x1b3a_1000,
+            },
+        );
+        assert_eq!(rtx5080_model.mmio_read32(REG_PMC_BOOT_0, 0), 0x1b30_00a1);
+        assert_eq!(rtx5080_model.mmio_read32(REG_PMC_BOOT_42, 0), 0x1b3a_1000);
+        assert_eq!(
+            rtx5080_model.mmio_read32(REG_GSP_RESET_PLM, 0),
+            FALCON_RESET_PLM_ALL_ENABLED
+        );
     }
 
     #[test]

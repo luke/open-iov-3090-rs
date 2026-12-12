@@ -9,8 +9,14 @@ use core::ptr;
 use vgpu_core::arch::{SupportedProfile, profile_from_id};
 use vgpu_core::handles::{HandleMap, MapError, TokenMap};
 use vgpu_core::types::{Generation, OwnerKey, VmId};
+use vgpu_hw::chip::{
+    ChipId, GuestIdentityProfile, chip_from_arch_impl, decode_pmc_boot_0, decode_pmc_boot_42,
+    is_invalid_identity_reg,
+};
 use vgpu_hw::guest_boot::{GuestBar0Model, GuestTrapAction};
 use vgpu_hw::rpc_codec::{RpcHeader, encode_record};
+
+use crate::chip_ffi::VgpuChipInfoV1;
 
 use crate::{
     CClock, CMmio, CQueue, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_OK,
@@ -191,6 +197,93 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_profile(
     let val = VgpuGuestBar0 {
         magic: VGPU_GUEST_BAR0_MAGIC,
         model,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable aligned storage for `VgpuGuestBar0`.
+    unsafe {
+        ptr::write(storage, val);
+    }
+    VGPU_OK
+}
+
+/// Initializes a caller-allocated [`VgpuGuestBar0`] using the full validated
+/// [`VgpuChipInfoV1`] guest identity (`guest_pci_*` and `guest_bar0_pmc_boot_*`),
+/// allowing sibling `GA10x` and `GB20x` SKUs to present their real silicon identity.
+///
+/// Fails closed with `VGPU_ERR_INVAL` if pointers are null/misaligned, `profile_id`
+/// is unsupported, discrete `fb_bytes == 0`, or the supplied `BOOT_0`/`BOOT_42`
+/// codes disagree with `profile_id`.
+///
+/// # Safety
+/// `storage` must point to at least [`vgpu_guest_bar0_storage_size`] aligned writable bytes;
+/// `chip` must point to a readable aligned [`VgpuChipInfoV1`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_bar0_init_chip_v1(
+    storage: *mut VgpuGuestBar0,
+    fb_bytes: u64,
+    chip: *const VgpuChipInfoV1,
+) -> i32 {
+    if storage.is_null() || !storage.is_aligned() || chip.is_null() || !chip.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `chip` checked non-null and aligned above.
+    let info = unsafe { ptr::read(chip) };
+    let Some(profile) = profile_from_id(info.profile_id) else {
+        return VGPU_ERR_INVAL;
+    };
+    if is_invalid_identity_reg(info.guest_bar0_pmc_boot_0)
+        || is_invalid_identity_reg(info.guest_bar0_pmc_boot_42)
+    {
+        return VGPU_ERR_INVAL;
+    }
+    let b0 = decode_pmc_boot_0(info.guest_bar0_pmc_boot_0);
+    let b42 = decode_pmc_boot_42(info.guest_bar0_pmc_boot_42);
+    if b0.arch_impl_10b != b42.arch_impl_10b {
+        return VGPU_ERR_INVAL;
+    }
+    let chip_id = chip_from_arch_impl(b42.arch_impl_10b);
+    let effective_fb = match profile {
+        SupportedProfile::Ga102Rtx3090 => {
+            if fb_bytes == 0
+                || !matches!(
+                    chip_id,
+                    ChipId::Ga102
+                        | ChipId::Ga103
+                        | ChipId::Ga104
+                        | ChipId::Ga106
+                        | ChipId::Ga107
+                )
+            {
+                return VGPU_ERR_INVAL;
+            }
+            fb_bytes
+        }
+        SupportedProfile::Gb202Rtx5090 => {
+            if fb_bytes == 0 || !matches!(chip_id, ChipId::Gb202 | ChipId::Gb203 | ChipId::Gb205) {
+                return VGPU_ERR_INVAL;
+            }
+            fb_bytes
+        }
+        SupportedProfile::Gb10DgxSpark => {
+            if chip_id != ChipId::Gb20b {
+                return VGPU_ERR_INVAL;
+            }
+            0
+        }
+    };
+    let guest_id = GuestIdentityProfile {
+        pci_vendor: info.guest_pci_vendor,
+        pci_device: info.guest_pci_device,
+        pci_subsys_vendor: info.guest_pci_subsys_vendor,
+        pci_subsys_device: info.guest_pci_subsys_device,
+        pci_rev: info.guest_pci_rev,
+        bar0_pmc_boot_0: info.guest_bar0_pmc_boot_0,
+        bar0_pmc_boot_42: info.guest_bar0_pmc_boot_42,
+    };
+    let val = VgpuGuestBar0 {
+        magic: VGPU_GUEST_BAR0_MAGIC,
+        model: GuestBar0Model::new_with_identity(effective_fb, guest_id),
     };
     #[allow(unsafe_code)]
     // SAFETY: Caller guarantees writable aligned storage for `VgpuGuestBar0`.

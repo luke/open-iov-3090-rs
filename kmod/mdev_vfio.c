@@ -3177,14 +3177,27 @@ static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 	return min3(type_rem, slot_rem_vm, heap_avail);
 }
 
+static const char *vgpu_chip_die_name(u32 chip_id)
+{
+	switch (chip_id) {
+	case 0x172u: return "GA102";
+	case 0x173u: return "GA103";
+	case 0x174u: return "GA104";
+	case 0x176u: return "GA106";
+	case 0x177u: return "GA107";
+	case 0x1b2u: return "GB202";
+	case 0x1b3u: return "GB203";
+	case 0x1b5u: return "GB205";
+	case 0x1bbu: return "GB20B";
+	default: return "NVIDIA";
+	}
+}
+
 static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 {
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
-	const char *chip = (d && d->chip.profile_id == VGPU_PROFILE_GB10_DGX_SPARK)
-			   ? "GB20B"
-			   : ((d && d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
-			      ? "GB202" : "GA102");
+	const char *chip = (d && d->chip_detected) ? vgpu_chip_die_name(d->chip.chip_id) : "GA102";
 
 	return sysfs_emit(buf, "framebuffer=%lluM, max_instance=%u, chip=%s\n",
 			  td->vram_bytes >> 20, td->max_instances, chip);
@@ -3354,7 +3367,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	}
 	(void)mdev_release_init_vm(m);
 
-	rc = vgpu_guest_bar0_init_profile(m->bar0_model, m->slice.size, d->chip.profile_id);
+	rc = vgpu_guest_bar0_init_chip_v1(m->bar0_model, m->slice.size, &d->chip);
 	if (rc != VGPU_OK)
 		goto err_slice;
 
@@ -3664,32 +3677,51 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		g_mdev_types[3].mtype.pretty_name = "DGX Spark GB10 Unified vGPU 0FB (Verus-verified)";
 		g_mdev_types[3].vram_bytes = 0ULL;
 		g_mdev_types[3].max_instances = VGPU_MDEV_MAX_VMS;
-	} else if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
-		g_mdev_types[0].mtype.pretty_name = "RTX 5090 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].vram_bytes = 1ULL << 30;
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 5090 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].vram_bytes = 2ULL << 30;
-		g_mdev_types[1].max_instances = 14;
-		g_mdev_types[2].mtype.pretty_name = "RTX 5090 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].vram_bytes = 4ULL << 30;
-		g_mdev_types[2].max_instances = 7;
-		g_mdev_types[3].mtype.pretty_name = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].vram_bytes = 8ULL << 30;
-		g_mdev_types[3].max_instances = 3;
 	} else {
-		g_mdev_types[0].mtype.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[0].vram_bytes = 1ULL << 30;
-		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;
-		g_mdev_types[1].mtype.pretty_name = "RTX 3090 2GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[1].vram_bytes = 2ULL << 30;
-		g_mdev_types[1].max_instances = 10;
-		g_mdev_types[2].mtype.pretty_name = "RTX 3090 4GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[2].vram_bytes = 4ULL << 30;
-		g_mdev_types[2].max_instances = 5;
-		g_mdev_types[3].mtype.pretty_name = "RTX 3090 8GiB VRAM Slice (Verus-verified)";
-		g_mdev_types[3].vram_bytes = 8ULL << 30;
-		g_mdev_types[3].max_instances = 2;
+		static const u64 slice_sizes[4] = {
+			1ULL << 30, 2ULL << 30, 4ULL << 30, 8ULL << 30
+		};
+		static const char *const names_rtx5090[4] = {
+			"RTX 5090 1GiB VRAM Slice (Verus-verified)",
+			"RTX 5090 2GiB VRAM Slice (Verus-verified)",
+			"RTX 5090 4GiB VRAM Slice (Verus-verified)",
+			"RTX 5090 8GiB VRAM Slice (Verus-verified)",
+		};
+		static const char *const names_gb20x[4] = {
+			"NVIDIA GB20x 1GiB VRAM Slice (Verus-verified)",
+			"NVIDIA GB20x 2GiB VRAM Slice (Verus-verified)",
+			"NVIDIA GB20x 4GiB VRAM Slice (Verus-verified)",
+			"NVIDIA GB20x 8GiB VRAM Slice (Verus-verified)",
+		};
+		static const char *const names_rtx3090[4] = {
+			"RTX 3090 1GiB VRAM Slice (Verus-verified)",
+			"RTX 3090 2GiB VRAM Slice (Verus-verified)",
+			"RTX 3090 4GiB VRAM Slice (Verus-verified)",
+			"RTX 3090 8GiB VRAM Slice (Verus-verified)",
+		};
+		static const char *const names_ga10x[4] = {
+			"NVIDIA GA10x 1GiB VRAM Slice (Verus-verified)",
+			"NVIDIA GA10x 2GiB VRAM Slice (Verus-verified)",
+			"NVIDIA GA10x 4GiB VRAM Slice (Verus-verified)",
+			"NVIDIA GA10x 8GiB VRAM Slice (Verus-verified)",
+		};
+		const char *const *names;
+		u64 usable = d->usable_size;
+		int i;
+
+		if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
+			names = (d->chip.guest_pci_device == 0x2b85u) ? names_rtx5090 : names_gb20x;
+		else
+			names = (d->chip.guest_pci_device == 0x2204u) ? names_rtx3090 : names_ga10x;
+
+		for (i = 0; i < 4; i++) {
+			u64 cnt = usable / slice_sizes[i];
+
+			g_mdev_types[i].mtype.pretty_name = names[i];
+			g_mdev_types[i].vram_bytes = slice_sizes[i];
+			g_mdev_types[i].max_instances =
+				(u32)min_t(u64, VGPU_FBHEAP_MAX_SLICES, cnt);
+		}
 	}
 	mutex_lock(&g_singleton_lock);
 	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
@@ -3730,8 +3762,11 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 #ifdef VGPU_FAULT_TEST
 	vgpu_fault_test_set_reclaim_cb(mdev_test_reclaim_suppressed_quarantine, d);
 #endif
-	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (types: 1g x20, 2g x10, 4g x5, 8g x2; max %u VMs)\n",
-		pci_name(d->pdev), VGPU_MDEV_MAX_VMS);
+	pr_info("vgpu_rs: M6 VFIO-mdev parent registered on %s (chip=%s types: 1g x%u, 2g x%u, 4g x%u, 8g x%u; max %u VMs)\n",
+		pci_name(d->pdev), vgpu_chip_die_name(d->chip.chip_id),
+		g_mdev_types[0].max_instances, g_mdev_types[1].max_instances,
+		g_mdev_types[2].max_instances, g_mdev_types[3].max_instances,
+		VGPU_MDEV_MAX_VMS);
 	return 0;
 }
 

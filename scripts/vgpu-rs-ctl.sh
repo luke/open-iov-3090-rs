@@ -31,6 +31,11 @@ REQUIRED_FW_GB202=(
     "nvidia/gb202/gsp/fmc-570.144.bin"
 )
 
+REQUIRED_FW_GB20B=(
+    "nvidia/580.178.04/gsp_ga10x.bin"
+    "nvidia/580.178.04/gb20b_boot_bundle.bin"
+)
+
 info() {
     printf '[vgpu-rs-ctl] %s\n' "$*"
 }
@@ -133,37 +138,55 @@ detect_loaded_bdf() {
 
 dmesg_line_count() {
     if dmesg >/dev/null 2>&1; then
-        dmesg | wc -l | tr -d ' '
-    else
-        printf '0\n'
+        dmesg | tail -n 1 || true
     fi
 }
 
 dmesg_since_line() {
-    local start_line="$1"
+    local mark="$1"
     if dmesg >/dev/null 2>&1; then
-        dmesg | tail -n "+$((start_line + 1))"
+        if [[ -z "${mark}" ]]; then
+            dmesg
+        else
+            dmesg | awk -v m="${mark}" '{lines[NR]=$0; if ($0==m) last=NR} END {start=(last ? last+1 : (NR>80 ? NR-79 : 1)); for (i=start; i<=NR; i++) print lines[i]}'
+        fi
     fi
 }
 
 check_firmware_files() {
     local bdf="$1"
     local pci_dev="/sys/bus/pci/devices/${bdf}"
-    local vendor="" device="" chip="GA102"
+    local vendor="" device="" chip="GA10x" fw_ver="570.144"
     local fw_list=("${REQUIRED_FW_GA102[@]}")
     if [[ -r "${pci_dev}/vendor" && -r "${pci_dev}/device" ]]; then
         vendor="$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/vendor")")"
         device="$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/device")")"
     fi
-    if [[ "${vendor}" == "0x10de" && "${device}" == "0x2b85" ]]; then
-        chip="GB202"
-        fw_list=("${REQUIRED_FW_GB202[@]}")
-    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2204" ]]; then
-        chip="GA102"
-        fw_list=("${REQUIRED_FW_GA102[@]}")
-    elif [[ -n "${vendor}" && -n "${device}" ]]; then
-        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204) or GB202 (0x10de:0x2b85)."
+    if [[ -n "${vendor}" && "${vendor}" != "0x10de" ]]; then
+        die "Unsupported non-NVIDIA PCI device ${bdf} (${vendor}:${device})."
     fi
+    case "${device}" in
+        0x2e12)
+            chip="GB20B"
+            fw_ver="580.178.04"
+            fw_list=("${REQUIRED_FW_GB20B[@]}")
+            ;;
+        0x2b*|0x2c*|0x2f*)
+            chip="GB20x"
+            fw_ver="570.144"
+            fw_list=("${REQUIRED_FW_GB202[@]}")
+            ;;
+        0x22*|0x24*|0x25*|"")
+            chip="GA10x"
+            fw_ver="570.144"
+            fw_list=("${REQUIRED_FW_GA102[@]}")
+            ;;
+        *)
+            # Let the kernel's verified vgpu_chip_detect_v1 be the authoritative
+            # fail-closed gate for any other NVIDIA device ID.
+            return 0
+            ;;
+    esac
 
     local missing=()
     local fw
@@ -173,7 +196,7 @@ check_firmware_files() {
         fi
     done
     if [[ "${#missing[@]}" -gt 0 ]]; then
-        die "Missing ${chip} 570.144 GSP firmware file(s): ${missing[*]}"
+        die "Missing ${chip} ${fw_ver} GSP firmware file(s): ${missing[*]}"
     fi
 }
 

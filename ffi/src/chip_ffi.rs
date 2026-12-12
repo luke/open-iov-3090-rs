@@ -111,6 +111,8 @@ pub struct VgpuChipInfoV1 {
     pub guest_pci_rev: u8,
     pub memory_model: u8,
     pub pad0: [u8; 2],
+    pub guest_bar0_pmc_boot_0: u32,
+    pub guest_bar0_pmc_boot_42: u32,
 }
 
 /// Fixed-width NUL-terminated firmware filenames resolved from a validated
@@ -264,6 +266,8 @@ pub unsafe extern "C" fn vgpu_chip_detect_v1(
         guest_pci_rev: det.guest_id.pci_rev,
         memory_model: det.caps.memory_model as u8,
         pad0: [0u8; 2],
+        guest_bar0_pmc_boot_0: det.guest_id.bar0_pmc_boot_0,
+        guest_bar0_pmc_boot_42: det.guest_id.bar0_pmc_boot_42,
     };
     // SAFETY: `out_info` validated non-null and aligned above.
     unsafe { ptr::write(out_info, info) };

@@ -20,6 +20,8 @@ Built as part of the **[User & Agents](https://userandagents.org)** community â€
 | **GeForce RTX 5090** (GB202, 32 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`[8..248 MiB)` mmap/slot) | `570.144`: CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6 | `572.83` WDDM: `nvidia-smi` + D3D/compute | Verified (Linux + Windows dual-OS) |
 | **DGX Spark** (GB10 / GB20B, `0FB`, `aarch64`) | `580.178.04` | Unified `0FB` sysmem (`virtio-iommu-pci` + SMMUv3) | `580.178.04`: CUDA `sm_121`, Vulkan `1.4.312`, OpenGL `4.6.0` | Blocked on ABI mismatch (see below) | Verified (9 concurrent ARM64 VMs) |
 
+> **Full GPU Compatibility Matrix:** See [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the complete list of **verified GPUs** and all **98 admitted / experimental `GA10x` (RTX 30xx / A-series) and `GB20x` (RTX 50xx / PRO 6000) desktop, workstation, and mobile PCI IDs** supported by the `570.144` firmware family.
+
 ---
 
 ## Live 4-VM Heterogeneous Trust Reel (Single RTX 3090, `pci-4g` Ã— 4)
@@ -124,7 +126,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 - No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).
 - On discrete GPUs (GA102/GB202), VRAM is split into fixed slices, not shared dynamically. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
 - The host cannot use the card while this module owns it.
-- Other GPU models and generations are not supported.
+- Other GPU generations (Turing, Ada Lovelace, Hopper/datacenter, and post-`570.144` `GB206`/`GB207`) fail closed; sibling `GA10x`/`GB20x` SKUs beyond the 3 verified GPUs are experimental (see [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md)).
 
 **Help wanted:** if you try this on your own hardware, please open an issue with the result, whether it worked or not.
 
@@ -155,7 +157,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 - **`ffi/` (`vgpu-ffi`) + `staticlib/`:** Minimal Kani-verified `unsafe` C ABI (`include/vgpu_rs.h`), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`88` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
 - **`kmod/` (`vgpu_rs.ko`):** Thin Linux VFIO-mdev C shim (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`) with `Kbuild` and `kmod/dkms.conf` for automatic Proxmox/Ubuntu kernel-upgrade rebuilds.
 
-See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.
+See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the full verified & experimental GPU list, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.
 
 ---
 

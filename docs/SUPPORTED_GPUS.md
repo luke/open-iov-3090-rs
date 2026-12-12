@@ -1,0 +1,219 @@
+# Supported & Potentially Supported GPUs
+
+`open-iov-rs` admits NVIDIA GPUs strictly by matching **both** the PCI Vendor/Device ID and the live hardware silicon identity registers (`NV_PMC_BOOT_0` and `NV_PMC_BOOT_42`), failing closed before unbinding drivers, resizing BARs, or loading firmware on any mismatch or unsupported architecture.
+
+Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** level (`nvidia/ga102/gsp/*-570.144.bin` across all Ampere `GA10x` dies; `nvidia/gb202/gsp/*-570.144.bin` across Blackwell `GB202`/`GB203`/`GB205`), `open-iov-rs` admits the full official NVIDIA `570.144` `GA10x` and `GB20x` families (98 discrete PCI IDs) plus the DGX Spark `GB20B` SoC (`0x2e12`).
+
+> [!IMPORTANT]
+> Only the **3 Verified GPUs** below have been tested end-to-end on physical hardware by the maintainers. All other admitted cards are **Experimental / Untested** — they share the same silicon architecture, GSP firmware, and GMMU format, and are admitted so the community can test them without waiting for per-SKU patches. **Please open a GitHub issue or PR with your test results (whether it worked or not!) so we can update this table.**
+
+---
+
+## Status Legend
+
+| Status | Meaning |
+| :--- | :--- |
+| **Verified** | Tested end-to-end on real hardware: host GSP-RM boot, VFIO-mdev slice creation, Linux/Windows guest driver init, CUDA/Vulkan/OpenGL workloads, and clean teardown (`WPR2_HI=0x00000000`). |
+| **Experimental (Untested)** | Admitted in `hw/src/chip.rs` (`pci_expected_chip`) with family firmware (`570.144`), host-derived guest PCI/BAR0 identity, and dynamic mdev VRAM sizing — awaiting real-hardware community verification. |
+| **Not Supported (Fail-Closed)** | Intentionally rejected before driver unbind or MMIO access (different architecture, different GMMU/boot protocol, or firmware newer than `570.144`). |
+
+---
+
+## 1. Verified on Real Hardware
+
+| GPU | PCI ID | Silicon Die (`BOOT_42`) | VRAM / Memory Model | Firmware | Linux Guest | Windows Guest | Multi-VM Tested |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **GeForce RTX 3090** | `10de:2204` | `GA102` (`0x172`) | 24 GiB Discrete (`pci-1g/2g/4g/8g`, 8 GiB ReBAR EPT BAR1) | `ga102` `570.144` | `570.144` (CUDA `sm_86`, Vulkan 1.4, OpenGL 4.6, NVENC 13.0) | `572.83` WDDM (D3D11 + CUDA) | Up to 16 VMs, dual-OS |
+| **GeForce RTX 5090** | `10de:2b85` | `GB202` (`0x1b2`) | 32 GiB Discrete (`pci-1g/2g/4g/8g`, 8 GiB ReBAR EPT BAR1) | `gb202` `570.144` | `570.144` (CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6) | `572.83` WDDM (`nvidia-smi` + D3D/CUDA) | Linux + Windows dual-OS |
+| **NVIDIA DGX Spark (GB10)** | `10de:2e12` | `GB20B` (`0x1bb`) | Unified `0FB` Sysmem (`aarch64`, SMMUv3 + `virtio-iommu-pci`) | `gb20b` `580.178.04` | `580.178.04` (CUDA `sm_121`, Vulkan `1.4.312`, OpenGL 4.6) | Blocked on R580/R616+ ABI mismatch | 9 concurrent ARM64 VMs |
+
+---
+
+## 2. Admitted / Experimental — Ampere `GA10x` Family (`570.144`)
+
+All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware set (`gsp`, `bootloader`, `booter_load`, `booter_unload`), Booter-Load HS boot, and 5-level GMMU v2. Mdev slice counts (`pci-1g` / `pci-2g` / `pci-4g` / `pci-8g`) are computed dynamically from the card's usable VRAM (for example, a 4 GiB card exposes `pci-1g` ×3 and `pci-2g` ×1; a 12 GiB card exposes up to `pci-8g` ×1).
+
+> [!NOTE]
+> **Laptop / Mobile GPUs (`3D controller [0302]`):** Mobile `GA10xM` / `GB20xM` GPUs are admitted below, but laptops frequently involve ACPI Optimus power management (`D3cold`), muxless PCIe topologies, or non-standard VBIOS/FWSEC behavior. If you test on a laptop, please report your `lspci -nn`, `uname -r`, and `dmesg | grep vgpu_rs`.
+
+### `GA102` (`0x172`) — 16 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2204` | GeForce RTX 3090 | Desktop | **Verified** |
+| `10de:2203` | GeForce RTX 3090 Ti | Desktop | Experimental (Untested) |
+| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | Experimental (Untested) |
+| `10de:2207` | GeForce RTX 3070 Ti (GA102) | Desktop | Experimental (Untested) |
+| `10de:2208` | GeForce RTX 3080 Ti | Desktop | Experimental (Untested) |
+| `10de:220a` | GeForce RTX 3080 (12 GB) | Desktop | Experimental (Untested) |
+| `10de:220d` | CMP 90HX | Mining / Compute | Experimental (Untested) |
+| `10de:2216` | GeForce RTX 3080 LHR | Desktop | Experimental (Untested) |
+| `10de:2230` | RTX A6000 (48 GB) | Workstation | Experimental (Untested) |
+| `10de:2231` | RTX A5000 (24 GB) | Workstation | Experimental (Untested) |
+| `10de:2232` | RTX A4500 (20 GB) | Workstation | Experimental (Untested) |
+| `10de:2233` | RTX A5500 (24 GB) | Workstation | Experimental (Untested) |
+| `10de:2235` | NVIDIA A40 (48 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:2236` | NVIDIA A10 (24 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:2237` | NVIDIA A10G (24 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:2238` | NVIDIA A10M | Server / Data Center | Experimental (Untested) |
+
+### `GA103` (`0x173`) — 4 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2414` | GeForce RTX 3060 Ti (GA103) | Desktop | Experimental (Untested) |
+| `10de:2420` | GeForce RTX 3080 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2438` | RTX A5500 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:2460` | GeForce RTX 3080 Ti Laptop GPU | Mobile | Experimental (Untested) |
+
+### `GA104` (`0x174`) — 24 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2482` | GeForce RTX 3070 Ti | Desktop | Experimental (Untested) |
+| `10de:2484` | GeForce RTX 3070 | Desktop | Experimental (Untested) |
+| `10de:2486` | GeForce RTX 3060 Ti | Desktop | Experimental (Untested) |
+| `10de:2487` | GeForce RTX 3060 (GA104) | Desktop | Experimental (Untested) |
+| `10de:2488` | GeForce RTX 3070 LHR | Desktop | Experimental (Untested) |
+| `10de:2489` | GeForce RTX 3060 Ti LHR | Desktop | Experimental (Untested) |
+| `10de:248a` | CMP 70HX | Mining / Compute | Experimental (Untested) |
+| `10de:249c` | GeForce RTX 3080 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:249d` | GeForce RTX 3070 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:24a0` | GeForce RTX 3070 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:24b0` | RTX A4000 (16 GB) | Workstation | Experimental (Untested) |
+| `10de:24b1` | RTX A4000H | Workstation | Experimental (Untested) |
+| `10de:24b6` | RTX A5000 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:24b7` | RTX A4000 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:24b8` | RTX A3000 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:24b9` | RTX A3000 12GB Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:24ba` | RTX A4500 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:24bb` | RTX A3000 12GB Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:24c7` | GeForce RTX 3060 (8 GB) | Desktop | Experimental (Untested) |
+| `10de:24c9` | GeForce RTX 3060 Ti GDDR6X | Desktop | Experimental (Untested) |
+| `10de:24dc` | GeForce RTX 3080 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:24dd` | GeForce RTX 3070 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:24e0` | GeForce RTX 3070 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:24fa` | RTX A4500 Embedded GPU | Embedded | Experimental (Untested) |
+
+### `GA106` (`0x176`) — 12 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2503` | GeForce RTX 3060 (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2504` | GeForce RTX 3060 LHR (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2507` | GeForce RTX 3050 (8 GB) | Desktop | Experimental (Untested) |
+| `10de:2508` | GeForce RTX 3050 OEM | Desktop | Experimental (Untested) |
+| `10de:2520` | GeForce RTX 3060 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2521` | GeForce RTX 3060 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2523` | GeForce RTX 3050 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2531` | RTX A2000 (6 GB) | Workstation | Experimental (Untested) |
+| `10de:2544` | GeForce RTX 3060 | Desktop | Experimental (Untested) |
+| `10de:2560` | GeForce RTX 3060 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2563` | GeForce RTX 3050 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2571` | RTX A2000 12GB | Workstation | Experimental (Untested) |
+
+### `GA107` (`0x177`) — 29 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2582` | GeForce RTX 3050 (8 GB) | Desktop | Experimental (Untested) |
+| `10de:2584` | GeForce RTX 3050 (6 GB) | Desktop | Experimental (Untested) |
+| `10de:25a0` | GeForce RTX 3050 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25a2` | GeForce RTX 3050 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25a5` | GeForce RTX 3050 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25a6` | GeForce MX570 | Mobile | Experimental (Untested) |
+| `10de:25a7` | GeForce RTX 2050 / MX570 | Mobile | Experimental (Untested) |
+| `10de:25a9` | GeForce RTX 2050 | Mobile | Experimental (Untested) |
+| `10de:25aa` | GeForce MX570 A | Mobile | Experimental (Untested) |
+| `10de:25ab` | GeForce RTX 3050 4GB Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25ac` | GeForce RTX 3050 6GB Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25ad` | GeForce RTX 2050 | Mobile | Experimental (Untested) |
+| `10de:25b0` | RTX A1000 (8 GB) | Workstation | Experimental (Untested) |
+| `10de:25b2` | RTX A400 (4 GB) | Workstation | Experimental (Untested) |
+| `10de:25b6` | NVIDIA A2 / A16 | Server / Data Center | Experimental (Untested) |
+| `10de:25b8` | RTX A2000 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:25b9` | RTX A1000 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:25ba` | RTX A2000 8GB Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:25bb` | RTX A500 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:25bc` | RTX A1000 6GB Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:25bd` | RTX A500 Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:25e0` | GeForce RTX 3050 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25e2` | GeForce RTX 3050 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25e5` | GeForce RTX 3050 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25ec` | GeForce RTX 3050 6GB Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:25ed` | GeForce RTX 2050 | Mobile | Experimental (Untested) |
+| `10de:25f9` | RTX A1000 Embedded GPU | Embedded | Experimental (Untested) |
+| `10de:25fa` | RTX A2000 Embedded GPU | Embedded | Experimental (Untested) |
+| `10de:25fb` | RTX A500 Embedded GPU | Embedded | Experimental (Untested) |
+
+---
+
+## 3. Admitted / Experimental — Blackwell `GB20x` Family (`570.144`)
+
+All discrete Blackwell `GB20x` cards below use the `nvidia/gb202/gsp/*-570.144.bin` firmware set (`gsp`, `bootloader`, `fmc`), FSP Chain-of-Trust boot, and 6-level GMMU v3.
+
+### `GB202` (`0x1b2`) — 4 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2b85` | GeForce RTX 5090 (32 GB) | Desktop | **Verified** |
+| `10de:2b87` | GeForce RTX 5090 D (32 GB) | Desktop | Experimental (Untested) |
+| `10de:2bb1` | RTX PRO 6000 Blackwell Workstation Edition (96 GB) | Workstation | Experimental (Untested) |
+| `10de:2bb4` | RTX PRO 6000 Blackwell Max-Q Workstation Edition (96 GB) | Workstation | Experimental (Untested) |
+
+### `GB203` (`0x1b3`) — 6 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2c02` | GeForce RTX 5080 (16 GB) | Desktop | Experimental (Untested) |
+| `10de:2c05` | GeForce RTX 5070 Ti (16 GB) | Desktop | Experimental (Untested) |
+| `10de:2c18` | GeForce RTX 5090 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2c19` | GeForce RTX 5080 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2c58` | GeForce RTX 5090 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2c59` | GeForce RTX 5080 Laptop GPU | Mobile | Experimental (Untested) |
+
+### `GB205` (`0x1b5`) — 3 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2f04` | GeForce RTX 5070 (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2f18` | GeForce RTX 5070 Ti Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2f58` | GeForce RTX 5070 Ti Laptop GPU | Mobile | Experimental (Untested) |
+
+---
+
+## 4. Not Currently Supported (Fail-Closed)
+
+The following GPU families are **intentionally rejected** at PCI probe time (`-EOPNOTSUPP`) before driver unbind, BAR resize, or MMIO writes:
+
+| Family / Generation | Example Cards | Reason |
+| :--- | :--- | :--- |
+| **Turing (`TU10x` / `TU11x`)** | RTX 2080 Ti, RTX 2080, RTX 2070, RTX 2060, GTX 16xx | Different boot/GSP sequence (`tu102` firmware). See the original [arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov) PoC for TU104. |
+| **Ada Lovelace (`AD10x`)** | RTX 4090, RTX 4080, RTX 4070, RTX 4060, RTX 3050 **A** Laptop (`AD106M`/`AD107M`) | Requires Ada `ad102` GSP booter/signature path and Ada-specific bring-up validation. |
+| **Blackwell `GB206` / `GB207`** | RTX 5060 Ti, RTX 5060, RTX 5050 | Not supported by NVIDIA `570.144` GSP firmware (requires newer R575+ firmware ABI). |
+| **Data Center Compute (`GA100`, `GH100`, `GB100`/`GB102`)** | A100, H100, H200, B200 | Different hardware architecture / MIG / Hopper-Blackwell datacenter boot path. |
+
+---
+
+## 5. How to Test Your GPU & Submit a Report
+
+1. Confirm host prerequisites: Linux kernel `>= 6.13` and `570.144` GSP firmware installed under `/lib/firmware/nvidia/ga102/gsp/` (for `GA10x`) or `/lib/firmware/nvidia/gb202/gsp/` (for `GB20x`).
+2. Check your card's PCI ID and firmware:
+   ```bash
+   lspci -nn | grep -i nvidia
+   uname -r
+   ls -la /lib/firmware/nvidia/{ga102,gb202}/gsp/*570.144*
+   ```
+3. Build, load, create a slice, test a guest (`570.144` Linux or `572.83` Windows), and unload cleanly using [`scripts/vgpu-rs-ctl.sh`](../scripts/vgpu-rs-ctl.sh):
+   ```bash
+   ./scripts/vgpu-rs-ctl.sh build
+   sudo ./scripts/vgpu-rs-ctl.sh load <BDF>
+   sudo ./scripts/vgpu-rs-ctl.sh create <BDF> 2g
+   sudo ./scripts/vgpu-rs-ctl.sh status <BDF>
+   sudo ./scripts/vgpu-rs-ctl.sh unload <BDF> --force
+   ```
+4. Open an issue or PR updating this table with:
+   - Exact card model & `lspci -nn` line
+   - Host kernel (`uname -r`) and whether ReBAR was active
+   - `dmesg | grep vgpu_rs` output (boot, mdev creation, guest run, and teardown)
+   - Guest OS + NVIDIA driver version tested (`nvidia-smi`, CUDA/Vulkan/OpenGL results)

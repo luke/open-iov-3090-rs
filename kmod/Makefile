@@ -41,7 +41,8 @@ SYMS := \
 	vgpu_rm_probe_static_info vgpu_rm_alloc_host_client \
 	vgpu_rm_get_fb_regions vgpu_rm_free_object \
 	vgpu_guest_bar0_storage_size \
-	vgpu_guest_bar0_init_profile vgpu_guest_bar0_mark_gb202_halted \
+	vgpu_guest_bar0_init_profile vgpu_guest_bar0_init_chip_v1 \
+	vgpu_guest_bar0_mark_gb202_halted \
 	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
 	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
 	vgpu_guest_bar0_raise_nonstall \

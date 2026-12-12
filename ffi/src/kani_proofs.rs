@@ -11,12 +11,16 @@
 #![allow(unsafe_code)]
 #![allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 
+use core::ffi::c_void;
+use core::mem::{MaybeUninit, size_of};
 use core::ptr;
 
 use super::ce_ffi::{
-    VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeShadowReservationC, VgpuCeShadowRetireC,
-    VgpuCeShadowStatsC, vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_size_v1,
-    vgpu_ce_precopy_monotonic_valid_v1, vgpu_ce_shadow_abort_unpublished_v1,
+    VgpuCeBatchSummaryC, VgpuCeChanRegsC, VgpuCeScanOpsC, VgpuCeShadowReservationC,
+    VgpuCeShadowRetireC, VgpuCeShadowStatsC, vgpu_ce_batch_carry_skip_v1,
+    vgpu_ce_batch_finish_v1, vgpu_ce_batch_init_v1, vgpu_ce_batch_set_profile_v1,
+    vgpu_ce_batch_size_v1, vgpu_ce_batch_try_skip_dw_v1, vgpu_ce_precopy_monotonic_valid_v1,
+    vgpu_ce_scan_pb_v1, vgpu_ce_shadow_abort_unpublished_v1,
     vgpu_ce_shadow_build_comp_pb_slot_v1, vgpu_ce_shadow_build_restore_pb_v1,
     vgpu_ce_shadow_init_v1, vgpu_ce_shadow_publish_v1, vgpu_ce_shadow_rebuild_gpe_slot_v1,
     vgpu_ce_shadow_reserve_v1, vgpu_ce_shadow_reset_isolated_v1, vgpu_ce_shadow_retire_v1,
@@ -31,21 +35,51 @@ use super::chip_ffi::{
     VGPU_REG_STATE_VALID, VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1, vgpu_chip_detect_v1,
     vgpu_chip_fw_paths_v1, vgpu_pci_candidate_v1,
 };
-use super::mmu_ffi::vgpu_gmmu_decode_pde_v1;
+use super::heap_ffi::{
+    VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle, vgpu_fbheap_alloc_slice,
+    vgpu_fbheap_avail_slices_v1, vgpu_fbheap_build, vgpu_fbheap_in_slice, vgpu_fbheap_init,
+    vgpu_fbheap_note_rm_alloc, vgpu_fbheap_release_slice, vgpu_fbheap_scrub_begin,
+    vgpu_fbheap_scrub_done, vgpu_fbheap_scrub_submit, vgpu_fbheap_storage_size,
+};
+use super::mdev_ffi::{
+    VgpuHandleMap, vgpu_handlemap_init, vgpu_handlemap_insert, vgpu_handlemap_lookup,
+    vgpu_handlemap_purge_owner, vgpu_handlemap_remove, vgpu_handlemap_storage_size,
+    vgpu_tokenmap_purge_owner, vgpu_tokenmap_storage_size,
+};
+use super::mmu_ffi::{
+    VGPU_WALK_ROOT_CHAN_PDB, VGPU_WALK_ROOT_SINGLE_PD3E, VGPU_WALK_ROOT_SINGLE_PD4E,
+    VgpuBar1MirrorOpsC, VgpuBar1MirrorStatsC, VgpuBar1Scratch, VgpuVasMirrorOpsC,
+    VgpuVasMirrorResultC, VgpuVasPtInfoC, VgpuVasScratch, VgpuWalkResultC,
+    vgpu_bar1_mirror_pd0_v1, vgpu_bar1_mirror_pd0_v3_ept, vgpu_bar1_scratch_size,
+    vgpu_gmmu_decode_pde_v1, vgpu_gmmu_decode_pde_v3, vgpu_gmmu_encode_vram_pde_big_v3,
+    vgpu_gmmu_encode_vram_pde4k_v3, vgpu_gmmu_walk_v1, vgpu_gmmu_walk_v3,
+    vgpu_vas_mirror_node_level_v1, vgpu_vas_mirror_node_level_v3, vgpu_vas_mirror_pd3_v1,
+    vgpu_vas_mirror_pd4_v3, vgpu_vas_scratch_size,
+};
+use super::rpc_ffi::{
+    VgpuChanAllocCommitC, VgpuPromoteEntryMetaC, VgpuRpcMedOpsC, VgpuRpcVmCfgC,
+    VgpuVasReserveLevelC, vgpu_mdev_handle_rpc_v2, vgpu_profile_alloc_kind_v1,
+    vgpu_profile_is_tracked_alloc_v1, vgpu_rpc_guest_work_token_v1,
+};
 use super::tcb_ffi::{
-    VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_FENCE_UNKNOWN,
-    VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_INVALIDATE, VGPU_REL_OP_CONFIRM_PREEMPT,
-    VGPU_REL_OP_CONFIRM_SCRUB, VGPU_REL_OP_CONFIRM_VAS_FREED, VGPU_REL_OP_MARK_LEAVES_CLEARED,
-    VGPU_REL_OP_MARK_SYS_UNPINNED, VgpuBar1LayoutC, VgpuBar1SlotC,
-    VgpuBar1SyncState, VgpuChanSubmitState, VgpuDoorbellTicket, VgpuFenceQueue, VgpuPendingFenceC,
-    VgpuReleaseFsm, vgpu_bar1_layout_v1, vgpu_bar1_slot_v1, vgpu_bar1_sync_begin,
-    vgpu_bar1_sync_finish, vgpu_bar1_sync_init, vgpu_bar1_sync_needs,
-    vgpu_chan_submit_begin_prepare, vgpu_chan_submit_commit_doorbell,
-    vgpu_chan_submit_note_flushed, vgpu_chan_submit_publish_active, vgpu_fence_eval_progress,
-    vgpu_fence_queue_get, vgpu_fence_queue_init, vgpu_fence_queue_push,
-    vgpu_policy_foreign_root_v1, vgpu_profile_engine_runlist_v1, vgpu_release_init,
-    vgpu_release_init_zero_fb, vgpu_release_is_quarantined, vgpu_release_is_reusable,
-    vgpu_release_step,
+    VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_CHAN_LC_ACTIVE, VGPU_CHAN_LC_INACTIVE,
+    VGPU_CHAN_LC_QUARANTINED, VGPU_FENCE_UNKNOWN, VGPU_REL_OP_CLOSE_ADMISSION,
+    VGPU_REL_OP_CONFIRM_INVALIDATE, VGPU_REL_OP_CONFIRM_PREEMPT, VGPU_REL_OP_CONFIRM_SCRUB,
+    VGPU_REL_OP_CONFIRM_VAS_FREED, VGPU_REL_OP_MARK_LEAVES_CLEARED,
+    VGPU_REL_OP_MARK_SYS_UNPINNED, VgpuBar1LayoutC, VgpuBar1SlotC, VgpuBar1SyncState,
+    VgpuChanSubmitState, VgpuDoorbellTicket, VgpuFenceQueue, VgpuPendingFenceC, VgpuReleaseFsm,
+    vgpu_bar1_layout_v1, vgpu_bar1_slot_v1, vgpu_bar1_sync_begin, vgpu_bar1_sync_finish,
+    vgpu_bar1_sync_init, vgpu_bar1_sync_mark_dirty, vgpu_bar1_sync_mark_revoked,
+    vgpu_bar1_sync_needs, vgpu_chan_submit_begin_prepare, vgpu_chan_submit_commit_doorbell,
+    vgpu_chan_submit_deactivate, vgpu_chan_submit_note_flushed, vgpu_chan_submit_publish_active,
+    vgpu_chan_submit_quarantine, vgpu_fence_eval_progress, vgpu_fence_queue_capacity,
+    vgpu_fence_queue_get, vgpu_fence_queue_has_free_slot, vgpu_fence_queue_has_pending,
+    vgpu_fence_queue_init, vgpu_fence_queue_push, vgpu_fence_queue_reset,
+    vgpu_fence_queue_retire, vgpu_fence_queue_storage_size, vgpu_fence_queue_take_overflow,
+    vgpu_policy_foreign_root_v1, vgpu_profile_engine_runlist_v1,
+    vgpu_release_can_restart_same_owner, vgpu_release_init, vgpu_release_init_zero_fb,
+    vgpu_release_is_quarantined, vgpu_release_is_reusable, vgpu_release_state, vgpu_release_step,
+    vgpu_release_storage_size,
 };
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
@@ -1595,5 +1629,1069 @@ fn prove_chip_fw_paths_v1() {
             assert_eq!(paths.has_booter_unload, 0);
             assert_eq!(paths.gsp[0], 0);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #44: Full TCB_SYMS + FbHeap + HandleMap Kani FFI Boundary Proofs
+// ---------------------------------------------------------------------------
+
+#[kani::proof]
+fn prove_tcb_release_chan_fence_bar1_complete() {
+    // 1. Release FSM storage size, numeric state codes, and same-owner restart boundary.
+    assert_eq!(vgpu_release_storage_size(), size_of::<VgpuReleaseFsm>());
+    unsafe {
+        assert_eq!(vgpu_release_state(ptr::null()), 8); // fail-closed Quarantined
+        assert_eq!(vgpu_release_can_restart_same_owner(ptr::null()), 0);
+        let mut rel_storage = MaybeUninit::<VgpuReleaseFsm>::uninit();
+        let rp = rel_storage.as_mut_ptr();
+        assert_eq!(vgpu_release_init(rp, 1, 1, 2 * WIN_2M, 4 * WIN_2M), VGPU_OK);
+        assert_eq!(vgpu_release_state(rp), 0);
+        assert_eq!(vgpu_release_can_restart_same_owner(rp), 0);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CLOSE_ADMISSION, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_PREEMPT, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_MARK_LEAVES_CLEARED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_INVALIDATE, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_VAS_FREED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_can_restart_same_owner(rp), 0);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_MARK_SYS_UNPINNED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_state(rp), 6); // SysUnpinned
+        assert_eq!(vgpu_release_can_restart_same_owner(rp), 1);
+        assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_SCRUB, 1), VGPU_OK);
+        assert_eq!(vgpu_release_state(rp), 7); // Scrubbed
+        assert_eq!(vgpu_release_can_restart_same_owner(rp), 0);
+    }
+
+    // 2. Channel deactivate & terminal quarantine.
+    let mut cst = VgpuChanSubmitState {
+        lifecycle: VGPU_CHAN_LC_INACTIVE,
+        reserved: 0,
+        incarnation: 0,
+        mirror_epoch: 0,
+        last_committed_seq: 0,
+    };
+    unsafe {
+        assert_eq!(vgpu_chan_submit_deactivate(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_chan_submit_quarantine(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_chan_submit_begin_prepare(&mut cst, 1), VGPU_OK);
+        assert_eq!(vgpu_chan_submit_publish_active(&mut cst, 1, 1, 1), VGPU_OK);
+        assert_eq!(cst.lifecycle, VGPU_CHAN_LC_ACTIVE);
+        assert_eq!(vgpu_chan_submit_deactivate(&mut cst), VGPU_OK);
+        assert_eq!(cst.lifecycle, VGPU_CHAN_LC_INACTIVE);
+        assert_eq!(vgpu_chan_submit_quarantine(&mut cst), VGPU_OK);
+        assert_eq!(cst.lifecycle, VGPU_CHAN_LC_QUARANTINED);
+        // Deactivate and begin_prepare cannot escape quarantine.
+        assert_eq!(vgpu_chan_submit_deactivate(&mut cst), VGPU_OK);
+        assert_eq!(cst.lifecycle, VGPU_CHAN_LC_QUARANTINED);
+        assert_eq!(vgpu_chan_submit_begin_prepare(&mut cst, 2), VGPU_ERR_INVAL);
+    }
+
+    // 3. FenceQueue storage/capacity/retire/reset/has_pending/has_free_slot/take_overflow.
+    assert_eq!(vgpu_fence_queue_storage_size(), size_of::<VgpuFenceQueue>());
+    assert_eq!(vgpu_fence_queue_capacity(), 16);
+    unsafe {
+        // Null fails closed: pending=1, free_slot=0, overflow=1.
+        assert_eq!(vgpu_fence_queue_has_pending(ptr::null()), 1);
+        assert_eq!(vgpu_fence_queue_has_free_slot(ptr::null()), 0);
+        assert_eq!(vgpu_fence_queue_take_overflow(ptr::null_mut(), 1), 1);
+        assert_eq!(vgpu_fence_queue_retire(ptr::null_mut(), 0), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_fence_queue_reset(ptr::null_mut()), VGPU_ERR_INVAL);
+
+        let mut fq_storage = MaybeUninit::<VgpuFenceQueue>::uninit();
+        let qp = fq_storage.as_mut_ptr();
+        assert_eq!(vgpu_fence_queue_init(qp), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_has_pending(qp), 0);
+        assert_eq!(vgpu_fence_queue_has_free_slot(qp), 1);
+        assert_eq!(vgpu_fence_queue_take_overflow(qp, 0), 0);
+
+        let f = VgpuPendingFenceC {
+            active: 1,
+            chan_idx: 0,
+            chan_incarnation: 1,
+            uaddr: 0x1000,
+            userd_is_sys: 1,
+            gp_entries: 64,
+            put_target: 4,
+            sem_valid: 0,
+            sem_pa: 0,
+            sem_is_sys: 0,
+            sem_val: 0,
+            dirty_full: 0,
+            dirty_cnt: 0,
+            dirty_pages: [0; 8],
+            age: 0,
+            reserved: 0,
+        };
+        let mut slot = 99u32;
+        assert_eq!(vgpu_fence_queue_push(qp, &f, &mut slot), VGPU_OK);
+        assert_eq!(slot, 0);
+        assert_eq!(vgpu_fence_queue_has_pending(qp), 1);
+        assert_eq!(vgpu_fence_queue_retire(qp, 16), VGPU_ERR_INVAL); // OOB slot
+        assert_eq!(vgpu_fence_queue_retire(qp, slot), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_has_pending(qp), 0);
+        assert_eq!(vgpu_fence_queue_push(qp, &f, &mut slot), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_reset(qp), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_has_pending(qp), 0);
+    }
+
+    // 4. BAR1 sync mark_dirty & mark_revoked (clean vs failed flush quarantine).
+    let mut b1 = VgpuBar1SyncState {
+        dirty_gen: 0,
+        synced_gen: 0,
+        synced: 0,
+        quarantined: 0,
+    };
+    unsafe {
+        assert_eq!(vgpu_bar1_sync_mark_dirty(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_bar1_sync_mark_revoked(ptr::null_mut(), 1), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_bar1_sync_init(&mut b1), VGPU_OK);
+        let mut g = 0u64;
+        assert_eq!(vgpu_bar1_sync_begin(&b1, &mut g), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_finish(&mut b1, g, 1, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&b1), 0);
+        assert_eq!(vgpu_bar1_sync_mark_dirty(&mut b1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&b1), 1);
+        assert_eq!(vgpu_bar1_sync_begin(&b1, &mut g), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_finish(&mut b1, g, 1, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_mark_revoked(&mut b1, 1), VGPU_OK);
+        assert_eq!(b1.synced, 0);
+        assert_eq!(b1.quarantined, 0);
+        assert_eq!(vgpu_bar1_sync_mark_revoked(&mut b1, 0), VGPU_ERR_QUARANTINE);
+        assert_eq!(b1.quarantined, 1);
+        assert_eq!(vgpu_bar1_sync_needs(&b1), 0);
+    }
+}
+
+#[kani::proof]
+fn prove_rpc_profile_helpers_and_work_token() {
+    let flags: u32 = kani::any();
+    let host_tok: u32 = kani::any();
+    let gtok = vgpu_rpc_guest_work_token_v1(flags, host_tok);
+    // Work token is deterministic and preserves low 16 bits of host token when flags==0 or matches spec.
+    assert_eq!(gtok, vgpu_core::rpc_med::compute_guest_work_token(flags, host_tok));
+
+    let pid: u32 = kani::any();
+    let hcls: u32 = kani::any();
+    let tracked = vgpu_profile_is_tracked_alloc_v1(pid, hcls);
+    let kind = vgpu_profile_alloc_kind_v1(pid, hcls);
+    assert!(tracked <= 1);
+    assert!(kind <= 6);
+    // Unknown profile MUST fail closed on both exports.
+    if pid == VGPU_CHIP_PROFILE_NONE || pid > 5 {
+        assert_eq!(tracked, 0);
+        assert_eq!(kind, 0);
+    }
+    // Tracked alloc iff kind is Root(5) or Channel(6).
+    assert_eq!(tracked == 1, kind == 5 || kind == 6);
+}
+
+struct KaniRpcMock {
+    reply_cnt: u32,
+    last_rpc_res: u32,
+    host_raw_cnt: u32,
+}
+
+unsafe extern "C" fn kani_rpc_post_reply(
+    ctx: *mut c_void,
+    _fn_num: u32,
+    rpc_res: u32,
+    _rpc_seq: u32,
+    _payload: *const u8,
+    _len: usize,
+) {
+    let m = unsafe { &mut *ctx.cast::<KaniRpcMock>() };
+    m.reply_cnt = m.reply_cnt.wrapping_add(1);
+    m.last_rpc_res = rpc_res;
+}
+
+unsafe extern "C" fn kani_rpc_host_raw(
+    ctx: *mut c_void,
+    _fn_num: u32,
+    _tx: *const u8,
+    _tx_len: usize,
+    _rsp: *mut u8,
+    _rsp_cap: usize,
+    _out_res: *mut u32,
+    _out_len: *mut usize,
+) -> i32 {
+    let m = unsafe { &mut *ctx.cast::<KaniRpcMock>() };
+    m.host_raw_cnt = m.host_raw_cnt.wrapping_add(1);
+    -1
+}
+
+unsafe extern "C" fn kani_rpc_static_snap(
+    _ctx: *mut c_void,
+    _rsp: *mut u8,
+    _rsp_cap: usize,
+    _out_len: *mut usize,
+) -> i32 {
+    -1
+}
+
+unsafe extern "C" fn kani_rpc_remap(_ctx: *mut c_void, h: u32) -> u32 {
+    h
+}
+unsafe extern "C" fn kani_rpc_is_internal(_ctx: *mut c_void, _h: u32) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_pin_gpa(_ctx: *mut c_void, _gpa: u64, _out: *mut u64) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_rpc_pin_contig(
+    _ctx: *mut c_void,
+    _gpa: u64,
+    _sz: u64,
+    _out: *mut u64,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_rpc_snap_insts(_ctx: *mut c_void, _out: *mut u64, _cap: u32) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_update_bar(_ctx: *mut c_void, _t: u32, _e: u64, _s: u64) {}
+unsafe extern "C" fn kani_rpc_simple_bool(_ctx: *mut c_void) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_simple_void(_ctx: *mut c_void) {}
+unsafe extern "C" fn kani_rpc_alloc_root_commit(
+    _ctx: *mut c_void,
+    _g: u32,
+    _h: u32,
+    _c: u32,
+) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_alloc_chan_commit(_ctx: *mut c_void, _i: *const VgpuChanAllocCommitC) {
+}
+unsafe extern "C" fn kani_rpc_quad(_ctx: *mut c_void, _a: u32, _b: u32, _c: u32, _d: u32) {}
+unsafe extern "C" fn kani_rpc_eng_pre(
+    _ctx: *mut c_void,
+    _a: u32,
+    _b: u32,
+    _c: u32,
+    _d: u32,
+) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_sgl_acq(_ctx: *mut c_void, _cmd: u32) -> u32 {
+    2
+}
+unsafe extern "C" fn kani_rpc_sgl_fin(_ctx: *mut c_void, _cmd: u32, _ok: u32, _st: u32) {}
+unsafe extern "C" fn kani_rpc_vas_copy(
+    _ctx: *mut c_void,
+    _va: u64,
+    _lvls: *mut VgpuVasReserveLevelC,
+    _cnt: u32,
+) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_golden_try(
+    _ctx: *mut c_void,
+    _ho: u32,
+    _e: *const VgpuPromoteEntryMetaC,
+    _cnt: u32,
+) -> u32 {
+    2
+}
+unsafe extern "C" fn kani_rpc_golden_rec(
+    _ctx: *mut c_void,
+    _bid: u16,
+    _is_sys: u32,
+    _gpa: u64,
+    _hdma: u64,
+    _sz: u64,
+    _out_pa: *mut u64,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_rpc_golden_abort(_ctx: *mut c_void, _fv: u32) {}
+unsafe extern "C" fn kani_rpc_sync_vas(_ctx: *mut c_void, _dirty: u32) {}
+unsafe extern "C" fn kani_rpc_bind_tok(
+    _ctx: *mut c_void,
+    _hc: u32,
+    _ho: u32,
+    _ht: u32,
+    _out_gt: *mut u32,
+) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_pair_bool(_ctx: *mut c_void, _a: u32, _b: u32) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_rpc_pair_void(_ctx: *mut c_void, _a: u32, _b: u32) {}
+unsafe extern "C" fn kani_rpc_set_pd_prep(
+    _ctx: *mut c_void,
+    _hc: u32,
+    _hvas: u32,
+    _gpa: u64,
+    _sys: u32,
+    _out_slot: *mut i32,
+    _out_dma: *mut u64,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_rpc_set_pd_commit(
+    _ctx: *mut c_void,
+    _slot: i32,
+    _hc: u32,
+    _hd: u32,
+    _hvas: u32,
+    _gpa: u64,
+    _sys: u32,
+    _dma: u64,
+) {
+}
+
+#[kani::proof]
+fn prove_mdev_handle_rpc_v2_abi_and_fail_closed() {
+    let mut mock = KaniRpcMock {
+        reply_cnt: 0,
+        last_rpc_res: 0,
+        host_raw_cnt: 0,
+    };
+    let mut ops = VgpuRpcMedOpsC {
+        ctx: (&raw mut mock).cast::<c_void>(),
+        post_reply: Some(kani_rpc_post_reply),
+        host_raw_rpc: Some(kani_rpc_host_raw),
+        copy_static_info_snapshot: Some(kani_rpc_static_snap),
+        remap_handle_in: Some(kani_rpc_remap),
+        is_internal_handle: Some(kani_rpc_is_internal),
+        pin_gpa: Some(kani_rpc_pin_gpa),
+        pin_contig_or_dma: Some(kani_rpc_pin_contig),
+        snapshot_insts: Some(kani_rpc_snap_insts),
+        on_update_bar_pde: Some(kani_rpc_update_bar),
+        on_unload_guest: Some(kani_rpc_simple_bool),
+        alloc_root_has_slot: Some(kani_rpc_simple_bool),
+        alloc_root_commit: Some(kani_rpc_alloc_root_commit),
+        alloc_chan_has_slot: Some(kani_rpc_simple_bool),
+        alloc_chan_commit: Some(kani_rpc_alloc_chan_commit),
+        alloc_tsg_commit: Some(kani_rpc_quad),
+        alloc_engine_pre: Some(kani_rpc_eng_pre),
+        alloc_engine_post: Some(kani_rpc_quad),
+        ctrl_singleton_acquire: Some(kani_rpc_sgl_acq),
+        ctrl_singleton_finish: Some(kani_rpc_sgl_fin),
+        ctrl_vas_copy_reserved_pdes: Some(kani_rpc_vas_copy),
+        ctrl_golden_promote_try: Some(kani_rpc_golden_try),
+        ctrl_golden_promote_record: Some(kani_rpc_golden_rec),
+        ctrl_golden_promote_abort: Some(kani_rpc_golden_abort),
+        ctrl_sync_vas: Some(kani_rpc_sync_vas),
+        ctrl_query_unbound_tokens: Some(kani_rpc_simple_void),
+        ctrl_bind_work_token: Some(kani_rpc_bind_tok),
+        free_check_emul_golden: Some(kani_rpc_pair_bool),
+        free_commit: Some(kani_rpc_quad),
+        set_pd_prepare_and_mirror: Some(kani_rpc_set_pd_prep),
+        set_pd_commit: Some(kani_rpc_set_pd_commit),
+        unset_pd_commit: Some(kani_rpc_pair_void),
+        alloc_chan_prep_shadow: None,
+        alloc_chan_abort_shadow: None,
+        is_shadowed_chan: None,
+        lookup_tsg_eng_type: None,
+        alloc_tsg_has_slot: None,
+        alloc_host_inst: None,
+    };
+    let mut cfg = VgpuRpcVmCfgC {
+        vm_id: 1,
+        handle_prefix: 0xc1a1_0000,
+        slice_base: 4 * WIN_2M,
+        slice_size: 8 * WIN_2M,
+        guest_bar1_bytes: 256 << 20,
+        rusd_dma: 0,
+        has_rusd: 0,
+        profile_id: VGPU_CHIP_PROFILE_GA102_RTX3090,
+    };
+    let mut insts = [0u64; 256];
+    let req = [0u8; 32];
+    let mut tx = [0u8; 64];
+    let mut rsp = [0u8; 64];
+
+    unsafe {
+        // Wrong inst_cap, null pointers, missing callback, unknown profile all fail closed.
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 128, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                ptr::null(), &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                ptr::null(), 4, tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        ops.post_reply = None;
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_INVAL
+        );
+        ops.post_reply = Some(kani_rpc_post_reply);
+
+        cfg.profile_id = VGPU_CHIP_PROFILE_NONE;
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 1,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_ERR_DENIED
+        );
+        assert_eq!(mock.host_raw_cnt, 0);
+
+        // Denied/unknown RPC function on valid profile returns error reply without hitting host GSP.
+        cfg.profile_id = VGPU_CHIP_PROFILE_GA102_RTX3090;
+        assert_eq!(
+            vgpu_mdev_handle_rpc_v2(
+                &cfg, &ops, None, insts.as_mut_ptr(), 256, 999, 7,
+                req.as_ptr(), req.len(), tx.as_mut_ptr(), tx.len(), rsp.as_mut_ptr(), rsp.len()
+            ),
+            VGPU_OK
+        );
+        assert_eq!(mock.host_raw_cnt, 0);
+        assert_eq!(mock.reply_cnt, 1);
+        assert_ne!(mock.last_rpc_res, 0);
+    }
+}
+
+unsafe extern "C" fn kani_ce_pin_gpa(_ctx: *mut c_void, _gpa: u64, _out: *mut u64) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_ce_wait_acq(_ctx: *mut c_void, _sva: u64, _want: u32) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_ce_walk_va(
+    _ctx: *mut c_void,
+    _va: u64,
+    _out_pa: *mut u64,
+    _out_sys: *mut u32,
+) -> i32 {
+    -2
+}
+unsafe extern "C" fn kani_ce_test_bloom(_ctx: *mut c_void, _gpa: u64) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_ce_vram_zero(_ctx: *mut c_void, _hpa: u64, _len: usize) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_ce_stage_sys(_ctx: *mut c_void, _src: u64, _hpa: u64, _len: usize) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_ce_stage_va(_ctx: *mut c_void, _va: u64, _hpa: u64, _len: usize) -> u32 {
+    0
+}
+unsafe extern "C" fn kani_ce_stage_fill(
+    _ctx: *mut c_void,
+    _kind: u8,
+    _ca: u32,
+    _cb: u32,
+    _hpa: u64,
+    _len: usize,
+) -> u32 {
+    0
+}
+
+#[kani::proof]
+fn prove_ce_batch_profile_and_carry_skip() {
+    let mut storage = [0u64; 1024];
+    assert!(vgpu_ce_batch_size_v1() <= storage.len() * 8);
+    let mut regs = unsafe { MaybeUninit::<VgpuCeChanRegsC>::zeroed().assume_init() };
+    let carry: u32 = kani::any();
+    let dw_req: u32 = kani::any();
+    regs.carry_non_ce_skip = carry;
+
+    let st_ptr = storage.as_mut_ptr().cast::<c_void>();
+    unsafe {
+        assert_eq!(
+            vgpu_ce_batch_set_profile_v1(ptr::null_mut(), VGPU_CHIP_PROFILE_GA102_RTX3090),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(vgpu_ce_batch_carry_skip_v1(ptr::null()), 0);
+        assert_eq!(vgpu_ce_batch_try_skip_dw_v1(ptr::null_mut(), 4), 0);
+
+        assert_eq!(
+            vgpu_ce_batch_init_v1(st_ptr, &regs, 1, 0, 2 * WIN_2M, 4 * WIN_2M, ptr::null(), 0),
+            VGPU_OK
+        );
+        // Unknown profile denied; valid profile accepted.
+        let pid: u32 = kani::any();
+        let prc = vgpu_ce_batch_set_profile_v1(st_ptr, pid);
+        if (1..=5).contains(&pid) {
+            assert_eq!(prc, VGPU_OK);
+        } else {
+            assert_eq!(prc, VGPU_ERR_DENIED);
+        }
+
+        // carry_skip / try_skip_dw exact arithmetic.
+        assert_eq!(vgpu_ce_batch_carry_skip_v1(st_ptr), carry);
+        let skipped = vgpu_ce_batch_try_skip_dw_v1(st_ptr, dw_req);
+        if carry >= dw_req {
+            assert_eq!(skipped, 1);
+            assert_eq!(vgpu_ce_batch_carry_skip_v1(st_ptr), carry - dw_req);
+        } else {
+            assert_eq!(skipped, 0);
+            assert_eq!(vgpu_ce_batch_carry_skip_v1(st_ptr), carry);
+        }
+    }
+}
+
+#[kani::proof]
+fn prove_ce_scan_pb_v1_abi_and_skip() {
+    let mut storage = [0u64; 1024];
+    let mut regs = unsafe { MaybeUninit::<VgpuCeChanRegsC>::zeroed().assume_init() };
+    regs.carry_non_ce_skip = 1;
+    let st_ptr = storage.as_mut_ptr().cast::<c_void>();
+    let mut ops = VgpuCeScanOpsC {
+        ctx: ptr::null_mut(),
+        pin_gpa: Some(kani_ce_pin_gpa),
+        wait_acquire_sem: Some(kani_ce_wait_acq),
+        walk_chan_va: Some(kani_ce_walk_va),
+        test_bloom: Some(kani_ce_test_bloom),
+        is_host_vram_zero: Some(kani_ce_vram_zero),
+        stage_precopy_sys: Some(kani_ce_stage_sys),
+        stage_precopy_va: Some(kani_ce_stage_va),
+        stage_precopy_fill: Some(kani_ce_stage_fill),
+    };
+    let mut dirty: u32 = 99;
+
+    unsafe {
+        assert_eq!(
+            vgpu_ce_batch_init_v1(st_ptr, &regs, 1, 0, 2 * WIN_2M, 4 * WIN_2M, ptr::null(), 0),
+            VGPU_OK
+        );
+        // Null storage / null pb with dw > 0 / missing callback / null out_dirty all fail closed.
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(ptr::null_mut(), &ops, ptr::null_mut(), 0, &mut dirty),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(st_ptr, &ops, ptr::null_mut(), 1, &mut dirty),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(st_ptr, &ops, ptr::null_mut(), 0, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        ops.pin_gpa = None;
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(st_ptr, &ops, ptr::null_mut(), 0, &mut dirty),
+            VGPU_ERR_INVAL
+        );
+        ops.pin_gpa = Some(kani_ce_pin_gpa);
+
+        // Zero-length PB succeeds cleanly without marking dirty.
+        assert_eq!(
+            vgpu_ce_scan_pb_v1(st_ptr, &ops, ptr::null_mut(), 0, &mut dirty),
+            VGPU_OK
+        );
+        assert_eq!(dirty, 0);
+    }
+}
+
+#[kani::proof]
+fn prove_gmmu_v3_pde_encode_decode_and_node_levels() {
+    assert_eq!(vgpu_bar1_scratch_size(), size_of::<VgpuBar1Scratch>());
+    assert_eq!(vgpu_vas_scratch_size(), size_of::<VgpuVasScratch>());
+
+    // Decode V3 PDE null & alignment guarantees.
+    let entry: u64 = kani::any();
+    unsafe {
+        assert_eq!(vgpu_gmmu_decode_pde_v3(entry, 0, ptr::null_mut()), 0);
+        let mut pa = 0u64;
+        let tag = vgpu_gmmu_decode_pde_v3(entry, 0, &mut pa);
+        if tag == 2 || tag == 3 {
+            assert_eq!(pa & 0xfff, 0);
+        }
+        let btag = vgpu_gmmu_decode_pde_v3(entry, 1, &mut pa);
+        if btag == 2 || btag == 3 {
+            assert_eq!(pa & 0xff, 0);
+        }
+    }
+
+    // Encode V3 VRAM PDE 4K & BIG roundtrip and fail-closed on misaligned/OOB PA.
+    let vpa: u64 = kani::any();
+    let e4 = vgpu_gmmu_encode_vram_pde4k_v3(vpa);
+    if e4 != 0 {
+        let mut dec_pa = 0u64;
+        let tag = unsafe { vgpu_gmmu_decode_pde_v3(e4, 0, &mut dec_pa) };
+        assert_eq!(tag, 2);
+        assert_eq!(dec_pa, vpa);
+        assert_eq!(vpa & 0xfff, 0);
+    }
+    let eb = vgpu_gmmu_encode_vram_pde_big_v3(vpa);
+    if eb != 0 {
+        let mut dec_pa = 0u64;
+        let tag = unsafe { vgpu_gmmu_decode_pde_v3(eb, 1, &mut dec_pa) };
+        assert_eq!(tag, 2);
+        assert_eq!(dec_pa, vpa);
+        assert_eq!(vpa & 0xff, 0);
+    }
+
+    // Node level canonicalizer tags stay bounded for both V1 and V3.
+    let va: u64 = kani::any();
+    let lvl: u8 = kani::any();
+    let l1 = vgpu_vas_mirror_node_level_v1(va, lvl);
+    let l3 = vgpu_vas_mirror_node_level_v3(va, lvl);
+    assert!(l1 == lvl || l1 == (lvl | 0x80));
+    assert!(l3 == lvl || l3 == (lvl | 0x80));
+}
+
+unsafe extern "C" fn kani_read_guest_fail(
+    _ctx: *mut c_void,
+    _pa: u64,
+    _is_sys: u32,
+    _dst: *mut u8,
+    _len: usize,
+) -> i32 {
+    -1
+}
+
+#[kani::proof]
+fn prove_gmmu_walk_v1_and_v3_abi() {
+    let mut res = VgpuWalkResultC {
+        found: 9,
+        is_sys: 9,
+        all_pt_vid: 9,
+        vid_pt_cnt: 9,
+        is_msg_kind: 9,
+        pad_msg: 0,
+        pa_pg: 9,
+        vid_pt_pages: [0; 8],
+    };
+    let va: u64 = kani::any();
+    unsafe {
+        // Null out_res, missing callback, invalid root_kind refused cleanly.
+        assert_eq!(
+            vgpu_gmmu_walk_v1(
+                VGPU_WALK_ROOT_SINGLE_PD3E, 0, 0, va, 0, ptr::null_mut(),
+                Some(kani_read_guest_fail), ptr::null_mut()
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_gmmu_walk_v1(
+                VGPU_WALK_ROOT_SINGLE_PD3E, 0, 0, va, 0, ptr::null_mut(), None, &mut res
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_gmmu_walk_v1(
+                VGPU_WALK_ROOT_SINGLE_PD4E, 0, 0, va, 0, ptr::null_mut(),
+                Some(kani_read_guest_fail), &mut res
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_gmmu_walk_v1(
+                VGPU_WALK_ROOT_SINGLE_PD3E, 0, 0, va, 0, ptr::null_mut(),
+                Some(kani_read_guest_fail), &mut res
+            ),
+            VGPU_OK
+        );
+        assert_eq!(res.found, 0);
+
+        assert_eq!(
+            vgpu_gmmu_walk_v3(
+                VGPU_WALK_ROOT_SINGLE_PD4E, 0, 0, va, 0, ptr::null_mut(),
+                Some(kani_read_guest_fail), ptr::null_mut()
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_gmmu_walk_v3(
+                VGPU_WALK_ROOT_SINGLE_PD3E, 0, 0, va, 0, ptr::null_mut(),
+                Some(kani_read_guest_fail), &mut res
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_gmmu_walk_v3(
+                VGPU_WALK_ROOT_CHAN_PDB, 0x1000, 0, va, 0, ptr::null_mut(),
+                Some(kani_read_guest_fail), &mut res
+            ),
+            VGPU_OK
+        );
+        assert_eq!(res.found, 0);
+    }
+}
+
+unsafe extern "C" fn kani_bar1_write_vram(
+    _ctx: *mut c_void,
+    _vram_pa: u64,
+    _src: *const u8,
+    _len: usize,
+) -> i32 {
+    0
+}
+unsafe extern "C" fn kani_bar1_note(_ctx: *mut c_void, _addr: u64) {}
+
+unsafe extern "C" fn kani_vas_acquire(
+    _ctx: *mut c_void,
+    _guest_pa: u64,
+    _is_sys: u32,
+    _level: u8,
+    _parent_hdl: u64,
+    out_info: *mut VgpuVasPtInfoC,
+) -> i32 {
+    unsafe {
+        ptr::write(
+            out_info,
+            VgpuVasPtInfoC {
+                hdl: 1,
+                host_dma: 0x2000_0000,
+                dirty: 1,
+                child_dirty: 0,
+                has_sys_desc: 0,
+                gcopy_valid: 0,
+                hash_valid: 0,
+                reserved_slot: -1,
+                last_hash: 0,
+            },
+        );
+    }
+    0
+}
+unsafe extern "C" fn kani_vas_read_guest(
+    _ctx: *mut c_void,
+    _hdl: u64,
+    _dst: *mut u64,
+    _cnt: usize,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_vas_read_host(_ctx: *mut c_void, _hdl: u64, _idx: usize) -> u64 {
+    0
+}
+unsafe extern "C" fn kani_vas_write_host(_ctx: *mut c_void, _hdl: u64, _idx: usize, _val: u64) {}
+unsafe extern "C" fn kani_vas_finish(
+    _ctx: *mut c_void,
+    _hdl: u64,
+    _parent: u64,
+    _is_sys: u32,
+    _has_sys: u32,
+    _set_h: u32,
+    _new_h: u64,
+    _h_valid: u32,
+    _clr_cd: u32,
+    _bar: u32,
+) {
+}
+unsafe extern "C" fn kani_vas_pin_gpa(
+    _ctx: *mut c_void,
+    _gpa: u64,
+    _out_dma: *mut u64,
+    _out_2m: *mut u32,
+) -> i32 {
+    -1
+}
+unsafe extern "C" fn kani_vas_resched(_ctx: *mut c_void) {}
+
+#[kani::proof]
+fn prove_bar1_and_vas_mirror_v1_v3_abi() {
+    let mut b_ops = VgpuBar1MirrorOpsC {
+        ctx: ptr::null_mut(),
+        read_guest: Some(kani_read_guest_fail),
+        write_vram: Some(kani_bar1_write_vram),
+        note_pt_bloom: Some(kani_bar1_note),
+        note_mapped_4k: Some(kani_bar1_note),
+        note_mapped_2m: Some(kani_bar1_note),
+    };
+    let g_pd0 = [0u64; 2];
+    let mut pd0_cache = [0u64; 2];
+    let mut pt_hash = [0u64; 2];
+    let mut b_stats = VgpuBar1MirrorStatsC {
+        changed: 9,
+        has_mapped_vram: 9,
+        vid_cnt: 9,
+        sys_cnt: 9,
+    };
+    let mut b_scr = unsafe { MaybeUninit::<VgpuBar1Scratch>::zeroed().assume_init() };
+
+    unsafe {
+        // Null / OOB pd0_slots / OOB inst_cnt / invalid ept range / missing callback rejected.
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v1(
+                ptr::null(), 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v1(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 257, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v1(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 1, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_ERR_INVAL
+        );
+        // Empty 1-slot BAR1 PD0 mirror succeeds cleanly with zero mappings.
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v1(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_OK
+        );
+        assert_eq!(b_stats.vid_cnt, 0);
+        assert_eq!(b_stats.sys_cnt, 0);
+
+        // V3 EPT: ept_slot_lo > ept_slot_hi and pd0_slots > 128 rejected.
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v3_ept(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 1, 2, 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v3_ept(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 129, 0, 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_ERR_INVAL
+        );
+        b_ops.write_vram = None;
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v3_ept(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 1, 0, 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_ERR_INVAL
+        );
+        b_ops.write_vram = Some(kani_bar1_write_vram);
+        assert_eq!(
+            vgpu_bar1_mirror_pd0_v3_ept(
+                &b_ops, 4 * WIN_2M, 8 * WIN_2M, g_pd0.as_ptr(), 1, 0, 1, 0x10000, 0x20000, 0x100,
+                ptr::null(), 0, pd0_cache.as_mut_ptr(), pt_hash.as_mut_ptr(), &mut b_scr, &mut b_stats
+            ),
+            VGPU_OK
+        );
+        assert_eq!(b_stats.vid_cnt, 0);
+        assert_eq!(b_stats.sys_cnt, 0);
+    }
+
+    // VAS V1 PD3 and V3 PD4 mirror ABI & empty-root behavior.
+    let v_ops = VgpuVasMirrorOpsC {
+        ctx: ptr::null_mut(),
+        pt_acquire: Some(kani_vas_acquire),
+        pt_read_guest: Some(kani_vas_read_guest),
+        pt_read_host: Some(kani_vas_read_host),
+        pt_write_host: Some(kani_vas_write_host),
+        pt_finish: Some(kani_vas_finish),
+        pin_gpa: Some(kani_vas_pin_gpa),
+        cond_resched: Some(kani_vas_resched),
+    };
+    let g_pd3 = [0u64; 4];
+    let g_pd4 = [0u64; 2];
+    let mut v_scr = unsafe { MaybeUninit::<VgpuVasScratch>::zeroed().assume_init() };
+    let mut v_res = VgpuVasMirrorResultC {
+        ok: 9,
+        vid_cnt: 9,
+        sys_cnt: 9,
+        reserved: 0,
+        pd3_dma: 0,
+    };
+
+    unsafe {
+        assert_eq!(
+            vgpu_vas_mirror_pd3_v1(
+                ptr::null(), 4 * WIN_2M, 8 * WIN_2M, 0x1000, 0, g_pd3.as_ptr(),
+                ptr::null(), 0, &mut v_scr, &mut v_res
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_vas_mirror_pd3_v1(
+                &v_ops, 4 * WIN_2M, 8 * WIN_2M, 0x1000, 0, g_pd3.as_ptr(),
+                ptr::null(), 257, &mut v_scr, &mut v_res
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_vas_mirror_pd3_v1(
+                &v_ops, 4 * WIN_2M, 8 * WIN_2M, 0x1000, 0, g_pd3.as_ptr(),
+                ptr::null(), 0, &mut v_scr, &mut v_res
+            ),
+            VGPU_OK
+        );
+        assert_eq!(v_res.ok, 1);
+        assert_eq!(v_res.vid_cnt, 0);
+        assert_eq!(v_res.sys_cnt, 0);
+
+        assert_eq!(
+            vgpu_vas_mirror_pd4_v3(
+                ptr::null(), 4 * WIN_2M, 8 * WIN_2M, 0x1000, 0, g_pd4.as_ptr(),
+                ptr::null(), 0, &mut v_scr, &mut v_res
+            ),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_vas_mirror_pd4_v3(
+                &v_ops, 4 * WIN_2M, 8 * WIN_2M, 0x1000, 0, g_pd4.as_ptr(),
+                ptr::null(), 0, &mut v_scr, &mut v_res
+            ),
+            VGPU_OK
+        );
+        assert_eq!(v_res.ok, 1);
+        assert_eq!(v_res.vid_cnt, 0);
+        assert_eq!(v_res.sys_cnt, 0);
+    }
+}
+
+#[kani::proof]
+fn prove_handlemap_abi_and_purge_isolation() {
+    assert_eq!(vgpu_handlemap_storage_size(), size_of::<VgpuHandleMap>());
+
+    let mut hm = VgpuHandleMap::uninit_for_kani();
+    let gh: u32 = kani::any();
+    let hh1: u32 = kani::any();
+    let hh2: u32 = kani::any();
+    let cls: u32 = kani::any();
+    let mut out_h = 0u32;
+    let mut out_c = 0u32;
+
+    unsafe {
+        // Null and uninitialized refused cleanly.
+        assert_eq!(vgpu_handlemap_init(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_handlemap_insert(&mut hm, 1, 1, gh, hh1, cls), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_handlemap_purge_owner(ptr::null_mut(), 1, 1), 0);
+
+        assert_eq!(vgpu_handlemap_init(&mut hm), VGPU_OK);
+        // vm_id == 0 rejected.
+        assert_eq!(vgpu_handlemap_insert(&mut hm, 0, 1, gh, hh1, cls), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_handlemap_insert(&mut hm, 1, 1, gh, hh1, cls), VGPU_OK);
+        assert_eq!(vgpu_handlemap_insert(&mut hm, 2, 1, gh, hh2, cls), VGPU_OK);
+        assert_eq!(vgpu_handlemap_lookup(&hm, 1, 1, gh, &mut out_h, &mut out_c), VGPU_OK);
+        assert_eq!(out_h, hh1);
+        assert_eq!(out_c, cls);
+        // Purging owner (1,1) removes VM 1 without touching VM 2.
+        assert_eq!(vgpu_handlemap_purge_owner(&mut hm, 1, 1), 1);
+        assert_eq!(vgpu_handlemap_lookup(&hm, 1, 1, gh, &mut out_h, &mut out_c), VGPU_ERR_NOT_FOUND);
+        assert_eq!(vgpu_handlemap_remove(&mut hm, 2, 1, gh, &mut out_h), VGPU_OK);
+        assert_eq!(out_h, hh2);
+    }
+}
+
+#[kani::proof]
+fn prove_tokenmap_storage_and_purge_isolation() {
+    assert_eq!(vgpu_tokenmap_storage_size(), size_of::<VgpuTokenMap>());
+
+    let mut tm = VgpuTokenMap::uninit_for_kani();
+    let gt: u32 = kani::any();
+    let ht1: u32 = kani::any();
+    let ht2: u32 = kani::any();
+    let mut out_h = 0u32;
+
+    unsafe {
+        assert_eq!(vgpu_tokenmap_purge_owner(ptr::null_mut(), 1, 1), 0);
+        assert_eq!(vgpu_tokenmap_init(&mut tm), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_insert(&mut tm, 1, 1, gt, ht1), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_insert(&mut tm, 2, 1, gt, ht2), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_purge_owner(&mut tm, 1, 1), 1);
+        assert_eq!(vgpu_tokenmap_lookup(&tm, 1, 1, gt, &mut out_h), VGPU_ERR_NOT_FOUND);
+        assert_eq!(vgpu_tokenmap_lookup(&tm, 2, 1, gt, &mut out_h), VGPU_OK);
+        assert_eq!(out_h, ht2);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn prove_fbheap_ffi_init_build_and_avail() {
+    assert_eq!(vgpu_fbheap_storage_size(), size_of::<VgpuFbHeap>());
+    unsafe {
+        assert_eq!(vgpu_fbheap_init(ptr::null_mut()), VGPU_ERR_INVAL);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(ptr::null(), 2 * BLOCK_SIZE), 0);
+        let mut h = VgpuFbHeap::uninit_for_kani();
+        assert_eq!(vgpu_fbheap_avail_slices_v1(&h, 2 * BLOCK_SIZE), 0);
+        let hp = &raw mut h;
+        assert_eq!(vgpu_fbheap_init(hp), VGPU_OK);
+        assert_eq!(vgpu_fbheap_note_rm_alloc(hp, 2 * BLOCK_SIZE, BLOCK_SIZE), VGPU_OK);
+        assert_eq!(vgpu_fbheap_build(hp, 8 * BLOCK_SIZE, 0, 8 * BLOCK_SIZE), VGPU_OK);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 2 * BLOCK_SIZE), 0);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 0), 0);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 4096), 0);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn prove_fbheap_ffi_scrub_and_avail() {
+    unsafe {
+        let mut h = VgpuFbHeap::built_for_kani();
+        let hp = &raw mut h;
+
+        // Scrub blocks [3..7) (4 blocks = 8 MiB) -> 2 x 4 MiB slices available.
+        let mut ticket = VgpuScrubTicket {
+            slot: 0,
+            first_block: 0,
+            block_count: 0,
+            reserved: 0,
+            ticket: 0,
+            epoch: 0,
+        };
+        let mut fence = 0u64;
+        assert_eq!(vgpu_fbheap_scrub_begin(hp, 3, 4, &mut ticket), VGPU_OK);
+        assert_eq!(vgpu_fbheap_scrub_submit(hp, &ticket, &mut fence), VGPU_OK);
+        assert_eq!(vgpu_fbheap_scrub_done(hp, &ticket, fence, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 2 * BLOCK_SIZE), 2);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 4 * BLOCK_SIZE), 1);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn prove_fbheap_ffi_alloc_and_in_slice() {
+    unsafe {
+        assert_eq!(vgpu_fbheap_in_slice(ptr::null(), ptr::null(), 0, 4096), 0);
+        let mut h = VgpuFbHeap::clean_for_kani();
+        let hp = &raw mut h;
+
+        let mut sh = VgpuSliceHandle {
+            slot: 0,
+            vm_id: 0,
+            generation: 0,
+            epoch: 0,
+            base: 0,
+            size: 0,
+        };
+        assert_eq!(vgpu_fbheap_alloc_slice(hp, 1, 1, 2 * BLOCK_SIZE, &mut sh), VGPU_OK);
+        assert_eq!(sh.base, 3 * BLOCK_SIZE);
+        assert_eq!(sh.size, 2 * BLOCK_SIZE);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 2 * BLOCK_SIZE), 1);
+
+        let addr: u64 = kani::any();
+        let len: u64 = kani::any();
+        let inside = vgpu_fbheap_in_slice(hp, &sh, addr, len);
+        let expected = addr >= sh.base
+            && (addr - sh.base) <= sh.size
+            && len <= sh.size - (addr - sh.base);
+        assert_eq!(inside == 1, expected);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn prove_fbheap_ffi_release_slice() {
+    unsafe {
+        let (mut h, sh) = VgpuFbHeap::assigned_for_kani();
+        let hp = &raw mut h;
+        assert_eq!(vgpu_fbheap_in_slice(hp, &sh, sh.base, sh.size), 1);
+        assert_eq!(vgpu_fbheap_release_slice(hp, &sh, 1), VGPU_OK);
+        assert_eq!(vgpu_fbheap_in_slice(hp, &sh, sh.base, 4096), 0);
+        assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 2 * BLOCK_SIZE), 1);
     }
 }

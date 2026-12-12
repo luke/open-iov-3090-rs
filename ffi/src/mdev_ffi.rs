@@ -508,6 +508,16 @@ pub struct VgpuHandleMap {
     map: HandleMap,
 }
 
+#[cfg(kani)]
+impl VgpuHandleMap {
+    pub(crate) fn uninit_for_kani() -> Self {
+        Self {
+            magic: 0,
+            map: HandleMap::new(),
+        }
+    }
+}
+
 unsafe fn hmap_mut<'a>(p: *mut VgpuHandleMap) -> Result<&'a mut VgpuHandleMap, i32> {
     if p.is_null() || !p.is_aligned() {
         return Err(VGPU_ERR_INVAL);

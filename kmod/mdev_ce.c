@@ -1066,6 +1066,50 @@ static uint32_t mdev_ce_stage_fill_cb(void *vctx, uint8_t kind, uint32_t ca, uin
 	return 1u;
 }
 
+static void mdev_ce_guard_fail_chan(struct vgpu_rs_mdev *m,
+				    struct vgpu_guest_chan *ch)
+{
+	u8 rc_hdr[14];
+	__le16 rc_status = cpu_to_le16(0xffffu);
+
+	if (ch->ce_guard_rejected)
+		return;
+	ch->ce_guard_rejected = true;
+	if (ch->errn_base) {
+		memset(rc_hdr, 0, sizeof(rc_hdr));
+		put_unaligned_le32(0x1fu, rc_hdr + 8);
+		if (mdev_guest_mem_rw(m, ch->errn_base, ch->errn_is_sys,
+				      rc_hdr, sizeof(rc_hdr), true) == 0) {
+			wmb();
+			(void)mdev_guest_mem_rw(m, ch->errn_base + 14ULL,
+						ch->errn_is_sys, &rc_status,
+						sizeof(rc_status), true);
+		}
+	}
+	/* Deactivate (not permanently quarantine) the channel submit state so future
+	 * doorbells on this failed channel are blocked while the slot stays reusable
+	 * once the guest frees it. */
+	(void)vgpu_chan_submit_deactivate(&ch->submit);
+	if (m->bar0_model) {
+		unsigned long bflags;
+		u32 l0 = 0u, l1 = 0u;
+		int inj;
+		spin_lock_irqsave(&m->bar0_lock, bflags);
+		/* Route through the guest's enabled non-stall engine vectors (LEAF[0] on
+		 * Ampere, LEAF[0..1] on Blackwell) so MSI-X wakeup reaches the guest ISR. */
+		(void)vgpu_guest_bar0_read32(m->bar0_model, 0x00b81200u, 0ULL, &l0);
+		(void)vgpu_guest_bar0_read32(m->bar0_model, 0x00b81204u, 0ULL, &l1);
+		if (l0 == 0u && l1 == 0u) {
+			l0 = 0x000000ffu;
+			l1 = 0x1u;
+		}
+		inj = vgpu_guest_bar0_raise_nonstall(m->bar0_model, l0, l1);
+		spin_unlock_irqrestore(&m->bar0_lock, bflags);
+		if (inj == 1)
+			mdev_inject_irq(m, 0);
+	}
+}
+
 void mdev_free_staged_pbs(struct list_head *pbs)
 {
 	struct vgpu_ce_staged_pb *spb, *spb_tmp;
@@ -1432,6 +1476,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	if (!ok_all && sum.fail_reason != 0u) {
 		pr_warn_ratelimited("vgpu_rs[vm%u]: CE Rust guard fail reason=%u w0=0x%llx w1=0x%llx\n",
 				    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+		mdev_ce_guard_fail_chan(m, ch);
 	}
 
 	/* If an unsatisfied leading ACQUIRE blocked PT pre-copy OR guards a currently-unmapped
@@ -2291,9 +2336,11 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		if (!ok_all || rsem.needed) {
 			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
 			mdev_free_staged_pres(&staged_pres);
-			if (!ok_all && sum.fail_reason != 0u)
+			if (!ok_all && sum.fail_reason != 0u) {
 				pr_warn_ratelimited("vgpu_rs[vm%u]: SHADOW CE guard reject reason=%u w0=0x%llx w1=0x%llx\n",
 						    m->vm_id, sum.fail_reason, sum.fail_word0, sum.fail_word1);
+				mdev_ce_guard_fail_chan(m, ch);
+			}
 			mutex_unlock(&m->chan_lock);
 			if (rsem.needed) {
 				u32 rtry, rmax = rsem.is_va_miss ? 1500u : 30u;

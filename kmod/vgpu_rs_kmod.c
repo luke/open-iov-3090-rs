@@ -953,6 +953,17 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	kvfree(d->rpc_rx_buf);
 	d->rpc_rx_buf = NULL;
 
+	if (d->flush_sysmem_va) {
+		if (d->bar0_lo) {
+			kmod_mmio_write32(d, 0x00100c10u, 0u);
+			kmod_mmio_write32(d, 0x00100c40u, 0u);
+			(void)kmod_mmio_read32(d, 0x00100c10u);
+		}
+		dma_free_coherent(&d->pdev->dev, PAGE_SIZE,
+				  d->flush_sysmem_va, d->flush_sysmem_dma);
+		d->flush_sysmem_va = NULL;
+		d->flush_sysmem_dma = 0;
+	}
 	if (d->rusd_va) {
 		dma_free_coherent(&d->pdev->dev, 4096, d->rusd_va, d->rusd_dma);
 		d->rusd_va = NULL;
@@ -2382,6 +2393,20 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 	rom_buf = NULL;
 
 	/* 4. Stage Booter Load & Booter Unload HS images in DMA coherent memory. */
+	if (!d->flush_sysmem_va) {
+		d->flush_sysmem_va = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
+							&d->flush_sysmem_dma, GFP_KERNEL);
+		if (!d->flush_sysmem_va) {
+			rc = -ENOMEM;
+			goto out_tmp;
+		}
+		memset(d->flush_sysmem_va, 0, PAGE_SIZE);
+		/* Program HI (0x100c40) before LO (0x100c10) + readback so GA10x NISO
+		 * sysmem flushes never fault at IOVA 0 under translated IOMMUs (AMD-Vi/VT-d). */
+		kmod_mmio_write32(d, 0x00100c40u, (u32)(((u64)d->flush_sysmem_dma >> 40) & 0x7fu));
+		kmod_mmio_write32(d, 0x00100c10u, (u32)((u64)d->flush_sysmem_dma >> 8));
+		(void)kmod_mmio_read32(d, 0x00100c10u);
+	}
 	rc = stage_booter_dma(d, fw_load, &d->booter_load_va,
 			      &d->booter_load_dma, &d->booter_load_size,
 			      &d->booter_load_brom, &load_sig_idx);

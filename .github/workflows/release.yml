@@ -150,20 +150,22 @@ jobs:
           > **Experimental Pre-release** — \`vgpu_rs\` takes full control of a physical GPU and is not yet audited by an independent human security team. Do not rely on it to isolate untrusted tenants.
 
           ### Hardware Support Status (Verified vs. Experimental / Untested)
-          - **Verified on Real Hardware (3 GPUs):**
+          - **Verified on Real Hardware (4 GPUs):**
+            - **GeForce RTX 2080 SUPER Max-Q** (\`TU104\`, \`10de:1ed3\`, 8 GiB, \`x86_64\`, \`570.144\`) — Linux \`570.144\` CUDA \`sm_75\` (15/15 BAT + 50x stress + concurrent + 16 MiB DMA), legacy 256 MiB BAR1 (\`3 x 64 MiB\` EPT), clean teardown verified.
             - **GeForce RTX 3090** (\`GA102\`, \`10de:2204\`, 24 GiB, \`x86_64\`, \`570.144\`) — Linux \`570.144\` & Windows \`572.83\` WDDM, multi-VM + crash containment verified.
             - **GeForce RTX 5090** (\`GB202\`, \`10de:2b85\`, 32 GiB, \`x86_64\`, \`570.144\`) — Linux \`570.144\` & Windows \`572.83\` WDDM, 8 GiB native ReBAR EPT BAR1, multi-VM + crash containment verified.
             - **NVIDIA DGX Spark (GB10)** (\`GB20B\`, \`10de:2e12\`, unified \`0FB\` sysmem, \`aarch64\`, \`580.178.04\`) — Linux ARM64 \`580.178.04\`, up to 9 concurrent VMs verified.
-          - **Admitted — Experimental / Untested (149 discrete \`570.144\` PCI IDs):**
+          - **Admitted — Experimental / Untested (231 discrete \`570.144\` PCI IDs):**
+            - **Turing \`TU10x\` / \`TU11x\` (RTX 20xx / GTX 16xx, 82 PCI IDs):** \`TU102\`, \`TU104\`, \`TU106\`, \`TU116\`, \`TU117\` (desktop, workstation, server, mobile) using \`nvidia/tu102/gsp/*-570.144.bin\` (\`TU10x\`) and \`nvidia/tu116/gsp/*-570.144.bin\` (\`TU11x\`).
             - **Ampere \`GA10x\` (RTX 30xx / A-series, 85 PCI IDs):** \`GA102\`, \`GA103\`, \`GA104\`, \`GA106\`, \`GA107\` (desktop, workstation, mobile) using \`nvidia/ga102/gsp/*-570.144.bin\`.
             - **Ada Lovelace \`AD10x\` (RTX 40xx / Ada, 51 PCI IDs):** \`AD102\`, \`AD103\`, \`AD104\`, \`AD106\`, \`AD107\` (desktop, workstation, mobile) using \`nvidia/ad102/gsp/*-570.144.bin\`. **No physical 40-series GPU has been tested by the maintainers yet.**
             - **Blackwell \`GB20x\` (RTX 50xx / PRO 6000, 13 PCI IDs):** \`GB202\`, \`GB203\`, \`GB205\` (RTX 5080, 5070 Ti, 5070, PRO 6000, Laptop) using \`nvidia/gb202/gsp/*-570.144.bin\`.
-          - **Not Supported (Fail-Closed):** Turing (\`TU10x\`/\`TU11x\`), Blackwell \`GB206\`/\`GB207\` (RTX 5060/5050, post-\`570.144\`), and datacenter compute (\`GA100\`/\`GH100\`/\`GB100\`).
+          - **Not Supported (Fail-Closed):** Pre-Turing (Pascal/Volta), Blackwell \`GB206\`/\`GB207\` (RTX 5060/5050, post-\`570.144\`), and datacenter compute (\`GA100\`/\`GH100\`/\`GB100\`).
           - See the full table and testing checklist in [\`docs/SUPPORTED_GPUS.md\`](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/SUPPORTED_GPUS.md). If you test an experimental GPU, please open an issue with \`lspci -nn | grep -i nvidia\`, \`uname -r\`, and \`dmesg | grep vgpu_rs\`!
 
           ### Host Requirements
           - Linux \`x86_64\` or \`aarch64\` kernel \`>= 6.13\` with \`vfio-mdev\` (or built-in \`mdev_compat\` on Ubuntu 24.04/7.0 ARM64) headers and DKMS (no nightly Rust toolchain needed when installing the DKMS tarball).
-          - Matching \`570.144\` GSP firmware under \`/lib/firmware/nvidia/{ga102,ad102,gb202}/gsp/\` (or \`580.178.04\` on DGX Spark).
+          - Matching \`570.144\` GSP firmware under \`/lib/firmware/nvidia/{tu102,tu116,ga102,ad102,gb202}/gsp/\` (or \`580.178.04\` on DGX Spark).
 
           ### Quick DKMS Install (No Nightly Rust Required)
           \`\`\`bash

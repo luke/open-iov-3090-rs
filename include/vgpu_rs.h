@@ -1311,12 +1311,14 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_PROFILE_GA102_RTX3090    1u
 #define VGPU_PROFILE_GB202_RTX5090    2u
 #define VGPU_PROFILE_AD102_RTX4090    4u
+#define VGPU_PROFILE_TU102_RTX2080TI  5u
 
 #define VGPU_MMU_FORMAT_NONE          0u
 #define VGPU_MMU_FORMAT_GMMU_V2       2u
 #define VGPU_MMU_FORMAT_GMMU_V3       3u
 
 #define VGPU_BOOT_PROTO_NONE          0u
+#define VGPU_BOOT_PROTO_TURING_GSP    1u
 #define VGPU_BOOT_PROTO_AMPERE_HS     2u
 #define VGPU_BOOT_PROTO_ADA_HS        3u
 #define VGPU_BOOT_PROTO_BLACKWELL_FMC 4u
@@ -1330,6 +1332,8 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_FW_MANIFEST_GA102_570_144 1u
 #define VGPU_FW_MANIFEST_GB202_570_144 2u
 #define VGPU_FW_MANIFEST_AD102_570_144 4u
+#define VGPU_FW_MANIFEST_TU102_570_144 5u
+#define VGPU_FW_MANIFEST_TU116_570_144 6u
 
 struct vgpu_chip_probe_v1 {
     uint16_t pci_vendor;
@@ -1603,6 +1607,109 @@ int32_t  vgpu_boot_teardown_gb20b(
     const struct vgpu_queue_ops *queue,
     uint8_t                     *rx_buf,
     size_t                       rx_buf_len
+);
+
+/* Turing TU10x/TU11x (570.144, direct Falcon PIO FWSEC V2 & AES-128 Booter) */
+struct vgpu_tu102_direct_params {
+    uint32_t imem_ns_off;
+    uint32_t imem_ns_size;
+    uint32_t imem_ns_tag;
+    uint32_t imem_sec_off;
+    uint32_t imem_sec_size;
+    uint32_t imem_sec_tag;
+    uint32_t dmem_off;
+    uint32_t dmem_size;
+    uint32_t dmem_pa;
+    uint32_t bootvec;
+};
+
+struct vgpu_fwsec_v2_desc {
+    uint32_t app_id;
+    uint32_t target_id;
+    uint32_t desc_offset;
+    uint32_t desc_size;
+    uint32_t virtual_entry;
+    uint32_t interface_off;
+    uint32_t imem_phys_base;
+    uint32_t imem_load_size;
+    uint32_t imem_virt_base;
+    uint32_t imem_sec_base;
+    uint32_t imem_sec_size;
+    uint32_t dmem_offset;
+    uint32_t dmem_phys_base;
+    uint32_t dmem_load_size;
+    uint32_t staged_size;
+};
+
+uint64_t vgpu_decode_local_memory_range(uint32_t reg_val);
+
+int32_t  vgpu_fw_parse_elf_chip_v1(
+    uint32_t                  profile_id,
+    uint32_t                  chip_id,
+    const uint8_t            *elf,
+    size_t                    elf_len,
+    struct vgpu_elf_sections *out
+);
+
+int32_t  vgpu_fw_read_vbios_fwsec_v2(
+    const struct vgpu_mmio_ops *mmio,
+    uint8_t                    *rom_buf,
+    size_t                      rom_cap,
+    uint32_t                   *out_rom_len,
+    struct vgpu_fwsec_v2_desc  *out_desc
+);
+
+int32_t  vgpu_fw_stage_fwsec_v2(
+    const uint8_t                   *rom,
+    size_t                           rom_len,
+    const struct vgpu_fwsec_v2_desc *desc,
+    uint64_t                         frts_offset,
+    uint32_t                         is_sb,
+    uint8_t                         *dst,
+    size_t                           dst_cap,
+    struct vgpu_tu102_direct_params *out_params
+);
+
+int32_t  vgpu_fw_stage_booter_tu102(
+    const uint8_t                   *blob,
+    size_t                           blob_len,
+    uint8_t                         *dst,
+    size_t                           dst_cap,
+    struct vgpu_tu102_direct_params *out_params
+);
+
+int32_t  vgpu_boot_fwsec_frts_tu102(
+    struct vgpu_host_boot                 *ctx,
+    const struct vgpu_mmio_ops            *mmio,
+    const struct vgpu_clock_ops           *clock,
+    const uint8_t                         *image,
+    size_t                                 image_len,
+    const struct vgpu_tu102_direct_params *params
+);
+
+int32_t  vgpu_boot_booter_load_tu102(
+    struct vgpu_host_boot                 *ctx,
+    const struct vgpu_mmio_ops            *mmio,
+    const struct vgpu_clock_ops           *clock,
+    uint32_t                               app_version,
+    uint64_t                               libos_args_dma,
+    uint64_t                               wpr_meta_dma,
+    const uint8_t                         *image,
+    size_t                                 image_len,
+    const struct vgpu_tu102_direct_params *params
+);
+
+int32_t  vgpu_boot_teardown_tu102(
+    struct vgpu_host_boot                 *ctx,
+    const struct vgpu_mmio_ops            *mmio,
+    const struct vgpu_clock_ops           *clock,
+    const struct vgpu_queue_ops           *queue,
+    const uint8_t                         *fwsec_sb_img,
+    size_t                                 fwsec_sb_len,
+    const struct vgpu_tu102_direct_params *fwsec_sb_params,
+    const uint8_t                         *unload_img,
+    size_t                                 unload_len,
+    const struct vgpu_tu102_direct_params *unload_params
 );
 
 #ifdef __cplusplus

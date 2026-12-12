@@ -32,6 +32,20 @@ REQUIRED_FW_AD102=(
     "nvidia/ad102/gsp/booter_unload-570.144.bin"
 )
 
+REQUIRED_FW_TU102=(
+    "nvidia/tu102/gsp/gsp-570.144.bin"
+    "nvidia/tu102/gsp/bootloader-570.144.bin"
+    "nvidia/tu102/gsp/booter_load-570.144.bin"
+    "nvidia/tu102/gsp/booter_unload-570.144.bin"
+)
+
+REQUIRED_FW_TU116=(
+    "nvidia/tu116/gsp/gsp-570.144.bin"
+    "nvidia/tu116/gsp/bootloader-570.144.bin"
+    "nvidia/tu116/gsp/booter_load-570.144.bin"
+    "nvidia/tu116/gsp/booter_unload-570.144.bin"
+)
+
 REQUIRED_FW_GB202=(
     "nvidia/gb202/gsp/gsp-570.144.bin"
     "nvidia/gb202/gsp/bootloader-570.144.bin"
@@ -187,6 +201,16 @@ check_firmware_files() {
             chip="AD10x"
             fw_ver="570.144"
             fw_list=("${REQUIRED_FW_AD102[@]}")
+            ;;
+        0x1e*|0x1f0*|0x1f1*|0x1f3*|0x1f4*|0x1f5*|0x1f7*)
+            chip="TU10x"
+            fw_ver="570.144"
+            fw_list=("${REQUIRED_FW_TU102[@]}")
+            ;;
+        0x1f8*|0x1f9*|0x1fa*|0x1fb*|0x1fd*|0x1ff*|0x21*)
+            chip="TU11x"
+            fw_ver="570.144"
+            fw_list=("${REQUIRED_FW_TU116[@]}")
             ;;
         0x22*|0x24*|0x25*|"")
             chip="GA10x"

@@ -21,4 +21,5 @@ pub mod mdev_rpc;
 pub mod rm_client;
 pub mod rpc_codec;
 pub mod traits;
+pub mod tu102;
 pub mod wpr;

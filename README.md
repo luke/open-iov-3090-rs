@@ -4,7 +4,7 @@
 > **Part of the [Open-IOV](https://open-iov.org) project by Arthur Rasmusson ([@arthurrasmusson](https://github.com/arthurrasmusson)).**
 > This work builds directly on the origin of the idea and proof-of-concept in **[arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)** — read Arthur's writeup **[Open-IOV: vGSP](https://vgpu.io/blog/open-iov-vgsp/)** for the pioneering RTX 2080 (TU104) breakthrough that showed unmodified NVIDIA guest drivers can run over an open-source GSP-RM VFIO-mdev layer without patching drivers, firmware, or hypervisors. This formally verified Rust GA102 (RTX 3090) & GB202 (RTX 5090) implementation is intended to live under Open-IOV.
 
-**Experimental Rust vGPU with a formally verified core for NVIDIA GA102 (GeForce RTX 3090), GB202 (GeForce RTX 5090), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
+**Experimental Rust vGPU with a formally verified core for NVIDIA Turing (`TU10x`/`TU11x`, verified on RTX 2080 SUPER Max-Q `TU104`), Ampere (`GA10x`, verified on RTX 3090 `GA102`), Ada Lovelace (`AD10x`), Blackwell (`GB20x`, verified on RTX 5090 `GB202`), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
 `open-iov-rs` partitions discrete RTX 3090 (GA102) and RTX 5090 (GB202) GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1, and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across up to 16 isolated KVM guests over IOMMU-pinned guest sysmem — backed by a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
 
@@ -15,16 +15,17 @@ Built as part of the **[User & Agents](https://userandagents.org)** community �
 ## Help Us Test Your GPU ([`v0.7.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.2))
 
 > [!TIP]
-> **Have an NVIDIA RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
+> **Have an NVIDIA RTX 20xx / GTX 16xx, RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
 
-So far we have verified **3 GPUs** on real hardware (**RTX 3090**, **RTX 5090**, and **NVIDIA DGX Spark GB10**). In **[`v0.7.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.2)**, we enabled family-level experimental admission for **149 discrete NVIDIA `570.144` PCI IDs** across desktop, workstation, and mobile cards so you can test directly without waiting for per-SKU patches:
+So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU104`)**, **RTX 3090 (`GA102`)**, **RTX 5090 (`GB202`)**, and **NVIDIA DGX Spark GB10 (`GB20B`)**). Family-level experimental admission is enabled for **231 discrete NVIDIA `570.144` PCI IDs** across desktop, workstation, and mobile cards so you can test directly without waiting for per-SKU patches:
 
-- **Verified on real hardware:** GeForce RTX 3090 (`GA102`), GeForce RTX 5090 (`GB202`), NVIDIA DGX Spark GB10 (`GB20B`, `aarch64`)
+- **Verified on real hardware:** GeForce RTX 2080 SUPER Max-Q (`TU104`), GeForce RTX 3090 (`GA102`), GeForce RTX 5090 (`GB202`), NVIDIA DGX Spark GB10 (`GB20B`, `aarch64`)
 - **Needs community testing (experimental / untested):**
+  - **RTX 20-series / GTX 16-series / Turing (`TU10x`/`TU11x`, 82 PCI IDs):** TITAN RTX, RTX 2080 Ti / 2080 / 2070 / 2060, GTX 1660 / 1650, Quadro RTX 8000–4000, Tesla T4, T1000–T400, and Turing Laptop GPUs
   - **RTX 30-series / Ampere (`GA10x`, 85 PCI IDs):** RTX 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / 3050, RTX A6000–A400, A40/A10/A16, and 30xx Laptop GPUs
   - **RTX 40-series / Ada Lovelace (`AD10x`, 51 PCI IDs):** RTX 4090 / 4080 / 4070 / 4060 / 4050, RTX 6000–2000 Ada, L40S/L4, and 40xx Laptop GPUs *(no physical 40-series GPU has been tested by the maintainers yet)*
   - **RTX 50-series / Blackwell (`GB20x`, 13 PCI IDs):** RTX 5080 / 5070 Ti / 5070, RTX PRO 6000 Blackwell, and 50xx Laptop GPUs
-- **Not supported yet (fail-closed):** RTX 20xx / GTX 16xx (`TU10x`), RTX 5060 / 5050 (`GB206`/`GB207`, post-`570.144`), and datacenter compute (`A100`/`H100`/`B200`)
+- **Not supported yet (fail-closed):** Pre-Turing (Pascal/Volta), RTX 5060 / 5050 (`GB206`/`GB207`, post-`570.144`), and datacenter compute (`A100`/`H100`/`B200`)
 
 **How to try it & report back:**
 1. Grab the prebuilt DKMS bundle from **[Release `v0.7.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.2)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
@@ -40,11 +41,12 @@ So far we have verified **3 GPUs** on real hardware (**RTX 3090**, **RTX 5090**,
 
 | GPU (Arch) | Firmware | BAR1 / Memory Model | Linux Guest | Windows Guest | Multi-VM Concurrent |
 | :--- | :---: | :---: | :---: | :---: | :---: |
+| **GeForce RTX 2080 SUPER Max-Q** (TU104, 8 GiB, `x86_64`) | `570.144` | Legacy 256 MiB BAR1 (`3 × 64 MiB` EPT slots) | `570.144`: CUDA `sm_75` (15/15 BAT + 50× stress + concurrent + 16 MiB DMA) | Untested | Single-VM verified (up to 3 slices) |
 | **GeForce RTX 3090** (GA102, 24 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`24 × 256 MiB` slots) | `570.144`: CUDA `sm_86`, Vulkan 1.4, OpenGL 4.6, NVENC 13.0 | `572.83` WDDM: D3D11 + CUDA `sm_86` | Verified (up to 4–16 VMs, dual-OS) |
 | **GeForce RTX 5090** (GB202, 32 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`[8..248 MiB)` mmap/slot) | `570.144`: CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6 | `572.83` WDDM: `nvidia-smi` + D3D/compute | Verified (Linux + Windows dual-OS) |
 | **DGX Spark** (GB10 / GB20B, `0FB`, `aarch64`) | `580.178.04` | Unified `0FB` sysmem (`virtio-iommu-pci` + SMMUv3) | `580.178.04`: CUDA `sm_121`, Vulkan `1.4.312`, OpenGL `4.6.0` | Blocked on ABI mismatch (see below) | Verified (9 concurrent ARM64 VMs) |
 
-> **Full GPU Compatibility Matrix:** See [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the complete list of **verified GPUs** and all **149 admitted / experimental `GA10x` (RTX 30xx / A-series), `AD10x` (RTX 40xx / Ada), and `GB20x` (RTX 50xx / PRO 6000) desktop, workstation, and mobile PCI IDs** supported by the `570.144` firmware family.
+> **Full GPU Compatibility Matrix:** See [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the complete list of **verified GPUs** and all **231 admitted / experimental `TU10x`/`TU11x` (RTX 20xx / GTX 16xx), `GA10x` (RTX 30xx / A-series), `AD10x` (RTX 40xx / Ada), and `GB20x` (RTX 50xx / PRO 6000) desktop, workstation, and mobile PCI IDs** supported by the `570.144` firmware family.
 
 ---
 
@@ -150,7 +152,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 - No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).
 - On discrete GPUs (GA102/GB202), VRAM is split into fixed slices, not shared dynamically. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
 - The host cannot use the card while this module owns it.
-- Other GPU generations (Turing, Ada Lovelace, Hopper/datacenter, and post-`570.144` `GB206`/`GB207`) fail closed; sibling `GA10x`/`GB20x` SKUs beyond the 3 verified GPUs are experimental (see [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md)).
+- Other GPU generations (pre-Turing Pascal/Volta, Hopper/datacenter, and post-`570.144` `GB206`/`GB207`) fail closed; sibling `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` SKUs beyond the 4 verified GPUs are experimental (see [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md)).
 
 **Help wanted:** if you try this on your own hardware, please open an issue with the result, whether it worked or not.
 

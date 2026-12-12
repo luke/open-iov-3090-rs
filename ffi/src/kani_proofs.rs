@@ -25,10 +25,11 @@ use super::ce_ffi::{
 use super::chip_ffi::{
     VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
     VGPU_CHIP_PROFILE_GB10_DGX_SPARK, VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE,
-    VGPU_FW_MANIFEST_AD102_570_144, VGPU_FW_MANIFEST_GA102_570_144, VGPU_FW_MANIFEST_GB202_570_144,
-    VGPU_FW_MANIFEST_GB20B_580, VGPU_MEM_MODEL_UNIFIED_0FB, VGPU_REG_STATE_VALID,
-    VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
-    vgpu_pci_candidate_v1,
+    VGPU_CHIP_PROFILE_TU102_RTX2080TI, VGPU_FW_MANIFEST_AD102_570_144,
+    VGPU_FW_MANIFEST_GA102_570_144, VGPU_FW_MANIFEST_GB202_570_144, VGPU_FW_MANIFEST_GB20B_580,
+    VGPU_FW_MANIFEST_TU102_570_144, VGPU_FW_MANIFEST_TU116_570_144, VGPU_MEM_MODEL_UNIFIED_0FB,
+    VGPU_REG_STATE_VALID, VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1, vgpu_chip_detect_v1,
+    vgpu_chip_fw_paths_v1, vgpu_pci_candidate_v1,
 };
 use super::mmu_ffi::vgpu_gmmu_decode_pde_v1;
 use super::tcb_ffi::{
@@ -947,6 +948,8 @@ fn prove_bar1_layout_v1_forced_fallback_and_slot_overflow() {
         assert_eq!(l.rebar_mode, 0);
         assert_eq!(l.max_slots, 3);
         assert_eq!(l.mmap_size_per_vm, 64u64 << 20);
+        assert_eq!(l.scratch_off & 0x1f_ffff, 0);
+        assert!(l.scratch_off + 0x0010_0000 + 0x1000 <= l.pool_bytes);
 
         // Full 8 GiB layout + overflow base address must be rejected cleanly.
         assert_eq!(
@@ -983,6 +986,15 @@ fn prove_policy_roles_and_unknowns() {
             0
         );
     }
+    // TU102 SEC2 runlist 3 and >10 are unconditionally denied; async LCE runlists 8..10 allowed for CE.
+    assert_eq!(
+        vgpu_profile_engine_runlist_v1(VGPU_CHIP_PROFILE_TU102_RTX2080TI, 3, 0, 1, 1, 1, 1),
+        0
+    );
+    assert_eq!(
+        vgpu_profile_engine_runlist_v1(VGPU_CHIP_PROFILE_TU102_RTX2080TI, 8, 0, 1, 0, 0, 0),
+        1
+    );
     // GB202 SEC2 runlist 4 is unconditionally denied.
     assert_eq!(
         vgpu_profile_engine_runlist_v1(VGPU_CHIP_PROFILE_GB202_RTX5090, 4, 1, 1, 1, 1, 1),
@@ -1598,6 +1610,18 @@ fn prove_pci_candidate_and_chip_detect_v1() {
                 assert_eq!(info.gpu_va_bits, 49);
                 assert_eq!(info.gpfifo_va_bits, 40);
                 assert_eq!(info.dma_mask_bits, 40);
+            } else if info.profile_id == VGPU_CHIP_PROFILE_TU102_RTX2080TI {
+                assert!(matches!(
+                    exp,
+                    ChipId::Tu102
+                        | ChipId::Tu104
+                        | ChipId::Tu106
+                        | ChipId::Tu116
+                        | ChipId::Tu117
+                ));
+                assert_eq!(info.gpu_va_bits, 49);
+                assert_eq!(info.gpfifo_va_bits, 40);
+                assert_eq!(info.dma_mask_bits, 40);
             } else if info.profile_id == VGPU_CHIP_PROFILE_AD102_RTX4090 {
                 assert!(matches!(
                     exp,
@@ -1645,6 +1669,8 @@ fn prove_chip_fw_paths_v1() {
         let rc = vgpu_chip_fw_paths_v1(manifest_id, &mut paths);
         if manifest_id == VGPU_FW_MANIFEST_GA102_570_144
             || manifest_id == VGPU_FW_MANIFEST_AD102_570_144
+            || manifest_id == VGPU_FW_MANIFEST_TU102_570_144
+            || manifest_id == VGPU_FW_MANIFEST_TU116_570_144
         {
             assert_eq!(rc, VGPU_OK);
             assert_eq!(paths.has_booter_load, 1);

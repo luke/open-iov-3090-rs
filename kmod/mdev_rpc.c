@@ -712,11 +712,13 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
 				m->vm_id, ch->ho, guest_tok, host_tok, irc);
 		}
-	} else if (!mdev_is_v3(m) && !ch->token_bound && ch->is_phys_ce &&
+	} else if (!mdev_is_v3(m) &&
+		   m->parent->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+		   !ch->token_bound && ch->is_phys_ce &&
 		   ch->ho == 0x2u && (ch->flags & 0x200000u)) {
-		/* GA102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
-		 * On GB202, leave unbound until the first doorbell so the hardware-selected runlist +
-		 * bit-30 RUNLIST_DOORBELL_ENABLE is bound & locked via vgpu_profile_engine_runlist_v1. */
+		/* GA102/AD102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
+		 * On TU102 (async LCE runlists 8..10) and GB202, leave unbound until the first doorbell so the
+		 * hardware-selected runlist is bound & locked via vgpu_profile_engine_runlist_v1. */
 		u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
 		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
 		u32 guest_tok = 0x00010000u | (guest_chid & 0xffffu);
@@ -1060,6 +1062,7 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	m->bar1_revoked = true;
 	m->bar1_pd3e = 0;
+	m->bar1_pd3e_from_base = false;
 	m->bar2_pd3e = 0;
 	m->bar_root_epoch++;
 	atomic_inc(&m->bar_tlb_gen);
@@ -1083,6 +1086,14 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 		unsigned long bflags;
 		spin_lock_irqsave(&m->bar0_lock, bflags);
 		(void)vgpu_guest_bar0_mark_gb202_halted(m->bar0_model);
+		spin_unlock_irqrestore(&m->bar0_lock, bflags);
+	} else {
+		unsigned long bflags;
+		struct vgpu_guest_trap_action act;
+		spin_lock_irqsave(&m->bar0_lock, bflags);
+		/* Signal LIBOS_INTERRUPT_PROCESSOR_SUSPENDED in GSP_MAILBOX0 so
+		 * guest kgspWaitForProcessorSuspend_TU102 returns immediately. */
+		(void)vgpu_guest_bar0_write32(m->bar0_model, 0x00110040u, 0x80000000u, &act);
 		spin_unlock_irqrestore(&m->bar0_lock, bflags);
 	}
 	return mdev_restart_admission_after_reset(m) ? 1u : 0u;
@@ -1597,7 +1608,8 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 
 	if (((mdev_is_v3(m) && (hcls == 0xcd97u || hcls == 0xce97u)) ||
 	     (m->parent->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 && hcls == 0xc997u) ||
-	     (m->parent->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 && hcls == 0xc797u)) &&
+	     (m->parent->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 && hcls == 0xc797u) ||
+	     (m->parent->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI && hcls == 0xc597u)) &&
 	    hp == 0xbaba0045u) {
 		u32 gk, expected_cnt = 0u, ok_cnt = 0u;
 		bool all_ok = true;
@@ -2586,7 +2598,12 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 		ch->pd3_cache_gen = 0;
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		if (ch->shadow && ch->shadow->hw_inst_cpu) {
+			u32 sci;
 			memset((u8 *)ch->shadow->hw_inst_cpu + 0x200u, 0, 8u);
+			for (sci = 0; sci < 64u; sci++) {
+				u32 inv[2] = { 0x00000001u, 0u };
+				memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, inv, 8u);
+			}
 			dma_wmb();
 		} else if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
 			memset((u8 *)ch->hw_inst_cpu + 0x200u, 0, 8u);
@@ -3131,6 +3148,7 @@ int vgpu_rs_gsp_thread(void *data)
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_revoked = true;
 				m->bar1_pd3e = 0;
+				m->bar1_pd3e_from_base = false;
 				m->bar2_pd3e = 0;
 				m->bar_root_epoch++;
 				atomic_inc(&m->bar_tlb_gen);

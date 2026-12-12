@@ -1398,8 +1398,11 @@ void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 			spin_unlock_irqrestore(&m->bar_root_lock, rflags);
 
 			if (!root_pd3e) {
-				if (is_bar1 && !revoked)
+				if (is_bar1 && !revoked) {
+					if (attempt + 1u < 4u && mdev_ensure_bar1_pd3e(m) != 0ULL)
+						continue;
 					mdev_guest_mem_rw(m, cur, false, (u8 *)buf + done, chunk, write);
+				}
 				break;
 			}
 			wrc = mdev_gmmu_v2_walk_once_ex(m, root_pd3e, cur, true, gen,

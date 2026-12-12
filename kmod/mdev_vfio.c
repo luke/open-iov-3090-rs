@@ -1548,6 +1548,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		spin_lock_irqsave(&m->bar_root_lock, flags);
 		m->bar1_revoked = false;
 		m->bar1_pd3e = 0;
+		m->bar1_pd3e_from_base = false;
 		m->bar2_pd3e = 0;
 		m->bar_root_epoch++;
 		atomic_inc(&m->bar_tlb_gen);
@@ -3543,6 +3544,11 @@ static unsigned int vgpu_mdev_get_available(struct mdev_type *mtype)
 static const char *vgpu_chip_die_name(u32 chip_id)
 {
 	switch (chip_id) {
+	case 0x162u: return "TU102";
+	case 0x164u: return "TU104";
+	case 0x166u: return "TU106";
+	case 0x167u: return "TU117";
+	case 0x168u: return "TU116";
 	case 0x172u: return "GA102";
 	case 0x173u: return "GA103";
 	case 0x174u: return "GA104";
@@ -4034,7 +4040,8 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 
 	/* Fail closed unless a single PF with a validated profile is active. */
 	if (!d || !d->chip_detected ||
-	    (d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	    (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+	     d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
 	     d->chip.profile_id != VGPU_PROFILE_AD102_RTX4090 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB10_DGX_SPARK))
@@ -4096,6 +4103,24 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			"NVIDIA AD10x 4GiB VRAM Slice (Verus-verified)",
 			"NVIDIA AD10x 8GiB VRAM Slice (Verus-verified)",
 		};
+		static const char *const names_rtx2080ti[4] = {
+			"RTX 2080 Ti 1GiB VRAM Slice (Verus-verified)",
+			"RTX 2080 Ti 2GiB VRAM Slice (Verus-verified)",
+			"RTX 2080 Ti 4GiB VRAM Slice (Verus-verified)",
+			"RTX 2080 Ti 8GiB VRAM Slice (Verus-verified)",
+		};
+		static const char *const names_tu10x[4] = {
+			"NVIDIA TU10x 1GiB VRAM Slice (Verus-verified)",
+			"NVIDIA TU10x 2GiB VRAM Slice (Verus-verified)",
+			"NVIDIA TU10x 4GiB VRAM Slice (Verus-verified)",
+			"NVIDIA TU10x 8GiB VRAM Slice (Verus-verified)",
+		};
+		static const char *const names_tu11x[4] = {
+			"NVIDIA TU11x 1GiB VRAM Slice (Verus-verified)",
+			"NVIDIA TU11x 2GiB VRAM Slice (Verus-verified)",
+			"NVIDIA TU11x 4GiB VRAM Slice (Verus-verified)",
+			"NVIDIA TU11x 8GiB VRAM Slice (Verus-verified)",
+		};
 		const char *const *names;
 		u64 usable = d->usable_size;
 		int i;
@@ -4104,6 +4129,10 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			names = (d->chip.guest_pci_device == 0x2b85u) ? names_rtx5090 : names_gb20x;
 		else if (d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090)
 			names = (d->chip.guest_pci_device == 0x2684u) ? names_rtx4090 : names_ad10x;
+		else if (d->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI)
+			names = (d->chip.guest_pci_device == 0x1e04u) ? names_rtx2080ti
+				: (d->chip.chip_id == 0x167u || d->chip.chip_id == 0x168u)
+					? names_tu11x : names_tu10x;
 		else
 			names = (d->chip.guest_pci_device == 0x2204u) ? names_rtx3090 : names_ga10x;
 

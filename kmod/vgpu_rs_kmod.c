@@ -48,7 +48,7 @@
 
 static char *bdf = "";
 module_param(bdf, charp, 0444);
-MODULE_PARM_DESC(bdf, "Target GA102 PCI BDF (e.g. 0000:81:00.0)");
+MODULE_PARM_DESC(bdf, "Target NVIDIA PCI BDF (e.g. 0000:81:00.0)");
 
 static bool hazard_ack;
 module_param(hazard_ack, bool, 0444);
@@ -56,7 +56,7 @@ MODULE_PARM_DESC(hazard_ack, "Must be set to 1 to claim physical GPU");
 
 static bool boot_gsp;
 module_param(boot_gsp, bool, 0444);
-MODULE_PARM_DESC(boot_gsp, "Boot real GA102 570.144 GSP-RM to INIT_DONE (default 0: read-only M3.0 probe)");
+MODULE_PARM_DESC(boot_gsp, "Boot real GSP-RM to INIT_DONE (default 0: read-only M3.0 probe)");
 
 static bool rebar_bar1 = true;
 module_param(rebar_bar1, bool, 0444);
@@ -956,7 +956,8 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 	if (d->flush_sysmem_va) {
 		if (d->bar0_lo) {
 			kmod_mmio_write32(d, 0x00100c10u, 0u);
-			kmod_mmio_write32(d, 0x00100c40u, 0u);
+			if (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI)
+				kmod_mmio_write32(d, 0x00100c40u, 0u);
 			(void)kmod_mmio_read32(d, 0x00100c10u);
 		}
 		dma_free_coherent(&d->pdev->dev, PAGE_SIZE,
@@ -964,6 +965,18 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 		d->flush_sysmem_va = NULL;
 		d->flush_sysmem_dma = 0;
 	}
+	kvfree(d->tu102_booter_unload_buf);
+	d->tu102_booter_unload_buf = NULL;
+	d->tu102_booter_unload_size = 0;
+	kvfree(d->tu102_booter_load_buf);
+	d->tu102_booter_load_buf = NULL;
+	d->tu102_booter_load_size = 0;
+	kvfree(d->tu102_fwsec_sb_buf);
+	d->tu102_fwsec_sb_buf = NULL;
+	d->tu102_fwsec_sb_size = 0;
+	kvfree(d->tu102_fwsec_frts_buf);
+	d->tu102_fwsec_frts_buf = NULL;
+	d->tu102_fwsec_frts_size = 0;
 	if (d->rusd_va) {
 		dma_free_coherent(&d->pdev->dev, 4096, d->rusd_va, d->rusd_dma);
 		d->rusd_va = NULL;
@@ -1483,6 +1496,26 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		d->gsp_booted = false;
 		return 0;
 	}
+	if (d->chip.boot_protocol == VGPU_BOOT_PROTO_TURING_GSP) {
+		rc = vgpu_boot_teardown_tu102(&d->boot, &mmio, &clk, &qops,
+					      d->tu102_fwsec_sb_buf, d->tu102_fwsec_sb_size,
+					      &d->tu102_fwsec_sb_params,
+					      d->tu102_booter_unload_buf, d->tu102_booter_unload_size,
+					      &d->tu102_booter_unload_params);
+		wpr2_hi = kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi);
+		rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
+		if (rc != VGPU_OK || ((wpr2_hi >> 4) & 0x0fffffffu) != 0 || (rv & BIT(0))) {
+			pr_err("vgpu_rs: M3.1 TU10x teardown FAILED rc=%d WPR2_HI=0x%08x RISCV_STATUS=0x%08x; clearing master & leaking DMA to prevent UAF\n",
+			       rc, wpr2_hi, rv);
+			pci_clear_master(d->pdev);
+			d->boot_leaked = true;
+			return rc ? rc : -EIO;
+		}
+		pr_info("vgpu_rs: M3.1 TU10x teardown CLEAN (WPR2_HI=0x%08x RISCV_STATUS=0x%08x state=%u)\n",
+			wpr2_hi, rv, vgpu_boot_state(&d->boot));
+		d->gsp_booted = false;
+		return 0;
+	}
 
 	rc = vgpu_boot_teardown_dma(&d->boot, &mmio, &clk, &qops,
 				    d->fwsec_sb_dma, d->fwsec_sb_size,
@@ -1799,7 +1832,8 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 			ktime_ms_delta(ktime_get(), t_start));
 	}
 
-	if (d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
+	if (d->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI ||
+	    d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
 	    d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 ||
 	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
 		rc = vgpu_rs_mdev_init(d);
@@ -2291,6 +2325,304 @@ out_tmp:
 	return rc;
 }
 
+static int stage_booter_tu102_pio(const struct firmware *fw,
+				  u8 **buf_out, u32 *size_out,
+				  struct vgpu_tu102_direct_params *params_out)
+{
+	u32 aligned_sz = 0, ucode_id = 0;
+	int32_t rc;
+
+	rc = vgpu_fw_booter_info(fw->data, fw->size, &aligned_sz, &ucode_id);
+	if (rc != VGPU_OK || aligned_sz == 0)
+		return rc ? rc : -EINVAL;
+
+	*buf_out = kvzalloc(aligned_sz, GFP_KERNEL);
+	if (!*buf_out)
+		return -ENOMEM;
+	*size_out = aligned_sz;
+
+	rc = vgpu_fw_stage_booter_tu102(fw->data, fw->size, *buf_out, aligned_sz,
+					params_out);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: vgpu_fw_stage_booter_tu102 failed rc=%d (ucode=%u aligned=0x%x)\n",
+		       rc, ucode_id, aligned_sz);
+		return rc;
+	}
+	return 0;
+}
+
+static int run_m3_1_tu102_boot(struct vgpu_rs_dev *d,
+			       const struct firmware *fw_gsp,
+			       const struct firmware *fw_bl,
+			       const struct firmware *fw_load,
+			       const struct firmware *fw_unload,
+			       u64 fb_bytes)
+{
+	struct vgpu_mmio_ops mmio;
+	struct vgpu_clock_ops clk;
+	struct vgpu_queue_ops qops;
+	struct vgpu_elf_sections elf;
+	struct vgpu_riscv_boot_desc bl_desc;
+	struct vgpu_wpr_layout wpr;
+	struct vgpu_fwsec_v2_desc fwsec_desc;
+	struct vgpu_system_info_params sys_params;
+	u8 *rom_buf = NULL;
+	u8 *sys_info_buf = NULL, *reg_buf = NULL;
+	u32 rom_len = 0;
+	size_t sys_info_len = 0, reg_len = 0;
+	int32_t rc;
+
+	kmod_init_boot_ops(d, &mmio, &clk, &qops);
+
+	/* 1. Parse ELF (.fwimage + .fwsignature_tu10x / .fwsignature_tu11x) & bootloader desc. */
+	rc = vgpu_fw_parse_elf_chip_v1(d->chip.profile_id, d->chip.chip_id,
+				       fw_gsp->data, fw_gsp->size, &elf);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x vgpu_fw_parse_elf_chip_v1 failed rc=%d (chip=0x%x)\n",
+		       rc, d->chip.chip_id);
+		return rc;
+	}
+	rc = vgpu_fw_parse_bootloader(fw_bl->data, fw_bl->size, &bl_desc);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x vgpu_fw_parse_bootloader failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = vgpu_boot_wpr_layout(&d->boot, fb_bytes, bl_desc.image_size,
+				  elf.fwimage_size, &wpr);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x vgpu_boot_wpr_layout failed rc=%d\n", rc);
+		return rc;
+	}
+	pr_info("vgpu_rs: M3.1 TU10x ELF .fwimage=0x%llx sig=0x%llx | BL v%u size=0x%x appVer=%u\n",
+		elf.fwimage_size, elf.sig_size, bl_desc.version,
+		bl_desc.image_size, bl_desc.app_version);
+	pr_info("vgpu_rs: M3.1 TU10x WPR2=[0x%llx..0x%llx) heap=0x%llx (%llu MiB) fw=0x%llx bl=0x%llx frts=0x%llx\n",
+		wpr.wpr_start, wpr.wpr_end, wpr.wpr_heap_size,
+		wpr.wpr_heap_size >> 20, wpr.fwimage_offset,
+		wpr.bootloader_offset, wpr.frts_offset);
+
+	/* 2. Read VBIOS PROM & locate FWSEC V2 in Rust. */
+	rom_buf = vzalloc(VGPU_PROM_MAX_BYTES);
+	if (!rom_buf)
+		return -ENOMEM;
+	rc = vgpu_fw_read_vbios_fwsec_v2(&mmio, rom_buf, VGPU_PROM_MAX_BYTES,
+					 &rom_len, &fwsec_desc);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x vgpu_fw_read_vbios_fwsec_v2 failed rc=%d\n", rc);
+		goto out_tmp;
+	}
+	pr_info("vgpu_rs: M3.1 TU10x VBIOS PROM len=0x%x FWSEC V2 app=0x%x imem=0x%x (sec=0x%x@0x%x) dmem=0x%x staged=0x%x\n",
+		rom_len, fwsec_desc.app_id, fwsec_desc.imem_load_size,
+		fwsec_desc.imem_sec_size, fwsec_desc.imem_sec_base,
+		fwsec_desc.dmem_load_size, fwsec_desc.staged_size);
+
+	/* 3. Stage FWSEC-FRTS and FWSEC-SB for direct Falcon PIO execution. */
+	d->tu102_fwsec_frts_size = fwsec_desc.staged_size;
+	d->tu102_fwsec_frts_buf = kvzalloc(d->tu102_fwsec_frts_size, GFP_KERNEL);
+	d->tu102_fwsec_sb_size = fwsec_desc.staged_size;
+	d->tu102_fwsec_sb_buf = kvzalloc(d->tu102_fwsec_sb_size, GFP_KERNEL);
+	if (!d->tu102_fwsec_frts_buf || !d->tu102_fwsec_sb_buf) {
+		rc = -ENOMEM;
+		goto out_tmp;
+	}
+	rc = vgpu_fw_stage_fwsec_v2(rom_buf, rom_len, &fwsec_desc,
+				    wpr.frts_offset, 0,
+				    d->tu102_fwsec_frts_buf, d->tu102_fwsec_frts_size,
+				    &d->tu102_fwsec_frts_params);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x stage FWSEC-FRTS failed rc=%d\n", rc);
+		goto out_tmp;
+	}
+	rc = vgpu_fw_stage_fwsec_v2(rom_buf, rom_len, &fwsec_desc,
+				    wpr.frts_offset, 1,
+				    d->tu102_fwsec_sb_buf, d->tu102_fwsec_sb_size,
+				    &d->tu102_fwsec_sb_params);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x stage FWSEC-SB failed rc=%d\n", rc);
+		goto out_tmp;
+	}
+	d->vbios_rom = rom_buf;
+	d->vbios_len = rom_len;
+	rom_buf = NULL;
+
+	/* 4. Stage AES-128 Booter Load & Booter Unload images + sysmem flush page. */
+	if (!d->flush_sysmem_va) {
+		d->flush_sysmem_va = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
+							&d->flush_sysmem_dma, GFP_KERNEL);
+		if (!d->flush_sysmem_va) {
+			rc = -ENOMEM;
+			goto out_tmp;
+		}
+		memset(d->flush_sysmem_va, 0, PAGE_SIZE);
+		kmod_mmio_write32(d, 0x00100c10u, (u32)((u64)d->flush_sysmem_dma >> 8));
+		(void)kmod_mmio_read32(d, 0x00100c10u);
+	}
+	rc = stage_booter_tu102_pio(fw_load, &d->tu102_booter_load_buf,
+				    &d->tu102_booter_load_size,
+				    &d->tu102_booter_load_params);
+	if (rc)
+		goto out_tmp;
+	rc = stage_booter_tu102_pio(fw_unload, &d->tu102_booter_unload_buf,
+				    &d->tu102_booter_unload_size,
+				    &d->tu102_booter_unload_params);
+	if (rc)
+		goto out_tmp;
+	pr_info("vgpu_rs: M3.1 TU10x staged booter_load (0x%x B) & booter_unload (0x%x B)\n",
+		d->tu102_booter_load_size, d->tu102_booter_unload_size);
+
+	/* 5. Allocate boot args, bootloader, signature, Radix3, logs, and 129-page queue. */
+	rc = chunk_alloc(d->pdev, &d->wpr_meta, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->libos_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->gsp_args, 1, true);
+	if (rc)
+		goto out_tmp;
+	rc = chunk_alloc(d->pdev, &d->fmc,
+			 DIV_ROUND_UP(bl_desc.image_size, VGPU_PAGE_SIZE), true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->fmc.va, fw_bl->data + bl_desc.image_off, bl_desc.image_size);
+
+	rc = chunk_alloc(d->pdev, &d->signature, 1, true);
+	if (rc)
+		goto out_tmp;
+	memcpy(d->signature.va, fw_gsp->data + elf.sig_off, (size_t)elf.sig_size);
+
+	rc = radix3_build(d->pdev, &d->radix3, fw_gsp->data + elf.fwimage_off,
+			  elf.fwimage_size);
+	if (rc)
+		goto out_tmp;
+
+	rc = alloc_log_chunk(d->pdev, &d->login, false);
+	if (rc)
+		goto out_tmp;
+	rc = alloc_log_chunk(d->pdev, &d->logrm, false);
+	if (rc)
+		goto out_tmp;
+
+	rc = queue_init(d->pdev, &d->queue);
+	if (rc)
+		goto out_tmp;
+
+	/* 6. Encode GspFwWprMeta, LibosArgs, and GspArgs in Rust. */
+	rc = vgpu_wpr_encode_libos_args(chunk_page_dma(&d->login, 0),
+					chunk_page_dma(&d->logrm, 0),
+					d->gsp_args.dma,
+					d->libos_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_wpr_encode_gsp_args(chunk_page_dma(&d->queue, 0),
+				      d->gsp_args.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+	rc = vgpu_wpr_encode_meta(&wpr,
+				  chunk_page_dma(&d->radix3.table, 0),
+				  elf.fwimage_size,
+				  d->fmc.dma, bl_desc.image_size,
+				  d->signature.dma, elf.sig_size,
+				  bl_desc.monitor_code_off,
+				  bl_desc.monitor_data_off,
+				  bl_desc.manifest_off,
+				  d->wpr_meta.va, VGPU_PAGE_SIZE);
+	if (rc != VGPU_OK)
+		goto out_tmp;
+
+	/* 7. Stage 3c: FWSEC-FRTS via direct Falcon PIO (brings WPR2 up). */
+	d->gsp_booted = true;
+	dma_wmb();
+	rc = vgpu_boot_fwsec_frts_tu102(&d->boot, &mmio, &clk,
+					d->tu102_fwsec_frts_buf, d->tu102_fwsec_frts_size,
+					&d->tu102_fwsec_frts_params);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x Stage 3c FWSEC-FRTS FAILED rc=%d SCRATCH_0E=0x%08x WPR2_LO=0x%08x WPR2_HI=0x%08x\n",
+		       rc, kmod_mmio_read32(d, 0x1438u),
+		       kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		       kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: TU10x Stage 3c FWSEC-FRTS PASS (WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
+
+	/* 8. Pre-boot PTIMER + fn 72 (GspSystemInfo) + fn 73 (SET_REGISTRY). */
+	sys_info_buf = kzalloc(1024, GFP_KERNEL);
+	reg_buf = kzalloc(2048, GFP_KERNEL);
+	if (!sys_info_buf || !reg_buf) {
+		rc = -ENOMEM;
+		goto err_hw;
+	}
+	fill_system_info_params(&sys_params, d->pdev);
+	rc = vgpu_wpr_encode_system_info(&sys_params, sys_info_buf, 1024,
+					 &sys_info_len);
+	if (rc != VGPU_OK)
+		goto err_hw;
+	rc = vgpu_wpr_encode_default_registry(reg_buf, 2048, &reg_len);
+	if (rc != VGPU_OK)
+		goto err_hw;
+
+	rc = vgpu_boot_preboot_rpcs(&d->boot, &mmio, &clk, &qops,
+				    sys_info_buf, sys_info_len,
+				    reg_buf, reg_len);
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	sys_info_buf = NULL;
+	reg_buf = NULL;
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x preboot RPCs FAILED rc=%d\n", rc);
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: TU10x preboot PTIMER + fn72 (%zu B) + fn73 (%zu B) queued\n",
+		sys_info_len, reg_len);
+
+	/* 9. Stage 3d: Booter Load on SEC2 -> GSP RISC-V active (0x111240 bit 0). */
+	dma_wmb();
+	rc = vgpu_boot_booter_load_tu102(&d->boot, &mmio, &clk,
+					 bl_desc.app_version,
+					 d->libos_args.dma, d->wpr_meta.dma,
+					 d->tu102_booter_load_buf, d->tu102_booter_load_size,
+					 &d->tu102_booter_load_params);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x Stage 3d Booter Load FAILED rc=%d SEC2_M0=0x%08x RISCV_STATUS=0x%08x\n",
+		       rc, kmod_mmio_read32(d, 0x840040u),
+		       kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
+		goto err_hw;
+	}
+	pr_info("vgpu_rs: TU10x Stage 3d Booter Load PASS (RISCV_STATUS=0x%08x)\n",
+		kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
+
+	/* 10. Stage 3e: RUN_CPU_SEQUENCER + CORE_RESUME -> INIT_DONE. */
+	rc = kmod_wait_gsp_init_done(d, &mmio, &clk, &qops, bl_desc.app_version);
+	if (rc != VGPU_OK) {
+		pr_err("vgpu_rs: TU10x Stage 3e INIT_DONE FAILED rc=%d state=%u RISCV_STATUS=0x%08x\n",
+		       rc, vgpu_boot_state(&d->boot),
+		       kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl));
+		goto err_hw;
+	}
+
+	pr_info("vgpu_rs: M3.1 TU10x 570.144 GSP-RM INIT_DONE PASS on %s (state=%u WPR2_LO=0x%08x WPR2_HI=0x%08x)\n",
+		pci_name(d->pdev), vgpu_boot_state(&d->boot),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_lo),
+		kmod_mmio_read32(d, d->chip.reg_wpr2_addr_hi));
+
+	/* 11. M4: Live host RM probe + root client + FB region discovery + Verus FbHeap. */
+	rc = run_m4_post_init(d, fb_bytes, wpr.non_wpr_heap_offset);
+	if (rc)
+		goto err_hw;
+	return 0;
+
+err_hw:
+	kfree(sys_info_buf);
+	kfree(reg_buf);
+	run_teardown_if_needed(d);
+out_tmp:
+	vfree(rom_buf);
+	free_boot_staging(d);
+	return rc;
+}
+
 static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 			      const struct firmware *fw_gsp,
 			      const struct firmware *fw_bl,
@@ -2655,7 +2987,7 @@ static void vgpu_rs_try_rebar_bar1(struct pci_dev *pdev)
 		if (cmd & PCI_COMMAND_MEMORY)
 			pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MEMORY);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 15, 0) || defined(VGPU_PCI_RESIZE_4ARG)
 		rc = pci_resize_resource(pdev, 1, order, 0);
 #else
 		if (pdev->resource[1].parent)
@@ -2843,7 +3175,12 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	dbg = d->chip.reg_fuse_gsp_debug_dis ? kmod_mmio_read32(d, d->chip.reg_fuse_gsp_debug_dis) : 0;
 	gsp_fuse = d->chip.reg_gsp_ucode_fuse0 ? kmod_mmio_read32(d, d->chip.reg_gsp_ucode_fuse0) : 0;
 	sec2_fuse = d->chip.reg_sec2_ucode_fuse0 ? kmod_mmio_read32(d, d->chip.reg_sec2_ucode_fuse0) : 0;
-	fb_bytes = (uint64_t)fb_mb << 20;
+	if (fb_mb == 0 && d->chip.reg_local_memory_range != 0) {
+		fb_bytes = vgpu_decode_local_memory_range(lmr);
+		fb_mb = (uint32_t)(fb_bytes >> 20);
+	} else {
+		fb_bytes = (uint64_t)fb_mb << 20;
+	}
 
 	pr_info("vgpu_rs: %s CLEAN chip=0x%x series=%u profile=%u boot0=0x%08x boot42=0x%08x fb=%u MiB (lmr=0x%08x) gfw=0x%08x dbg_fuse=0x%x gsp_fuse=0x%x sec2_fuse=0x%x\n",
 		pci_name(d->pdev), d->chip.chip_id, d->chip.series, d->chip.profile_id,
@@ -2908,6 +3245,13 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 				goto out_fw;
 			}
 			rc = run_m3_1_gb202_boot(d, fw_gsp, fw_bl, fw_fmc, fb_bytes);
+		} else if (d->chip.boot_protocol == VGPU_BOOT_PROTO_TURING_GSP) {
+			if (!fw_load || !fw_unload) {
+				rc = -EOPNOTSUPP;
+				goto out_fw;
+			}
+			rc = run_m3_1_tu102_boot(d, fw_gsp, fw_bl, fw_load, fw_unload,
+						 fb_bytes);
 		} else {
 			if (!fw_load || !fw_unload) {
 				rc = -EOPNOTSUPP;
@@ -2961,6 +3305,10 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 		pci_release_region(d->pdev, 0);
 	if (d->dev_enabled && !d->boot_leaked)
 		pci_disable_device(d->pdev);
+	if (d->devres_grp) {
+		devres_release_group(&d->pdev->dev, d->devres_grp);
+		d->devres_grp = NULL;
+	}
 	if (d->pm_locked && !d->boot_leaked) {
 		power_unlock_dev(d->pdev, d->pdev_rpm_was_auto);
 		power_unlock_dev(d->sibling, d->sibling_rpm_was_auto);
@@ -3057,6 +3405,10 @@ static int __init vgpu_rs_init(void)
 	msleep(50);
 
 	device_release_driver(&d->pdev->dev);
+	/* Open a devres group on the unbound pci_dev so firmware_loader devm_fw_name
+	 * entries attached during request_firmware() are cleanly released on unload;
+	 * otherwise subsequent pci_driver probes fail with "Resources present before probing". */
+	d->devres_grp = devres_open_group(&d->pdev->dev, NULL, GFP_KERNEL);
 
 	rc = probe_target_gpu(d);
 	if (rc) {
@@ -3084,4 +3436,4 @@ module_exit(vgpu_rs_exit);
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("open-iov-lab-rs");
-MODULE_DESCRIPTION("Verus-verified GA102 VRAM-only vGPU (M3.1 GSP-RM boot)");
+MODULE_DESCRIPTION("Verus-verified NVIDIA vGPU (Turing/Ampere/Ada/Blackwell GSP-RM)");

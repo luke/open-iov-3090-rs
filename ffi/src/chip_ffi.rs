@@ -13,7 +13,7 @@ use core::ptr;
 
 use vgpu_core::arch::{
     VGPU_PROFILE_AD102_RTX4090, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB10_DGX_SPARK,
-    VGPU_PROFILE_GB202_RTX5090, VGPU_PROFILE_NONE, profile_to_id,
+    VGPU_PROFILE_GB202_RTX5090, VGPU_PROFILE_NONE, VGPU_PROFILE_TU102_RTX2080TI, profile_to_id,
 };
 use vgpu_hw::chip::{
     ChipDetectError, ChipProbeInput, RegReadState, detect_chip, firmware_manifest_for_id,
@@ -39,6 +39,8 @@ pub const VGPU_CHIP_PROFILE_GB202_RTX5090: u32 = VGPU_PROFILE_GB202_RTX5090;
 pub const VGPU_CHIP_PROFILE_GB10_DGX_SPARK: u32 = VGPU_PROFILE_GB10_DGX_SPARK;
 /// Wire/FFI `profile_id` for the Ada Lovelace `AD10x` (`570.144`, GMMU v2) family profile.
 pub const VGPU_CHIP_PROFILE_AD102_RTX4090: u32 = VGPU_PROFILE_AD102_RTX4090;
+/// Wire/FFI `profile_id` for the Turing `TU10x`/`TU11x` (`570.144`, GMMU v2) family profile.
+pub const VGPU_CHIP_PROFILE_TU102_RTX2080TI: u32 = VGPU_PROFILE_TU102_RTX2080TI;
 
 /// Wire/FFI firmware manifest ID: no manifest (unsupported chip).
 pub const VGPU_FW_MANIFEST_NONE: u32 = 0;
@@ -50,6 +52,10 @@ pub const VGPU_FW_MANIFEST_GB202_570_144: u32 = 2;
 pub const VGPU_FW_MANIFEST_GB20B_580: u32 = 3;
 /// Wire/FFI firmware manifest ID: AD102 `570.144`.
 pub const VGPU_FW_MANIFEST_AD102_570_144: u32 = 4;
+/// Wire/FFI firmware manifest ID: TU10x (`TU102`/`TU104`/`TU106`) `570.144`.
+pub const VGPU_FW_MANIFEST_TU102_570_144: u32 = 5;
+/// Wire/FFI firmware manifest ID: TU11x (`TU116`/`TU117`) `570.144`.
+pub const VGPU_FW_MANIFEST_TU116_570_144: u32 = 6;
 
 /// Wire/FFI memory model: discrete framebuffer (`BAR1` + `FbHeap`).
 pub const VGPU_MEM_MODEL_DISCRETE_FB: u8 = 1;

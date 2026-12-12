@@ -59,6 +59,10 @@ use crate::gb202::{
     REG_GB202_THERM_I2CS_SCRATCH, fsp_boot_gsp_fmc, fsp_clear_frts_sysmem, gb202_wait_gsp_halt,
     seed_gb202_sys_timer,
 };
+use crate::tu102::{
+    REG_TU102_FUSE_GSP_DEBUG_DIS, REG_TU102_GSP_RISCV_STATUS, TU102_RISCV_STATUS_ACTIVE_BIT,
+    Tu102DirectParams, is_tu10x_boot0, tu102_falcon_exec_direct, tu102_falcon_reset,
+};
 use crate::rpc_codec::{
     EV_INIT_DONE, EV_RUN_CPU_SEQUENCER, FN_GSP_SET_SYSTEM_INFO, FN_SET_REGISTRY,
     FN_UNLOADING_GUEST_DRIVER, QUEUE_ELEM_SIZE, RpcHeader, decode_record, encode_record,
@@ -328,6 +332,24 @@ impl HostBootFsm {
 
         let boot0 = read_mmio_checked(mmio, REG_PMC_BOOT_0)?;
         match self.profile {
+            SupportedProfile::Tu102Rtx2080Ti => {
+                if !is_tu10x_boot0(boot0) {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::UnsupportedHardware);
+                }
+
+                let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+                if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+
+                let riscv_st = read_mmio_checked(mmio, REG_TU102_GSP_RISCV_STATUS)?;
+                if (riscv_st & TU102_RISCV_STATUS_ACTIVE_BIT) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::DirtyBoard);
+                }
+            }
             SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090 => {
                 let silicon_ok = match self.profile {
                     SupportedProfile::Ga102Rtx3090 => is_ga10x_boot0(boot0),
@@ -678,6 +700,101 @@ impl HostBootFsm {
         Ok(fuse_ver)
     }
 
+    /// **Stage 3c (real Turing `TU10x`/`TU11x` FWSEC-FRTS via direct Falcon PIO):**
+    ///
+    /// Waits for GFW boot completion, verifies `HWCFG2.RISCV_PRESENT` and
+    /// production debug fuse (`0x2174c`), resets GSP Falcon (`kflcnReset_TU102`),
+    /// loads and executes the staged FWSEC V2 image via direct Falcon PIO, and
+    /// verifies `VBIOS_SCRATCH_0E` and `WPR2_ADDR_HI/LO`.
+    pub fn step_tu102_fwsec_frts_pio<M: Mmio, C: Clock>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        image: &[u8],
+        params: &Tu102DirectParams,
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Tu102Rtx2080Ti
+            || self.state != HostBootState::BoardClean
+        {
+            return Err(HwError::InvalidParam);
+        }
+
+        let wpr2_hi_pre = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        if (wpr2_hi_pre.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+            self.state = HostBootState::Faulted;
+            return Err(HwError::DirtyBoard);
+        }
+
+        let gfw_start = clock.mono_us();
+        let mut gfw_waited: u64 = 0;
+        loop {
+            let cpuctl = read_mmio_checked(mmio, REG_GSP_CPUCTL)?;
+            let plm = read_mmio_checked(mmio, REG_GFW_BOOT_PLM)?;
+            let prog = read_mmio_checked(mmio, REG_GFW_BOOT_PROGRESS)?;
+            if (cpuctl & FALCON_CPUCTL_HALTED) != 0
+                && (plm & GFW_PLM_LEVEL0) != 0
+                && (prog & GFW_BOOT_PROGRESS_MASK) == GFW_BOOT_PROGRESS_OK
+            {
+                break;
+            }
+            let elapsed = clock.mono_us().saturating_sub(gfw_start);
+            if elapsed >= GFW_BOOT_TIMEOUT_US || gfw_waited >= GFW_BOOT_TIMEOUT_US {
+                return Err(HwError::Timeout);
+            }
+            clock.delay_us(1_000);
+            gfw_waited = gfw_waited.saturating_add(1_000);
+        }
+
+        let hwcfg2 = read_mmio_checked(mmio, REG_GSP_HWCFG2)?;
+        if (hwcfg2 & FALCON_HWCFG2_RISCV_PRESENT) == 0 {
+            return Err(HwError::UnsupportedHardware);
+        }
+
+        let dbg_fuse = read_mmio_checked(mmio, REG_TU102_FUSE_GSP_DEBUG_DIS)?;
+        if (dbg_fuse & FUSE_DEBUG_DIS_PROD_BIT) == 0 {
+            return Err(HwError::UnsupportedHardware);
+        }
+
+        tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, self.boot_0)?;
+        tu102_falcon_exec_direct(
+            mmio,
+            clock,
+            GSP_FALCON_BASE,
+            image,
+            params,
+            None,
+            None,
+            BROM_HALT_TIMEOUT_US,
+        )?;
+
+        let scratch_0e = read_mmio_checked(mmio, REG_VBIOS_SCRATCH_0E)?;
+        let frts_err = scratch_0e.wrapping_shr(16);
+        if frts_err != 0 {
+            return Err(HwError::GspStatus(frts_err));
+        }
+
+        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_hi_val = wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_hi_val == 0 {
+            return Err(HwError::GspStatus(wpr2_hi));
+        }
+
+        let wpr2_lo = read_mmio_checked(mmio, REG_WPR2_ADDR_LO)?;
+        let wpr2_lo_val = wpr2_lo.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_lo_val == 0 {
+            return Err(HwError::GspStatus(wpr2_lo));
+        }
+        if let Some(layout) = self.wpr_layout {
+            let expected = layout.expected_frts_wpr2_lo_val();
+            if u64::from(wpr2_lo_val) != expected {
+                return Err(HwError::GspStatus(wpr2_lo));
+            }
+        }
+
+        self.state = HostBootState::FwsecFrtsDone;
+        Ok(())
+    }
+
     /// **Stage 3d (pre-boot RPCs):** Seeds PTIMER and queues fn 72
     /// (`GSP_SET_SYSTEM_INFO`) and fn 73 (`SET_REGISTRY`) **before** Booter Load.
     ///
@@ -693,9 +810,9 @@ impl HostBootFsm {
         registry_payload: &[u8],
     ) -> Result<(), HwError> {
         let valid_state = match self.profile {
-            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090 => {
-                self.state == HostBootState::FwsecFrtsDone
-            }
+            SupportedProfile::Ga102Rtx3090
+            | SupportedProfile::Ad102Rtx4090
+            | SupportedProfile::Tu102Rtx2080Ti => self.state == HostBootState::FwsecFrtsDone,
             SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark => {
                 self.state == HostBootState::BoardClean
             }
@@ -704,11 +821,12 @@ impl HostBootFsm {
             return Err(HwError::InvalidParam);
         }
 
-        // Seed timer: GA102, AD102 & GB20B write PTIMER (0x9410/0x9400) if PLM bit 4 set;
+        // Seed timer: TU102, GA102, AD102 & GB20B write PTIMER (0x9410/0x9400) if PLM bit 4 set;
         // GB202 programs SCI_SYS_TIMER_OFFSET (0x118df8/0x118df4).
         match self.profile {
             SupportedProfile::Ga102Rtx3090
             | SupportedProfile::Ad102Rtx4090
+            | SupportedProfile::Tu102Rtx2080Ti
             | SupportedProfile::Gb10DgxSpark => {
                 let ptimer_plm = read_mmio_checked(mmio, REG_PTIMER_PLM)?;
                 if (ptimer_plm & PTIMER_PLM_WRITE_BIT) != 0 {
@@ -863,6 +981,67 @@ impl HostBootFsm {
         self.sec2_sig_idx = u8::try_from(fuse_ver).ok();
         self.state = HostBootState::BooterLoaded;
         Ok(fuse_ver)
+    }
+
+    /// **Stage 3d (real Turing `TU10x`/`TU11x` Booter Load via SEC2 direct Falcon PIO):**
+    ///
+    /// Resets GSP Falcon (`kflcnResetIntoRiscv_TU102` — no `BCR_CTRL`), writes
+    /// `libos_args_dma` to GSP `MAILBOX0/1`, resets SEC2, loads and executes
+    /// the AES-128-patched `booter_load` via direct PIO with `wpr_meta_dma` in
+    /// SEC2 `MAILBOX0/1`, verifies `SEC2 MB0 == 0`, writes `GSP FALCON_OS =
+    /// app_version`, and polls `0x111240` bit 0 (`RISCV_STATUS.ACTIVE`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_tu102_booter_load_pio<M: Mmio, C: Clock>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        app_version: u32,
+        libos_args_dma: u64,
+        wpr_meta_dma: u64,
+        image: &[u8],
+        params: &Tu102DirectParams,
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Tu102Rtx2080Ti
+            || self.state != HostBootState::PrebootRpcsQueued
+        {
+            return Err(HwError::InvalidParam);
+        }
+
+        tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, self.boot_0)?;
+        let (libos_lo, libos_hi) = split_u64_le(libos_args_dma);
+        mmio.write32(REG_GSP_MAILBOX0, libos_lo);
+        mmio.write32(REG_GSP_MAILBOX1, libos_hi);
+
+        tu102_falcon_reset(mmio, clock, SEC2_FALCON_BASE, self.boot_0)?;
+        let (mut mb0, mut mb1) = split_u64_le(wpr_meta_dma);
+        tu102_falcon_exec_direct(
+            mmio,
+            clock,
+            SEC2_FALCON_BASE,
+            image,
+            params,
+            Some(&mut mb0),
+            Some(&mut mb1),
+            BROM_HALT_TIMEOUT_US,
+        )?;
+
+        if mb0 != 0 {
+            self.state = HostBootState::Faulted;
+            return Err(HwError::GspStatus(mb0));
+        }
+
+        mmio.write32(REG_GSP_FALCON_OS, app_version);
+        poll_reg(
+            mmio,
+            clock,
+            REG_TU102_GSP_RISCV_STATUS,
+            RISCV_ACTIVE_TIMEOUT_US,
+            1_000,
+            |v| (v & TU102_RISCV_STATUS_ACTIVE_BIT) != 0,
+        )?;
+
+        self.state = HostBootState::BooterLoaded;
+        Ok(())
     }
 
     /// **Stage 3d (GB202 Blackwell FSP Chain-of-Trust -> GSP-FMC boot):**
@@ -1240,6 +1419,116 @@ impl HostBootFsm {
         Ok(())
     }
 
+    /// **Real Turing `TU10x`/`TU11x` Clean Teardown (direct Falcon PIO path):**
+    ///
+    /// 1. When GSP-RM is running (`RmInitDone`), submits `fn 47`
+    ///    (`UNLOADING_GUEST_DRIVER`), waits for `GSP MAILBOX0 == 0x8000_0000`,
+    ///    and quiesces GSP Falcon (`tu102_falcon_reset`).
+    /// 2. When WPR2 is still up, executes FWSEC-SB (`0x19`) on GSP Falcon and
+    ///    Booter Unload on SEC2 Falcon with `MAILBOX0 = MAILBOX1 = 0xff`.
+    /// 3. Verifies `WPR2_ADDR_HI == 0` and `RISCV_STATUS` (`0x111240`) bit 0 == 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn teardown_tu102_pio<M: Mmio, C: Clock, Q: GspQueue>(
+        &mut self,
+        mmio: &mut M,
+        clock: &mut C,
+        queue: &mut Q,
+        fwsec_sb_image: &[u8],
+        fwsec_sb_params: &Tu102DirectParams,
+        unload_image: &[u8],
+        unload_params: &Tu102DirectParams,
+    ) -> Result<(), HwError> {
+        if self.profile != SupportedProfile::Tu102Rtx2080Ti {
+            return Err(HwError::InvalidParam);
+        }
+        match self.state {
+            HostBootState::TornDown => return Ok(()),
+            HostBootState::Faulted => return Err(HwError::QuarantineRequired),
+            HostBootState::Unchecked | HostBootState::BoardClean => {
+                let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+                if (wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK) != 0 {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::QuarantineRequired);
+                }
+                self.state = HostBootState::TornDown;
+                return Ok(());
+            }
+            HostBootState::RmInitDone => {
+                let unload_payload = [0u8; UNLOAD_PAYLOAD_SIZE];
+                self.submit_host_rpc(mmio, queue, FN_UNLOADING_GUEST_DRIVER, &unload_payload)?;
+                if let Err(err) = poll_reg(
+                    mmio,
+                    clock,
+                    REG_GSP_MAILBOX0,
+                    SUSPEND_TIMEOUT_US,
+                    10_000,
+                    |v| v == GSP_MAILBOX0_SUSPENDED,
+                ) {
+                    self.state = HostBootState::Faulted;
+                    return Err(err);
+                }
+                let _ = tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, self.boot_0);
+            }
+            HostBootState::BooterLoaded => {
+                let rv = read_mmio_checked(mmio, REG_TU102_GSP_RISCV_STATUS)?;
+                let mb0 = read_mmio_checked(mmio, REG_GSP_MAILBOX0)?;
+                if (rv & TU102_RISCV_STATUS_ACTIVE_BIT) != 0 && mb0 != GSP_MAILBOX0_SUSPENDED {
+                    self.state = HostBootState::Faulted;
+                    return Err(HwError::QuarantineRequired);
+                }
+                let _ = tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, self.boot_0);
+            }
+            HostBootState::FwsecFrtsDone | HostBootState::PrebootRpcsQueued => {}
+        }
+
+        let wpr2_now = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_val = wpr2_now.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        if wpr2_val != 0 {
+            if !fwsec_sb_image.is_empty() {
+                let _ = tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, self.boot_0);
+                let _ = tu102_falcon_exec_direct(
+                    mmio,
+                    clock,
+                    GSP_FALCON_BASE,
+                    fwsec_sb_image,
+                    fwsec_sb_params,
+                    None,
+                    None,
+                    BROM_HALT_TIMEOUT_US,
+                );
+            }
+
+            tu102_falcon_reset(mmio, clock, SEC2_FALCON_BASE, self.boot_0)?;
+            let mut mb0: u32 = 0xff;
+            let mut mb1: u32 = 0xff;
+            tu102_falcon_exec_direct(
+                mmio,
+                clock,
+                SEC2_FALCON_BASE,
+                unload_image,
+                unload_params,
+                Some(&mut mb0),
+                Some(&mut mb1),
+                BROM_HALT_TIMEOUT_US,
+            )?;
+            if mb0 != 0 {
+                self.state = HostBootState::Faulted;
+                return Err(HwError::GspStatus(mb0));
+            }
+        }
+
+        let wpr2_hi = read_mmio_checked(mmio, REG_WPR2_ADDR_HI)?;
+        let wpr2_hi_val = wpr2_hi.wrapping_shr(WPR2_ADDR_VAL_SHIFT) & WPR2_ADDR_VAL_MASK;
+        let rv_st = read_mmio_checked(mmio, REG_TU102_GSP_RISCV_STATUS)?;
+        if wpr2_hi_val != 0 || (rv_st & TU102_RISCV_STATUS_ACTIVE_BIT) != 0 {
+            self.state = HostBootState::Faulted;
+            return Err(HwError::QuarantineRequired);
+        }
+
+        self.state = HostBootState::TornDown;
+        Ok(())
+    }
+
     /// **Real GB202 Silicon Clean Teardown (`kgspTeardown_GH100`):**
     ///
     /// 1. When GSP-RM is running (`RmInitDone`), submits `fn 47`
@@ -1577,7 +1866,11 @@ impl HostBootFsm {
                 cursor.checked_add(8).ok_or(HwError::BadProtocol)
             }
             SEQ_OP_CORE_RESET => {
-                reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0)?;
+                if self.profile == SupportedProfile::Tu102Rtx2080Ti {
+                    tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, self.boot_0)?;
+                } else {
+                    reset_falcon_core(mmio, clock, GSP_FALCON_BASE, GSP_RISCV_BASE, self.boot_0)?;
+                }
                 falcon_disable_ctx_req(mmio, GSP_FALCON_BASE)?;
                 Ok(cursor)
             }
@@ -1597,13 +1890,23 @@ impl HostBootFsm {
                 Ok(cursor)
             }
             SEQ_OP_CORE_RESUME => {
-                exec_core_resume(
-                    mmio,
-                    clock,
-                    self.boot_0,
-                    step.ctx.app_version,
-                    step.ctx.libos_args_dma,
-                )?;
+                if self.profile == SupportedProfile::Tu102Rtx2080Ti {
+                    exec_core_resume_tu102(
+                        mmio,
+                        clock,
+                        self.boot_0,
+                        step.ctx.app_version,
+                        step.ctx.libos_args_dma,
+                    )?;
+                } else {
+                    exec_core_resume(
+                        mmio,
+                        clock,
+                        self.boot_0,
+                        step.ctx.app_version,
+                        step.ctx.libos_args_dma,
+                    )?;
+                }
                 Ok(cursor)
             }
             _ => Err(HwError::BadProtocol),
@@ -2083,6 +2386,51 @@ fn exec_core_resume<M: Mmio, C: Clock>(
         RISCV_ACTIVE_TIMEOUT_US,
         1_000,
         |v| (v & RISCV_CPUCTL_ACTIVE_STAT) != 0,
+    )?;
+    Ok(())
+}
+
+/// Turing `SEQ_OP_CORE_RESUME` (`kgspExecuteSequencerCommand_TU102`): resets
+/// GSP via `tu102_falcon_reset` (no `BCR_CTRL`), programs `MAILBOX0/1 =
+/// libos_args_dma`, starts SEC2, polls `BSI_SECURE_SCRATCH_14` bit 26, checks
+/// `SEC2 MB0 == 0`, writes `FALCON_OS = app_version`, and polls `0x111240` bit 0.
+fn exec_core_resume_tu102<M: Mmio, C: Clock>(
+    mmio: &mut M,
+    clock: &mut C,
+    pmc_boot_0: u32,
+    app_version: u32,
+    libos_args_dma: u64,
+) -> Result<(), HwError> {
+    tu102_falcon_reset(mmio, clock, GSP_FALCON_BASE, pmc_boot_0)?;
+    let (mb_lo, mb_hi) = split_u64_le(libos_args_dma);
+    mmio.write32(REG_GSP_MAILBOX0, mb_lo);
+    mmio.write32(REG_GSP_MAILBOX1, mb_hi);
+
+    falcon_start_cpu(mmio, SEC2_FALCON_BASE)?;
+
+    poll_reg(
+        mmio,
+        clock,
+        REG_BSI_SECURE_SCRATCH_14,
+        CORE_RESUME_TIMEOUT_US,
+        1_000,
+        |v| (v & BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF) != 0,
+    )?;
+
+    let sec2_mb0 = read_mmio_checked(mmio, REG_SEC2_MAILBOX0)?;
+    if sec2_mb0 != 0 {
+        return Err(HwError::GspStatus(sec2_mb0));
+    }
+
+    mmio.write32(REG_GSP_FALCON_OS, app_version);
+
+    poll_reg(
+        mmio,
+        clock,
+        REG_TU102_GSP_RISCV_STATUS,
+        RISCV_ACTIVE_TIMEOUT_US,
+        1_000,
+        |v| (v & TU102_RISCV_STATUS_ACTIVE_BIT) != 0,
     )?;
     Ok(())
 }

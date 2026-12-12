@@ -19,6 +19,10 @@ use vgpu_hw::gb10::{
 use vgpu_hw::gb202::{
     GB202_GSP_SIG_SECTION, encode_gb202_wpr_meta, encode_gsp_fmc_boot_params, parse_fmc_elf,
 };
+use vgpu_hw::tu102::{
+    FwsecV2Desc, TU10X_GSP_SIG_SECTION, TU11X_GSP_SIG_SECTION, Tu102DirectParams,
+    build_tu102_booter_image, is_tu11x_chip_id, parse_vbios_fwsec_v2, stage_fwsec_v2_image,
+};
 use vgpu_hw::rpc_codec::decode_record;
 use vgpu_hw::wpr::{
     BootloaderOffsets, Gb202SystemInfoExt, GspSystemInfoParams, WPR_META_SIZE, WprSysmemAddrs,
@@ -1049,6 +1053,7 @@ pub unsafe extern "C" fn vgpu_fw_parse_elf_profile(
     let sig_name: &[u8] = match profile_from_id(profile_id) {
         Some(SupportedProfile::Ga102Rtx3090) => b".fwsignature_ga10x",
         Some(SupportedProfile::Ad102Rtx4090) => vgpu_hw::ga102::AD102_GSP_SIG_SECTION.as_bytes(),
+        Some(SupportedProfile::Tu102Rtx2080Ti) => TU10X_GSP_SIG_SECTION.as_bytes(),
         Some(SupportedProfile::Gb202Rtx5090) => GB202_GSP_SIG_SECTION.as_bytes(),
         Some(SupportedProfile::Gb10DgxSpark) => GB20B_GSP_SIG_SECTION.as_bytes(),
         None => return VGPU_ERR_UNSUPPORTED,
@@ -1908,6 +1913,554 @@ pub unsafe extern "C" fn vgpu_boot_teardown_gb20b(
     let rx = unsafe { core::slice::from_raw_parts_mut(rx_buf, rx_buf_len) };
 
     match fsm.teardown_gb20b(&mut c_mmio, &mut c_clock, &mut c_queue, rx) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Turing TU10x/TU11x (570.144) Firmware/VBIOS & Direct Falcon PIO Boot Exports
+// ---------------------------------------------------------------------------
+
+/// C-layout mirror of [`Tu102DirectParams`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VgpuTu102DirectParams {
+    /// Byte offset of non-secure IMEM code in the staged image.
+    pub imem_ns_off: u32,
+    /// Size in bytes of non-secure IMEM code.
+    pub imem_ns_size: u32,
+    /// Virtual IMEM tag base for non-secure code.
+    pub imem_ns_tag: u32,
+    /// Byte offset of heavy-secure IMEM code in the staged image.
+    pub imem_sec_off: u32,
+    /// Size in bytes of heavy-secure IMEM code.
+    pub imem_sec_size: u32,
+    /// Virtual IMEM tag base for secure code.
+    pub imem_sec_tag: u32,
+    /// Byte offset of DMEM data in the staged image.
+    pub dmem_off: u32,
+    /// Size in bytes of DMEM data.
+    pub dmem_size: u32,
+    /// Physical DMEM destination offset.
+    pub dmem_pa: u32,
+    /// Entry point written to `FALCON_BOOTVEC`.
+    pub bootvec: u32,
+}
+
+/// C-layout mirror of [`FwsecV2Desc`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VgpuFwsecV2Desc {
+    /// FWSEC application ID (`0x85` prod).
+    pub app_id: u32,
+    /// Target engine ID.
+    pub target_id: u32,
+    /// Offset of V2 descriptor inside copied VBIOS ROM.
+    pub desc_offset: u32,
+    /// Descriptor size in bytes (`>= 60`).
+    pub desc_size: u32,
+    /// Entry point (`virtualEntry`).
+    pub virtual_entry: u32,
+    /// DMEM-mapper application interface offset inside DMEM.
+    pub interface_off: u32,
+    /// Physical IMEM base.
+    pub imem_phys_base: u32,
+    /// Total IMEM load size (`non_sec + sec`).
+    pub imem_load_size: u32,
+    /// Virtual IMEM base.
+    pub imem_virt_base: u32,
+    /// Virtual base of secure IMEM code.
+    pub imem_sec_base: u32,
+    /// Size in bytes of secure IMEM code.
+    pub imem_sec_size: u32,
+    /// DMEM payload offset relative to ucode start.
+    pub dmem_offset: u32,
+    /// Physical DMEM base.
+    pub dmem_phys_base: u32,
+    /// DMEM load size.
+    pub dmem_load_size: u32,
+    /// Required contiguous staging buffer length.
+    pub staged_size: u32,
+}
+
+const fn tu102_direct_to_c(p: Tu102DirectParams) -> VgpuTu102DirectParams {
+    VgpuTu102DirectParams {
+        imem_ns_off: p.imem_ns_off,
+        imem_ns_size: p.imem_ns_size,
+        imem_ns_tag: p.imem_ns_tag,
+        imem_sec_off: p.imem_sec_off,
+        imem_sec_size: p.imem_sec_size,
+        imem_sec_tag: p.imem_sec_tag,
+        dmem_off: p.dmem_off,
+        dmem_size: p.dmem_size,
+        dmem_pa: p.dmem_pa,
+        bootvec: p.bootvec,
+    }
+}
+
+const fn tu102_direct_from_c(p: VgpuTu102DirectParams) -> Tu102DirectParams {
+    Tu102DirectParams {
+        imem_ns_off: p.imem_ns_off,
+        imem_ns_size: p.imem_ns_size,
+        imem_ns_tag: p.imem_ns_tag,
+        imem_sec_off: p.imem_sec_off,
+        imem_sec_size: p.imem_sec_size,
+        imem_sec_tag: p.imem_sec_tag,
+        dmem_off: p.dmem_off,
+        dmem_size: p.dmem_size,
+        dmem_pa: p.dmem_pa,
+        bootvec: p.bootvec,
+    }
+}
+
+const fn fwsec_v2_to_c(d: FwsecV2Desc) -> VgpuFwsecV2Desc {
+    VgpuFwsecV2Desc {
+        app_id: d.app_id,
+        target_id: d.target_id,
+        desc_offset: d.desc_offset,
+        desc_size: d.desc_size,
+        virtual_entry: d.virtual_entry,
+        interface_off: d.interface_off,
+        imem_phys_base: d.imem_phys_base,
+        imem_load_size: d.imem_load_size,
+        imem_virt_base: d.imem_virt_base,
+        imem_sec_base: d.imem_sec_base,
+        imem_sec_size: d.imem_sec_size,
+        dmem_offset: d.dmem_offset,
+        dmem_phys_base: d.dmem_phys_base,
+        dmem_load_size: d.dmem_load_size,
+        staged_size: d.staged_size,
+    }
+}
+
+const fn fwsec_v2_from_c(d: VgpuFwsecV2Desc) -> FwsecV2Desc {
+    FwsecV2Desc {
+        app_id: d.app_id,
+        target_id: d.target_id,
+        desc_offset: d.desc_offset,
+        desc_size: d.desc_size,
+        virtual_entry: d.virtual_entry,
+        interface_off: d.interface_off,
+        imem_phys_base: d.imem_phys_base,
+        imem_load_size: d.imem_load_size,
+        imem_virt_base: d.imem_virt_base,
+        imem_sec_base: d.imem_sec_base,
+        imem_sec_size: d.imem_sec_size,
+        dmem_offset: d.dmem_offset,
+        dmem_phys_base: d.dmem_phys_base,
+        dmem_load_size: d.dmem_load_size,
+        staged_size: d.staged_size,
+    }
+}
+
+/// Parses ELF64 RISC-V `gsp-570.144.bin` for a validated `(profile_id, chip_id)`
+/// pair (selecting `.fwsignature_tu11x` on `TU116`/`TU117` and
+/// `.fwsignature_tu10x` on `TU102`/`TU104`/`TU106`).
+///
+/// # Safety
+/// `elf` must be readable for `elf_len` bytes; `out` must be aligned and writable.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fw_parse_elf_chip_v1(
+    profile_id: u32,
+    chip_id: u32,
+    elf: *const u8,
+    elf_len: usize,
+    out: *mut VgpuElfSections,
+) -> i32 {
+    if elf.is_null() || elf_len == 0 || out.is_null() || !out.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let sig_name: &[u8] = match profile_from_id(profile_id) {
+        Some(SupportedProfile::Ga102Rtx3090) => b".fwsignature_ga10x",
+        Some(SupportedProfile::Ad102Rtx4090) => vgpu_hw::ga102::AD102_GSP_SIG_SECTION.as_bytes(),
+        Some(SupportedProfile::Tu102Rtx2080Ti) => {
+            if is_tu11x_chip_id(chip_id) {
+                TU11X_GSP_SIG_SECTION.as_bytes()
+            } else {
+                TU10X_GSP_SIG_SECTION.as_bytes()
+            }
+        }
+        Some(SupportedProfile::Gb202Rtx5090) => GB202_GSP_SIG_SECTION.as_bytes(),
+        Some(SupportedProfile::Gb10DgxSpark) => GB20B_GSP_SIG_SECTION.as_bytes(),
+        None => return VGPU_ERR_UNSUPPORTED,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees `elf` is readable for `elf_len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts(elf, elf_len) };
+    match parse_elf_gsp_sections_for_sig(slice, sig_name) {
+        Ok(s) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out` checked non-null and aligned.
+            unsafe {
+                ptr::write(
+                    out,
+                    VgpuElfSections {
+                        fwimage_off: s.fwimage_off,
+                        fwimage_size: s.fwimage_size,
+                        sig_off: s.sig_off,
+                        sig_size: s.sig_size,
+                    },
+                );
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Reads the VBIOS ROM via BAR0 PROM (`0x300000`) into `rom_buf[..rom_cap]`
+/// and locates the production Turing FWSEC V2 descriptor.
+///
+/// # Safety
+/// `mmio` callbacks and output buffers/pointers must be valid and aligned.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fw_read_vbios_fwsec_v2(
+    mmio: *const VgpuMmioOps,
+    rom_buf: *mut u8,
+    rom_cap: usize,
+    out_rom_len: *mut u32,
+    out_desc: *mut VgpuFwsecV2Desc,
+) -> i32 {
+    if rom_buf.is_null()
+        || rom_cap == 0
+        || out_rom_len.is_null()
+        || !out_rom_len.is_aligned()
+        || out_desc.is_null()
+        || !out_desc.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable `rom_buf[..rom_cap]`.
+    let dst = unsafe { core::slice::from_raw_parts_mut(rom_buf, rom_cap) };
+    let span = match read_vbios_from_prom(&c_mmio, dst) {
+        Ok(s) => s,
+        Err(e) => return map_hw_error(e),
+    };
+    let Ok(rom_len) = usize::try_from(span.size) else {
+        return VGPU_ERR_INVAL;
+    };
+    let Some(rom_slice) = dst.get(..rom_len) else {
+        return VGPU_ERR_BUF_TOO_SMALL;
+    };
+    match parse_vbios_fwsec_v2(rom_slice, span.expansion_rom_offset, false) {
+        Ok(desc) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out_rom_len` validated non-null and aligned above.
+            unsafe {
+                ptr::write(out_rom_len, span.size);
+            }
+            #[allow(unsafe_code)]
+            // SAFETY: `out_desc` validated non-null and aligned above.
+            unsafe {
+                ptr::write(out_desc, fwsec_v2_to_c(desc));
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Stages a Turing FWSEC V2 image (`is_sb == 0`: FRTS; `is_sb != 0`: SB) into
+/// `dst[..dst_cap]` and returns direct Falcon PIO execution parameters.
+///
+/// # Safety
+/// Buffers and pointers must be valid, aligned, and non-overlapping.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_fw_stage_fwsec_v2(
+    rom: *const u8,
+    rom_len: usize,
+    desc: *const VgpuFwsecV2Desc,
+    frts_offset: u64,
+    is_sb: u32,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_params: *mut VgpuTu102DirectParams,
+) -> i32 {
+    if rom.is_null()
+        || rom_len == 0
+        || desc.is_null()
+        || !desc.is_aligned()
+        || dst.is_null()
+        || dst_cap == 0
+        || out_params.is_null()
+        || !out_params.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `desc` validated non-null and aligned.
+    let d = fwsec_v2_from_c(unsafe { ptr::read(desc) });
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees readable `rom[..rom_len]`.
+    let rom_slice = unsafe { core::slice::from_raw_parts(rom, rom_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable non-overlapping `dst[..dst_cap]`.
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(dst, dst_cap) };
+
+    let frts_cmd = encode_frts_cmd(frts_offset);
+    let sb_cmd = encode_sb_cmd();
+    let (cmd_id, payload): (u32, &[u8]) = if is_sb != 0 {
+        (FWSEC_CMD_SB, &sb_cmd)
+    } else {
+        (FWSEC_CMD_FRTS, &frts_cmd)
+    };
+    match stage_fwsec_v2_image(rom_slice, &d, cmd_id, payload, out_slice) {
+        Ok((params, _cmd_off)) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out_params` validated non-null and aligned.
+            unsafe {
+                ptr::write(out_params, tu102_direct_to_c(params));
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// Stages a Turing AES-128 `nvfw` booter (`booter_load` / `booter_unload`) into
+/// `dst[..dst_cap]` and returns direct Falcon PIO execution parameters.
+///
+/// # Safety
+/// Buffers and pointers must be valid, aligned, and non-overlapping.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_fw_stage_booter_tu102(
+    blob: *const u8,
+    blob_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+    out_params: *mut VgpuTu102DirectParams,
+) -> i32 {
+    if blob.is_null()
+        || blob_len == 0
+        || dst.is_null()
+        || dst_cap == 0
+        || out_params.is_null()
+        || !out_params.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees readable `blob[..blob_len]`.
+    let blob_slice = unsafe { core::slice::from_raw_parts(blob, blob_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees writable non-overlapping `dst[..dst_cap]`.
+    let out_slice = unsafe { core::slice::from_raw_parts_mut(dst, dst_cap) };
+    let booter = match parse_nvfw_booter(blob_slice) {
+        Ok(b) => b,
+        Err(e) => return map_hw_error(e),
+    };
+    match build_tu102_booter_image(blob_slice, &booter, out_slice) {
+        Ok(params) => {
+            #[allow(unsafe_code)]
+            // SAFETY: `out_params` validated non-null and aligned.
+            unsafe {
+                ptr::write(out_params, tu102_direct_to_c(params));
+            }
+            VGPU_OK
+        }
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Stage 3c (real Turing `TU10x`/`TU11x` FWSEC-FRTS via direct Falcon PIO).**
+///
+/// # Safety
+/// `ctx`, `mmio`, `clock`, `image[..image_len]`, and `params` must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_boot_fwsec_frts_tu102(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    image: *const u8,
+    image_len: usize,
+    params: *const VgpuTu102DirectParams,
+) -> i32 {
+    if image.is_null() || image_len == 0 || params.is_null() || !params.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees readable `image[..image_len]`.
+    let img = unsafe { core::slice::from_raw_parts(image, image_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: `params` validated non-null and aligned.
+    let p = tu102_direct_from_c(unsafe { ptr::read(params) });
+
+    match fsm.step_tu102_fwsec_frts_pio(&mut c_mmio, &mut c_clock, img, &p) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Stage 3d (real Turing `TU10x`/`TU11x` Booter Load via SEC2 direct Falcon PIO).**
+///
+/// # Safety
+/// `ctx`, `mmio`, `clock`, `image[..image_len]`, and `params` must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_boot_booter_load_tu102(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    app_version: u32,
+    libos_args_dma: u64,
+    wpr_meta_dma: u64,
+    image: *const u8,
+    image_len: usize,
+    params: *const VgpuTu102DirectParams,
+) -> i32 {
+    if image.is_null() || image_len == 0 || params.is_null() || !params.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees readable `image[..image_len]`.
+    let img = unsafe { core::slice::from_raw_parts(image, image_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: `params` validated non-null and aligned.
+    let p = tu102_direct_from_c(unsafe { ptr::read(params) });
+
+    match fsm.step_tu102_booter_load_pio(
+        &mut c_mmio,
+        &mut c_clock,
+        app_version,
+        libos_args_dma,
+        wpr_meta_dma,
+        img,
+        &p,
+    ) {
+        Ok(()) => VGPU_OK,
+        Err(e) => map_hw_error(e),
+    }
+}
+
+/// **Real Turing `TU10x`/`TU11x` Clean Teardown via direct Falcon PIO.**
+///
+/// # Safety
+/// All callback tables, staged buffers, and parameter pointers must be valid.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn vgpu_boot_teardown_tu102(
+    ctx: *mut VgpuHostBoot,
+    mmio: *const VgpuMmioOps,
+    clock: *const VgpuClockOps,
+    queue: *const VgpuQueueOps,
+    fwsec_sb_img: *const u8,
+    fwsec_sb_len: usize,
+    fwsec_sb_params: *const VgpuTu102DirectParams,
+    unload_img: *const u8,
+    unload_len: usize,
+    unload_params: *const VgpuTu102DirectParams,
+) -> i32 {
+    if unload_img.is_null()
+        || unload_len == 0
+        || unload_params.is_null()
+        || !unload_params.is_aligned()
+        || fwsec_sb_params.is_null()
+        || !fwsec_sb_params.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
+    let fsm = match unsafe { fsm_mut(ctx) } {
+        Ok(f) => f,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CMmio::from_ptr` validates callbacks.
+    let mut c_mmio = match unsafe { CMmio::from_ptr(mmio) } {
+        Ok(m) => m,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CClock::from_ptr` validates callbacks.
+    let mut c_clock = match unsafe { CClock::from_ptr(clock) } {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `CQueue::from_ptr` validates callbacks.
+    let mut c_queue = match unsafe { CQueue::from_ptr(queue) } {
+        Ok(q) => q,
+        Err(rc) => return rc,
+    };
+    #[allow(unsafe_code)]
+    let sb_slice = if !fwsec_sb_img.is_null() && fwsec_sb_len > 0 {
+        // SAFETY: Caller guarantees readable `fwsec_sb_img[..fwsec_sb_len]` when non-null.
+        unsafe { core::slice::from_raw_parts(fwsec_sb_img, fwsec_sb_len) }
+    } else {
+        &[]
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `fwsec_sb_params` validated non-null and aligned.
+    let sb_p = tu102_direct_from_c(unsafe { ptr::read(fwsec_sb_params) });
+    #[allow(unsafe_code)]
+    // SAFETY: Caller guarantees readable `unload_img[..unload_len]`.
+    let ul_slice = unsafe { core::slice::from_raw_parts(unload_img, unload_len) };
+    #[allow(unsafe_code)]
+    // SAFETY: `unload_params` validated non-null and aligned.
+    let ul_p = tu102_direct_from_c(unsafe { ptr::read(unload_params) });
+
+    match fsm.teardown_tu102_pio(
+        &mut c_mmio,
+        &mut c_clock,
+        &mut c_queue,
+        sb_slice,
+        &sb_p,
+        ul_slice,
+        &ul_p,
+    ) {
         Ok(()) => VGPU_OK,
         Err(e) => map_hw_error(e),
     }

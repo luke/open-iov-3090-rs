@@ -35,7 +35,7 @@ pub const GSP_SIGNATURE_SIZE: usize = 0x1000;
 const FWSEC_APP_ID_LIC: u32 = 0x05;
 
 /// FWSEC DMEM-mapper interface ID (`4`).
-const FWSEC_IFACE_ID_DMEMMAPPER: u32 = 4;
+pub(crate) const FWSEC_IFACE_ID_DMEMMAPPER: u32 = 4;
 
 /// `readVbiosDesc` flags (`2`) for FWSEC FRTS and SB commands.
 const FWSEC_READ_VBIOS_FLAGS: u32 = 2;
@@ -67,7 +67,7 @@ const ROM_DIR_SKIP: u32 = 4096;
 /// BIOS Information Table (`BIT`) constants.
 const BIT_ID: u32 = 0xb8ff;
 const BIT_SIGNATURE: u32 = 0x0054_4942;
-const BIT_TOKEN_FALCON_DATA: u32 = 0x70;
+pub(crate) const BIT_TOKEN_FALCON_DATA: u32 = 0x70;
 
 /// ELF64 RISC-V header constants.
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
@@ -928,7 +928,7 @@ impl FwsecV3Desc {
     }
 }
 
-fn find_bit_header(rom: &[u8]) -> Result<usize, HwError> {
+pub(crate) fn find_bit_header(rom: &[u8]) -> Result<usize, HwError> {
     if rom.len() < 12 {
         return Err(HwError::BadProtocol);
     }
@@ -962,7 +962,7 @@ fn find_bit_header(rom: &[u8]) -> Result<usize, HwError> {
     Err(HwError::BadProtocol)
 }
 
-fn fwsec_appid_wanted(app_id: u32, use_debug: bool) -> bool {
+pub(crate) fn fwsec_appid_wanted(app_id: u32, use_debug: bool) -> bool {
     if app_id == FWSEC_APP_ID_LIC {
         return true;
     }
@@ -1272,25 +1272,18 @@ pub fn stage_fwsec_v3_image(
     Ok((desc.brom_params(), sig_rel))
 }
 
-/// Patches the FWSEC DMEM-mapper interface inside a staged FWSEC V3 image for
+/// Patches the FWSEC DMEM-mapper interface inside a raw DMEM slice for
 /// `cmd_id` (`0x15` FRTS or `0x19` SB) and copies `cmd_payload` into its input
 /// buffer.
 ///
 /// Returns the DMEM offset of `cmd_in_buffer_offset`.
-pub fn patch_fwsec_dmem_cmd(
-    staged_image: &mut [u8],
-    desc: &FwsecV3Desc,
+pub fn patch_fwsec_dmem_slice(
+    dmem: &mut [u8],
+    interface_off: u32,
     cmd_id: u32,
     cmd_payload: &[u8],
 ) -> Result<u32, HwError> {
-    let dmem_start = u32_to_usize(desc.imem_load_size)?;
-    let dmem_len = u32_to_usize(desc.dmem_load_size)?;
-    let dmem_end = dmem_start.checked_add(dmem_len).ok_or(HwError::BadProtocol)?;
-    let dmem = staged_image
-        .get_mut(dmem_start..dmem_end)
-        .ok_or(HwError::BufferTooSmall)?;
-
-    let intf_off = u32_to_usize(desc.interface_off)?;
+    let intf_off = u32_to_usize(interface_off)?;
     let entry_count = usize::from(
         rd_u8(dmem, intf_off.checked_add(3).ok_or(HwError::BadProtocol)?)
             .ok_or(HwError::BadProtocol)?,
@@ -1336,6 +1329,26 @@ pub fn patch_fwsec_dmem_cmd(
         .copy_from_slice(cmd_payload);
 
     Ok(cmd_in_off_u32)
+}
+
+/// Patches the FWSEC DMEM-mapper interface inside a staged FWSEC V3 image for
+/// `cmd_id` (`0x15` FRTS or `0x19` SB) and copies `cmd_payload` into its input
+/// buffer.
+///
+/// Returns the DMEM offset of `cmd_in_buffer_offset`.
+pub fn patch_fwsec_dmem_cmd(
+    staged_image: &mut [u8],
+    desc: &FwsecV3Desc,
+    cmd_id: u32,
+    cmd_payload: &[u8],
+) -> Result<u32, HwError> {
+    let dmem_start = u32_to_usize(desc.imem_load_size)?;
+    let dmem_len = u32_to_usize(desc.dmem_load_size)?;
+    let dmem_end = dmem_start.checked_add(dmem_len).ok_or(HwError::BadProtocol)?;
+    let dmem = staged_image
+        .get_mut(dmem_start..dmem_end)
+        .ok_or(HwError::BufferTooSmall)?;
+    patch_fwsec_dmem_slice(dmem, desc.interface_off, cmd_id, cmd_payload)
 }
 
 /// Encodes the 48-byte FWSEC-FRTS (`0x15`) command (`READ_VBIOS_DESC` +

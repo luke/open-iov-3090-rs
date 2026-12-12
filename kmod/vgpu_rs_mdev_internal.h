@@ -288,6 +288,7 @@ struct vgpu_rs_mdev {
 	u64 rpc_alloc_min_gpa;     /* pin_lock-protected: conservative span for RPC_FN_ALLOC_MEMORY */
 	u64 rpc_alloc_max_gpa;
 	bool rpc_alloc_is_mem;     /* pin_lock-protected: active tx is RPC_FN_ALLOC_MEMORY (0x81) */
+	bool rpc_free_inflight;    /* pin_lock-protected: active RPC_FN_FREE (wakes alloc_wq) */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
 	bool unmap_inval_active;
@@ -573,6 +574,10 @@ struct vgpu_alloc_mem_entry {
 	u32 host_hc;
 	u64 lo;
 	u64 hi;
+	u64 pin_lo[16];
+	u64 pin_hi[16];
+	u32 pin_cnt;
+	bool pin_ovf;
 };
 
 struct vgpu_run_entry {

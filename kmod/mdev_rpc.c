@@ -812,7 +812,7 @@ static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res
 	if (fn_num == RPC_FN_GSP_RM_CONTROL && rpc_res == 0u) {
 		size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
 		if (len >= ctrl_hdr + 4u &&
-		    get_unaligned_le32(payload + 8u) == 0xc36f0109u &&
+		    get_unaligned_le32(payload + 8u) == 0xc36f010au &&
 		    get_unaligned_le32(payload + 12u) == 0u) {
 			u32 nhc = get_unaligned_le32(payload + 0u);
 			u32 nho = get_unaligned_le32(payload + 4u);
@@ -874,29 +874,32 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 				      vgpu_fault_consume(m->vm_id, m->generation,
 							 VGPU_FAULT_PRE_SUBMIT_CANCEL));
 		mutex_lock(&m->pin_lock);
-		/* Cancel overlapping unsubmitted ALLOC / ALLOC_MEMORY BEFORE firmware sees its pins. */
-		if (inject_cancel || m->rpc_alloc_canceled ||
-		    (m->unmap_inval_active &&
-		     mdev_rpc_alloc_overlaps_locked(m, m->unmap_inval_lo, m->unmap_inval_hi))) {
-			mutex_unlock(&m->pin_lock);
-			return VGPU_ERR_PRE_SUBMIT_CANCELED;
+		if (m->rpc_alloc_inflight) {
+			/* Cancel overlapping unsubmitted ALLOC / ALLOC_MEMORY BEFORE firmware sees its pins. */
+			if (inject_cancel || m->rpc_alloc_canceled ||
+			    (m->unmap_inval_active &&
+			     mdev_rpc_alloc_overlaps_locked(m, m->unmap_inval_lo, m->unmap_inval_hi))) {
+				mutex_unlock(&m->pin_lock);
+				return VGPU_ERR_PRE_SUBMIT_CANCELED;
+			}
+			if (tx_len >= 12u) {
+				m->rpc_alloc_host_hc = get_unaligned_le32(tx + 0u);
+				m->rpc_alloc_hp = get_unaligned_le32(tx + 4u);
+				m->rpc_alloc_ho = get_unaligned_le32(tx + 8u);
+			}
+			m->rpc_alloc_submitted = true;
+			m->rpc_alloc_committed = false;
+			m->rpc_alloc_definitely_rejected = false;
+			m->rpc_alloc_ambiguous_reply = false;
 		}
-		if (tx_len >= 12u) {
-			m->rpc_alloc_host_hc = get_unaligned_le32(tx + 0u);
-			m->rpc_alloc_hp = get_unaligned_le32(tx + 4u);
-			m->rpc_alloc_ho = get_unaligned_le32(tx + 8u);
-		}
-		m->rpc_alloc_submitted = true;
-		m->rpc_alloc_committed = false;
-		m->rpc_alloc_definitely_rejected = false;
-		m->rpc_alloc_ambiguous_reply = false;
 		mutex_unlock(&m->pin_lock);
 	}
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
 	if (rc != VGPU_OK) {
 		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
 			mutex_lock(&m->pin_lock);
-			m->rpc_alloc_ambiguous_reply = true;
+			if (m->rpc_alloc_inflight)
+				m->rpc_alloc_ambiguous_reply = true;
 			mutex_unlock(&m->pin_lock);
 		}
 		pr_warn("vgpu_rs[vm%u]: RPC fn=%u host_rpc rc=%d\n", m->vm_id, fn_num, rc);
@@ -910,24 +913,28 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		/* Test-only fault: firmware accepted the shadowed channel ALLOC,
 		 * now simulate an ambiguous transport timeout before reply commit. */
 		mutex_lock(&m->pin_lock);
-		m->rpc_alloc_ambiguous_reply = true;
+		if (m->rpc_alloc_inflight)
+			m->rpc_alloc_ambiguous_reply = true;
 		mutex_unlock(&m->pin_lock);
 		return -ETIMEDOUT;
 	}
 	if (fn_num == RPC_FN_GSP_RM_ALLOC) {
 		if (res != 0u || (rlen >= 20u && get_unaligned_le32(rsp + 16u) != 0u)) {
 			mutex_lock(&m->pin_lock);
-			m->rpc_alloc_definitely_rejected = true;
+			if (m->rpc_alloc_inflight)
+				m->rpc_alloc_definitely_rejected = true;
 			mutex_unlock(&m->pin_lock);
 		} else if (rlen < 20u) {
 			mutex_lock(&m->pin_lock);
-			m->rpc_alloc_ambiguous_reply = true;
+			if (m->rpc_alloc_inflight)
+				m->rpc_alloc_ambiguous_reply = true;
 			mutex_unlock(&m->pin_lock);
 		}
 	} else if (fn_num == RPC_FN_ALLOC_MEMORY) {
 		if (res != 0u) {
 			mutex_lock(&m->pin_lock);
-			m->rpc_alloc_definitely_rejected = true;
+			if (m->rpc_alloc_inflight)
+				m->rpc_alloc_definitely_rejected = true;
 			mutex_unlock(&m->pin_lock);
 		}
 	}
@@ -2633,6 +2640,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	struct vgpu_alloc_mem_entry *pending_am = NULL;
 	bool track_alloc_mem = (fn == RPC_FN_ALLOC_MEMORY && payload_len >= 16u &&
 				get_unaligned_le32(payload + 12u) == 0x81u);
+	bool track_free = (fn == RPC_FN_FREE);
 
 	atomic_set(&m->pt_vram_dirty, 1);
 	m->rpc_count++;
@@ -2640,6 +2648,44 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	    !mdev_slice_lease_valid(m) || !mdev_rpc_dispatch_allowed(m)) {
 		guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 		return;
+	}
+	if (fn == RPC_FN_DUP_OBJECT && payload_len >= 20u) {
+		u32 dup_hcs = get_unaligned_le32(payload + 12u);
+		u32 dup_hos = get_unaligned_le32(payload + 16u);
+		struct vgpu_alloc_mem_entry *ae;
+		bool dup_tracked = false;
+
+		mutex_lock(&m->chan_lock);
+		list_for_each_entry(ae, &m->alloc_mem_list, lnode) {
+			if (ae->hc == dup_hcs && ae->ho == dup_hos) {
+				dup_tracked = true;
+				break;
+			}
+		}
+		mutex_unlock(&m->chan_lock);
+		if (dup_tracked) {
+			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			return;
+		}
+	}
+	if (track_free) {
+		for (;;) {
+			mutex_lock(&m->pin_lock);
+			if (!m->unmap_inval_active) {
+				m->rpc_free_inflight = true;
+				mutex_unlock(&m->pin_lock);
+				break;
+			}
+			mutex_unlock(&m->pin_lock);
+			if (kthread_should_stop() ||
+			    wait_event_timeout(m->alloc_wq,
+					       !READ_ONCE(m->unmap_inval_active) ||
+					       kthread_should_stop(),
+					       msecs_to_jiffies(32000)) == 0) {
+				guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+				return;
+			}
+		}
 	}
 	if (track_alloc_mem) {
 		bool full = false;
@@ -2696,6 +2742,12 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 				      fn, rpc_seq, payload, payload_len,
 				      m->rpc_tx_host_buf, VGPU_RX_BUF_SIZE,
 				      m->rpc_rsp_buf, VGPU_RX_BUF_SIZE - 0x100u);
+	if (track_free) {
+		mutex_lock(&m->pin_lock);
+		m->rpc_free_inflight = false;
+		mutex_unlock(&m->pin_lock);
+		wake_up_all(&m->alloc_wq);
+	}
 	if (track_alloc_mem) {
 		bool commit_am = false;
 		u32 am_hc = 0, am_hp = 0, am_ho = 0, am_host_hc = 0;
@@ -2725,6 +2777,11 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			pending_am->host_hc = am_host_hc;
 			pending_am->lo = am_lo;
 			pending_am->hi = am_hi;
+			pending_am->pin_cnt = min_t(u32, m->rpc_alloc_pin_cnt,
+						    ARRAY_SIZE(pending_am->pin_lo));
+			pending_am->pin_ovf = m->rpc_alloc_pin_ovf;
+			memcpy(pending_am->pin_lo, m->rpc_alloc_pin_lo, sizeof(pending_am->pin_lo));
+			memcpy(pending_am->pin_hi, m->rpc_alloc_pin_hi, sizeof(pending_am->pin_hi));
 			list_add_tail(&pending_am->lnode, &m->alloc_mem_list);
 			m->alloc_mem_count++;
 			pending_am = NULL;

@@ -635,10 +635,11 @@ fn handle_alloc_memory<O: RpcMedOps>(
         || desc_rsvd != 0u32
         || desc_len != pg_cnt
         || pg_cnt == 0u32
+        || u64::from(pg_cnt) > ALLOC_MEM_MAX_PAGES
         || pte_adjust >= 0x1000u32
         || length == 0u64
         || needed_pages == 0u64
-        || needed_pages > ALLOC_MEM_MAX_PAGES
+        || (!(hcls == 0x82 && is_contig) && needed_pages > ALLOC_MEM_MAX_PAGES)
         || !count_matches
         || !validate_alloc_mem_bounds(req.len(), pg_cnt)
         || !copy_slice(tx, req)
@@ -1616,7 +1617,9 @@ fn handle_rm_control<O: RpcMedOps>(
         };
         let ap = pflags & 3u32;
         let pdb_sys = ap == 1 || ap == 2;
-        if gpa == 0 {
+        // Require NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_ALL_CHANNELS_TRUE (bit 3 = 0x08)
+        // so GSP-RM scopes updates strictly to caller's hVASpace and ignores raw chId.
+        if gpa == 0 || (pflags & 0x08u32) == 0u32 {
             post_rpc_reject(ops, RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req, rsp, 12);
             return;
         }
@@ -1633,8 +1636,9 @@ fn handle_rm_control<O: RpcMedOps>(
         saved_spd_sys = pdb_sys;
         saved_spd_mirror = mirror_dma;
         let _ = wr_u64(tx_slice, ctrl_hdr, mirror_dma);
-        // Force SYS_COH aperture (1) and strip EXTEND_VASPACE/ATS (bit 5) + guest PASID.
-        let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(12), (pflags & !0x23u32) | 1u32);
+        // Force SYS_COH aperture (1), preserve ALL_CHANNELS, strip EXTEND_VASPACE/ATS (bit 5) + chId + PASID.
+        let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(12), (pflags & !0x23u32) | 0x09u32);
+        let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(20), 0);
         let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(28), 0);
     } else if cmd == 0x0080_1814 {
         if tx_slice.len() < ctrl_hdr.saturating_add(8) {
@@ -2609,7 +2613,7 @@ fn handle_set_page_dir<O: RpcMedOps>(
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    if gpa == 0 {
+    if gpa == 0 || (pflags & 0x08u32) == 0u32 {
         ops.post_reply(RPC_FN_SET_PAGE_DIR, NV_ERR_GENERIC, rpc_seq, req);
         return;
     }
@@ -2629,7 +2633,8 @@ fn handle_set_page_dir<O: RpcMedOps>(
     let _ = wr_u32(tx_slice, 4, r_hd);
     let _ = wr_u32(tx_slice, 8, 0); // strip guest PASID
     let _ = wr_u64(tx_slice, 16, mirror_dma);
-    let _ = wr_u32(tx_slice, 28, (pflags & !0x23u32) | 1u32); // SYS_COH, no EXTEND_VASPACE/ATS
+    let _ = wr_u32(tx_slice, 28, (pflags & !0x23u32) | 0x09u32); // SYS_COH + ALL_CHANNELS, no EXTEND_VASPACE/ATS
+    let _ = wr_u32(tx_slice, 36, 0); // zero chId
     if tx_slice.len() >= 48 {
         let _ = wr_u32(tx_slice, 44, 0);
     }
@@ -4322,5 +4327,48 @@ mod tests {
         assert_eq!(ops.tx_len, 0, "0x20801360 must not be forwarded to host GSP-RM");
         assert_eq!(rd_u32(&ops.replied, 12), Some(0));
         assert!(ops.replied[40..240].iter().all(|&b| b == 0), "carveout body must be zeroed");
+
+        // 7. Contiguous 32 MiB FBMEM (0x82) succeeds within slice on discrete GPU,
+        //    while 32 MiB SYSMEM (0x81) remains rejected by ALLOC_MEM_MAX_PAGES.
+        let cfg_fb = RpcVmCfg {
+            vm_id: 1,
+            handle_prefix: 0x1000_0000,
+            slice: VramSlice { base: 0x4000_0000, size: 0x0400_0000 }, // 64 MiB
+            guest_bar1_bytes: 0x1000_0000,
+            rusd_dma: 0,
+            has_rusd: false,
+            profile: SupportedProfile::Ga102Rtx3090,
+        };
+        let mut big_fb = [0u8; 64];
+        let _ = wr_u32(&mut big_fb, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut big_fb, 12, 0x82); // NV01_MEMORY_LIST_FBMEM
+        let _ = wr_u32(&mut big_fb, 16, 0u32); // PHYSICALITY_CONTIGUOUS
+        let _ = wr_u64(&mut big_fb, 32, 32u64 << 20); // 32 MiB (> 16 MiB ALLOC_MEM_MAX_PAGES)
+        let _ = wr_u32(&mut big_fb, 40, 1);
+        let _ = wr_u32(&mut big_fb, 48, 1u32 << 16);
+        let _ = wr_u64(&mut big_fb, 56, 0x0010_0000 >> 12); // +1 MiB inside slice
+        mdev_handle_rpc_v2(&cfg_fb, &mut ops, &mut insts, RPC_FN_ALLOC_MEMORY, 8, &big_fb, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, 0, "32 MiB contiguous FBMEM inside slice must succeed");
+        assert_eq!(rd_u64(&ops.tx_seen, 56), Some((0x4000_0000u64 + 0x0010_0000u64) >> 12));
+
+        let _ = wr_u32(&mut big_fb, 12, 0x81); // NV01_MEMORY_LIST_SYSTEM
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_ALLOC_MEMORY, 9, &big_fb, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, NV_ERR_GENERIC, "32 MiB contiguous SYSMEM must stay rejected");
+
+        // 8. SET_PAGE_DIRECTORY (0x00801813) without ALL_CHANNELS (bit 3 = 0x08) is rejected fail-closed.
+        let mut spd_req = [0u8; 72];
+        let _ = wr_u32(&mut spd_req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut spd_req, 4, 0x1111);
+        let _ = wr_u32(&mut spd_req, 8, 0x0080_1813);
+        let _ = wr_u32(&mut spd_req, 12, 0);
+        let _ = wr_u32(&mut spd_req, 16, 32);
+        let _ = wr_u64(&mut spd_req, 40, 0x1000_0000); // physAddress
+        let _ = wr_u32(&mut spd_req, 48, 64);          // numEntries
+        let _ = wr_u32(&mut spd_req, 52, 0x01);        // SYSMEM_COH, ALL_CHANNELS=0!
+        let _ = wr_u32(&mut spd_req, 60, 7);           // forged raw chId=7
+        ops.tx_len = 0;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 10, &spd_req, &mut tx, &mut rsp);
+        assert_eq!(ops.replied_res, NV_ERR_GENERIC, "SET_PAGE_DIRECTORY without ALL_CHANNELS must be rejected");
+        assert_eq!(ops.tx_len, 0);
     }
 }

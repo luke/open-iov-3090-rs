@@ -35,6 +35,18 @@ All four VMs running simultaneously on disjoint 4 GiB Verus `FbHeap` slices (`16
 
 ---
 
+## Live 9-VM Concurrent Showcase (Single DGX Spark GB10, `aarch64` `0FB`)
+
+![9-VM Concurrent DGX Spark GB10 vGPU Showcase](docs/assets/open_iov_9vm_3x3_spark_hero.png)
+
+Nine isolated ARM64 KVM guests running simultaneously on a single NVIDIA DGX Spark GB10 (`10de:2e12`, unified `0FB` sysmem over `-device virtio-iommu-pci`, R580 `580.178.04`) with **0 host faults, 0 Xids, and 0 IOMMU errors**:
+
+- **Top row:** VM1 XFCE + CUDA SM 12.1 3D Raytracer · VM2 LXQt + Live CUDA 80 TFLOPS Tensor Core (`cuda_bench`) · VM3 Vulkan `1.4.312` `vkcube`
+- **Middle row:** VM4 OpenArena 3D FPS · VM5 Neverball 3D Physics · VM6 ExtremeTuxRacer 3D Skiing (all OpenGL 4.6 via VirtualGL)
+- **Bottom row:** VM7 Vulkan `1.4.312` `vkmark` · VM8 OpenGL `4.6.0` `glmark2` · VM9 Fluxbox + CUDA Neon Julia Fractal
+
+---
+
 ## Performance
 
 ### RTX 3090 (GA102): `vgpu_rs` vs Direct Full-GPU VFIO Passthrough
@@ -151,15 +163,16 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/PRODUCTION_GU
 
 ### Option A: Install from GitHub Releases (DKMS, No Nightly Rust Required)
 
-Pre-releases ship `vgpu_rs-<version>-dkms.tar.gz` containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
+Pre-releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz` (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.6.0-alpha.1"
-curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-dkms.tar.gz"
+VER="0.7.0-alpha.1"
+ARCH="$(uname -m)"
+curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS
 
-sudo tar -xzf "vgpu_rs-${VER}-dkms.tar.gz" -C /usr/src/
+sudo tar -xzf "vgpu_rs-${VER}-${ARCH}-dkms.tar.gz" -C /usr/src/
 sudo dkms add -m vgpu_rs -v "${VER}"
 sudo dkms build -m vgpu_rs -v "${VER}"
 sudo dkms install -m vgpu_rs -v "${VER}"

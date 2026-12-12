@@ -24,7 +24,7 @@ jobs:
             elf_machine: "Advanced Micro Devices X86-64"
           - arch: aarch64
             runner: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-none
+            rust_target: aarch64-unknown-none-softfloat
             elf_machine: "AArch64"
     runs-on: ${{ matrix.runner }}
     steps:

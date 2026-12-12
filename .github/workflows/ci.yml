@@ -98,4 +98,4 @@ jobs:
           cargo kani setup
 
       - name: Run Kani proofs on vgpu-ffi
-        run: cargo kani -p vgpu-ffi
+        run: cargo kani -p vgpu-ffi -j --output-format terse

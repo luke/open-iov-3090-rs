@@ -1116,5 +1116,76 @@ static inline u64 mdev_bar1_mmap_end(const struct vgpu_rs_mdev *m,
 	return d->bar1_mmap_size - VGPU_GB202_BAR1_TRAP_SUFFIX;
 }
 
+/* NV_RAMIN_PAGE_DIR_BASE (+0x200..+0x207) and NV_RAMIN_SC_PAGE_DIR_BASE(0..63)
+ * (+0x2a0..+0x69f, 64 x 16B entries; TARGET=INVALID(1) in bits [1:0]). */
+#define VGPU_RAMIN_PDB_OFF        0x200u
+#define VGPU_RAMIN_PDB_SIZE       8u
+#define VGPU_RAMIN_SC_PDB_OFF     0x2a0u
+#define VGPU_RAMIN_SC_PDB_CNT     64u
+#define VGPU_RAMIN_SC_PDB_STRIDE  16u
+#define VGPU_RAMIN_SC_PDB_SIZE    (VGPU_RAMIN_SC_PDB_CNT * VGPU_RAMIN_SC_PDB_STRIDE)
+#define VGPU_RAMIN_SC_PDB_END     (VGPU_RAMIN_SC_PDB_OFF + VGPU_RAMIN_SC_PDB_SIZE)
+#define VGPU_RAMIN_SC_PDB_INVALID 0x00000001u
+
+static inline bool mdev_ramin_mem_sc_pdbs_dirty(const void *cpu, size_t sz,
+						const u32 new_pdb[2])
+{
+	u32 sci;
+
+	if (!cpu || sz < VGPU_RAMIN_SC_PDB_END)
+		return false;
+	for (sci = 0; sci < VGPU_RAMIN_SC_PDB_CNT; sci++) {
+		u32 sc_cur[2];
+
+		memcpy(sc_cur, (const u8 *)cpu + VGPU_RAMIN_SC_PDB_OFF +
+		       sci * VGPU_RAMIN_SC_PDB_STRIDE, 8u);
+		if ((sc_cur[0] & 3u) != VGPU_RAMIN_SC_PDB_INVALID &&
+		    (sc_cur[0] != new_pdb[0] || sc_cur[1] != new_pdb[1]))
+			return true;
+	}
+	return false;
+}
+
+static inline void mdev_ramin_mem_sync_pdbs(void *cpu, size_t sz,
+					    const u32 new_pdb[2])
+{
+	u32 sci;
+
+	if (!cpu || sz < VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE)
+		return;
+	memcpy((u8 *)cpu + VGPU_RAMIN_PDB_OFF, new_pdb, VGPU_RAMIN_PDB_SIZE);
+	if (sz >= VGPU_RAMIN_SC_PDB_END) {
+		for (sci = 0; sci < VGPU_RAMIN_SC_PDB_CNT; sci++) {
+			u32 sc_lo = get_unaligned_le32(
+				(const u8 *)cpu + VGPU_RAMIN_SC_PDB_OFF +
+				sci * VGPU_RAMIN_SC_PDB_STRIDE);
+			if ((sc_lo & 3u) != VGPU_RAMIN_SC_PDB_INVALID)
+				memcpy((u8 *)cpu + VGPU_RAMIN_SC_PDB_OFF +
+				       sci * VGPU_RAMIN_SC_PDB_STRIDE, new_pdb, 8u);
+		}
+	}
+	dma_wmb();
+}
+
+static inline void mdev_ramin_mem_invalidate_pdbs(void *cpu, size_t sz,
+						  bool clear_primary)
+{
+	u32 sci;
+	u32 inv[2] = { VGPU_RAMIN_SC_PDB_INVALID, 0u };
+
+	if (!cpu)
+		return;
+	if (clear_primary && sz >= VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE)
+		memset((u8 *)cpu + VGPU_RAMIN_PDB_OFF, 0, VGPU_RAMIN_PDB_SIZE);
+	if (sz >= VGPU_RAMIN_SC_PDB_END) {
+		for (sci = 0; sci < VGPU_RAMIN_SC_PDB_CNT; sci++)
+			memcpy((u8 *)cpu + VGPU_RAMIN_SC_PDB_OFF +
+			       sci * VGPU_RAMIN_SC_PDB_STRIDE, inv, 8u);
+	}
+	dma_wmb();
+}
+
+int mdev_ramin_vram_update_pdbs(struct vgpu_rs_mdev *m, u64 inst_base,
+				const u32 new_pdb[2], bool invalidate);
 
 #endif /* _VGPU_RS_MDEV_INTERNAL_H_ */

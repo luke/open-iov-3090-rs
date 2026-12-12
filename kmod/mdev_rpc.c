@@ -2609,50 +2609,12 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 		ch->pd3_cache_gen = 0;
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		if (ch->shadow && ch->shadow->hw_inst_cpu) {
-			u32 sci;
-			memset((u8 *)ch->shadow->hw_inst_cpu + 0x200u, 0, 8u);
-			for (sci = 0; sci < 64u; sci++) {
-				u32 inv[2] = { 0x00000001u, 0u };
-				memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, inv, 8u);
-			}
-			dma_wmb();
-		} else if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
-			memset((u8 *)ch->hw_inst_cpu + 0x200u, 0, 8u);
-			if (ch->hw_inst_sz >= 0x6a0u) {
-				u32 sci;
-				for (sci = 0; sci < 64u; sci++) {
-					u32 inv[2] = { 0x00000001u, 0u };
-					memcpy((u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, inv, 8u);
-				}
-			}
-			dma_wmb();
+			mdev_ramin_mem_invalidate_pdbs(ch->shadow->hw_inst_cpu, PAGE_SIZE, true);
+		} else if (ch->hw_inst_cpu &&
+			   ch->hw_inst_sz >= VGPU_RAMIN_PDB_OFF + VGPU_RAMIN_PDB_SIZE) {
+			mdev_ramin_mem_invalidate_pdbs(ch->hw_inst_cpu, ch->hw_inst_sz, true);
 		} else if (!ch->inst_is_sys && ch->inst_base && m->parent) {
-			struct vgpu_rs_dev *d = m->parent;
-			u32 zero[2] = { 0u, 0u };
-			if (mdev_fbheap_in_slice(d, &m->slice,
-						 m->slice.base + ch->inst_base + 0x200u, 8u))
-				(void)vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u,
-							   zero, sizeof(zero), true);
-			if (mdev_fbheap_in_slice(d, &m->slice,
-						 m->slice.base + ch->inst_base + 0x2a0u, 0x400u)) {
-				u32 blk;
-				for (blk = 0; blk < 16u; blk++) {
-					u32 sc_chunk[16];
-					u64 off = ch->inst_base + 0x2a0u + (u64)blk * 64ULL;
-					u32 j;
-					if (vgpu_rs_phys_vram_rw(d, m->slice.base + off,
-								 sc_chunk, sizeof(sc_chunk),
-								 false) != 0)
-						break;
-					for (j = 0; j < 4u; j++) {
-						sc_chunk[j * 4u] = 0x00000001u;
-						sc_chunk[j * 4u + 1u] = 0u;
-					}
-					(void)vgpu_rs_phys_vram_rw(d, m->slice.base + off,
-								   sc_chunk, sizeof(sc_chunk),
-								   true);
-				}
-			}
+			(void)mdev_ramin_vram_update_pdbs(m, ch->inst_base, NULL, true);
 		}
 	}
 	atomic_inc(&m->va_tlb_gen);

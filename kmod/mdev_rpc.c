@@ -2656,10 +2656,16 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		bool dup_tracked = false;
 
 		mutex_lock(&m->chan_lock);
-		list_for_each_entry(ae, &m->alloc_mem_list, lnode) {
-			if (ae->hc == dup_hcs && ae->ho == dup_hos) {
-				dup_tracked = true;
-				break;
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_alloc_untracked)
+			dup_tracked = true;
+		mutex_unlock(&m->pin_lock);
+		if (!dup_tracked) {
+			list_for_each_entry(ae, &m->alloc_mem_list, lnode) {
+				if (ae->hc == dup_hcs && ae->ho == dup_hos) {
+					dup_tracked = true;
+					break;
+				}
 			}
 		}
 		mutex_unlock(&m->chan_lock);

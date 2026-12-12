@@ -2500,6 +2500,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 	 *      coordinated PF-wide sibling quarantine + PCIe Bus Master Disable +
 	 *      PCI_EXP_DEVSTA_TRPND drain + PCIe function reset so physical DMA is
 	 *      positively stopped BEFORE dma_unmap_* and vfio_unpin_pages! */
+	mutex_lock(&m->unmap_lock);
 	mutex_lock(&m->chan_lock);
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
@@ -2554,6 +2555,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 		mutex_unlock(&m->pin_lock);
 		mutex_unlock(&m->pt_lock);
 		mutex_unlock(&m->chan_lock);
+		mutex_unlock(&m->unmap_lock);
 		return;
 	}
 	m->unmap_inval_lo = rel_lo;
@@ -3079,6 +3081,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 			mdev_free_contig_by_dma(m, m->rpc_free_host_dmas[dk]);
 	}
 	mutex_unlock(&m->chan_lock);
+	mutex_unlock(&m->unmap_lock);
 	wake_up_all(&m->alloc_wq);
 }
 
@@ -3211,6 +3214,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	spin_lock_init(&m->pdb_lock);
 	spin_lock_init(&m->bar1_sync_lock);
 	spin_lock_init(&m->bar_root_lock);
+	mutex_init(&m->unmap_lock);
 	mutex_init(&m->chan_lock);
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);

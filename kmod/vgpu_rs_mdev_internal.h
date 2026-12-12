@@ -332,6 +332,8 @@ struct vgpu_rs_mdev {
 	size_t split_exp_rem;
 	u8 split_hdr[48];
 
+	/* Serializes concurrent VFIO/iommufd dma_unmap callbacks per mdev (outer to chan_lock) */
+	struct mutex unmap_lock;
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
 	spinlock_t pdb_lock; /* leaf spinlock for inst+0x200 PDB & inst-overlap checks */

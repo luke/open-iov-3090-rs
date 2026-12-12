@@ -28,3 +28,74 @@ jobs:
 
       - name: Validate shell scripts syntax
         run: bash -n scripts/*.sh
+
+  verus:
+    runs-on: ubuntu-latest
+    env:
+      VERUS_TAG: release/0.2026.11.29.f823b28
+      VERUS_ARCHIVE: verus-0.2026.11.29.f823b28-x86-linux.zip
+      VERUS_DIR: /tmp/verus-0.2026.11.29.f823b28
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain required by Verus
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache Verus binary
+        id: cache-verus
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VERUS_DIR }}
+          key: verus-${{ runner.os }}-0.2026.11.29.f823b28
+
+      - name: Download Verus release
+        if: steps.cache-verus.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${VERUS_DIR}"
+          curl -fsSL "https://github.com/verus-lang/verus/releases/download/${VERUS_TAG}/${VERUS_ARCHIVE}" -o /tmp/verus.zip
+          unzip -q /tmp/verus.zip -d "${VERUS_DIR}"
+          rm -f /tmp/verus.zip
+
+      - name: Enforce zero proof escapes in core/src
+        run: |
+          if grep -rnE '(^|[^a-zA-Z0-9_])(assume\(|admit\(|external_body|external_fn_specification|external_type_specification|#\[verifier::external\])' core/src/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/\*|\*)'; then
+            echo "ERROR: Proof escape found in core/src/" >&2
+            exit 1
+          fi
+          echo "OK: 0 proof escapes in core/src/"
+
+      - name: Run Verus on core/src/lib.rs
+        run: |
+          VERUS_EXE="$(find "${VERUS_DIR}" -maxdepth 3 -type f -name verus | head -n 1)"
+          test -x "${VERUS_EXE}"
+          VERUS_BIN="${VERUS_EXE}" ./scripts/run-verus.sh --crate-type=lib core/src/lib.rs
+
+  kani:
+    runs-on: ubuntu-latest
+    env:
+      KANI_VERSION: "0.68.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Kani verifier & setup
+        id: cache-kani
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
+          key: kani-${{ runner.os }}-${{ env.KANI_VERSION }}
+
+      - name: Install and setup Kani
+        if: steps.cache-kani.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version "${KANI_VERSION}"
+          cargo kani setup
+
+      - name: Run Kani proofs on vgpu-ffi
+        run: cargo kani -p vgpu-ffi

@@ -1551,6 +1551,13 @@ fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
             (nv, false)
         },
         LeafTarget::Sys(g_gpa) => {
+            // Hopper/Blackwell `NV_MMU_PTE_KIND_SMSKED_MESSAGE` (`KIND=0xF`, `ADDR=0`)
+            // is an in-GPU SKED reflected-message PTE with no backing guest RAM page.
+            // Keep it unmapped (`0`) without calling `pin_gpa(0)` or poisoning table
+            // hash caching / `pt_vram_dirty` on every doorbell.
+            if F::sys_leaf_is_msg_kind(gpte) {
+                return (0, false);
+            }
             let Some((dma0, in_2m)) = ops.pin_gpa(g_gpa) else {
                 *pin_failed = true;
                 return (0, false);
@@ -1588,6 +1595,45 @@ fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
     }
 }
 
+/// Fast 4-way parallel non-cryptographic 64-bit table fingerprint for VAS
+/// change detection. Must stay bit-for-bit identical to C
+/// `mdev_vas_table_hash_u64s()` in `kmod/mdev_mmu.c`.
+fn vas_table_hash_u64s(entries: &[u64]) -> u64 {
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut h2: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h3: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut i: usize = 0;
+    let n4 = entries.len() & !3usize;
+    while i < n4 {
+        let w0 = entries.get(i).copied().unwrap_or(0);
+        let w1 = entries.get(i.wrapping_add(1)).copied().unwrap_or(0);
+        let w2 = entries.get(i.wrapping_add(2)).copied().unwrap_or(0);
+        let w3 = entries.get(i.wrapping_add(3)).copied().unwrap_or(0);
+        h0 = (h0 ^ w0).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h0 ^= h0 >> 31;
+        h1 = (h1 ^ w1).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h1 ^= h1 >> 31;
+        h2 = (h2 ^ w2).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h2 ^= h2 >> 31;
+        h3 = (h3 ^ w3).wrapping_mul(0x94d0_49bb_1331_11eb);
+        h3 ^= h3 >> 31;
+        i = i.wrapping_add(4);
+    }
+    let mut h = h0
+        ^ h1.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17)
+        ^ h2.wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(31)
+        ^ h3.wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(47);
+    while i < entries.len() {
+        let w = entries.get(i).copied().unwrap_or(0);
+        h = (h ^ w).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 31;
+        i = i.wrapping_add(1);
+    }
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
 fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
     ops: &mut O,
     sl: VramSlice,
@@ -1607,7 +1653,10 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd0) {
         return None;
     }
+    let pd0_hash = vas_table_hash_u64s(&scratch.g_pd0);
+    let pd0_unchanged = node.hash_valid && node.last_hash == pd0_hash;
     let mut node_has_sys_desc = false;
+    let mut pd0_pin_fail = false;
 
     let mut i: usize = 0;
     while i < 256 {
@@ -1627,6 +1676,11 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         }
         let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
         let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
+        if g_big == 0 && g_sml == 0 && pd0_unchanged {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let mut slot_dirty = !pd0_unchanged;
         let mut h_big: u64 = 0;
         let mut h_sml: u64 = 0;
         let mut native_sml_hdl: u64 = 0;
@@ -1658,9 +1712,10 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                         return None;
                     }
                     g_sml_loaded = true;
-                    let h = fnv1a_u64s(&scratch.g_sml);
+                    let h = vas_table_hash_u64s(&scratch.g_sml);
                     native_sml_hash = h ^ 0x51a7_0001u64;
                     if !snode.hash_valid || snode.last_hash != h {
+                        slot_dirty = true;
                         let mut sml_pin_fail = false;
                         let mut j: usize = 0;
                         while j < 512 {
@@ -1703,9 +1758,40 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         // 2. 2 MiB leaf OR 64 KiB PT_BIG
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
-            if !pd0_was_dirty && prev_big != 0 {
+            let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
+            let mut leaf_2m_reused = false;
+            if (!pd0_was_dirty || pd0_unchanged) && prev_big != 0 {
                 h_big = prev_big;
-            } else {
+                leaf_2m_reused = true;
+            } else if pd0_unchanged
+                && prev_big == 0
+                && prev_sml != 0
+                && prev_sml != h_sml
+                && matches!(F::decode_leaf(g_big), LeafTarget::Sys(_))
+            {
+                // Previously split 2 MiB leaf: reuse cached synthetic 4 KiB table directly
+                // when both PD0 and native PT_SMALL hashes are unchanged.
+                // Guarding on `prev_sml != 0 && prev_sml != h_sml` + `LeafTarget::Sys`
+                // prevents allocating spurious synthetic PT nodes for non-split leaves
+                // (e.g., SMSKED_MESSAGE, PEER, or out-of-slice/0FB VID leaves).
+                let sk = u64::try_from(i)
+                    .ok()
+                    .and_then(|v| v.checked_mul(16))
+                    .and_then(|off| pd0_pa.checked_add(off))
+                    .and_then(|v| v.checked_add(1))?;
+                let snode_synth = ops.pt_acquire(sk, pd0_sys, 4, node.hdl)?;
+                let want_2m_hash = g_big ^ native_sml_hash ^ 0x2020_0001u64;
+                if native_sml_ok
+                    && snode_synth.hash_valid
+                    && snode_synth.last_hash == want_2m_hash
+                {
+                    h_sml = F::encode_sys_pde4k(0, snode_synth.host_dma);
+                    h_big = 0;
+                    leaf_2m_reused = true;
+                }
+            }
+            if !leaf_2m_reused {
+                slot_dirty = true;
                 let mut leaf_pin_fail = false;
                 let (nv_big, spl) = mirror_vas_leaf::<F, _>(
                     ops,
@@ -1719,6 +1805,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                 );
                 if leaf_pin_fail {
                     node_has_sys_desc = true;
+                    pd0_pin_fail = true;
                 }
                 if spl {
                     let sk = u64::try_from(i)
@@ -1786,6 +1873,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                             }
                             if split_pin_fail {
                                 node_has_sys_desc = true;
+                                pd0_pin_fail = true;
                             }
                             ops.pt_finish(
                                 synth_hdl,
@@ -1840,7 +1928,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                         if !ops.pt_read_guest(bnode.hdl, &mut scratch.g_big) {
                             return None;
                         }
-                        let b_mixed = fnv1a_u64s(&scratch.g_big);
+                        let b_mixed = vas_table_hash_u64s(&scratch.g_big);
                         let b_tag_nosplit = b_mixed | 1u64;
                         let b_tag_split = b_mixed & !1u64;
                         if bnode.hash_valid && bnode.last_hash == b_tag_nosplit {
@@ -1853,6 +1941,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                 any_split = true;
                                 reuse_split = true;
                             } else {
+                                slot_dirty = true;
                                 let mut j: usize = 0;
                                 while j < 32 {
                                     let gp = scratch.g_big.get(j).copied().unwrap_or(0);
@@ -1924,6 +2013,7 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                     && snode.hash_valid
                                     && snode.last_hash == want_synth)
                                 {
+                                    slot_dirty = true;
                                     if native_sml_hdl != 0
                                         && !g_sml_loaded
                                         && !ops.pt_read_guest(native_sml_hdl, &mut scratch.g_sml)
@@ -1971,7 +2061,9 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                                 } else {
                                                     let nv = match F::pte_ap(gp) {
                                                         Some(Ap::Sys) => {
-                                                            if let LeafTarget::Sys(bg) =
+                                                            if F::sys_leaf_is_msg_kind(gp) {
+                                                                0
+                                                            } else if let LeafTarget::Sys(bg) =
                                                                 F::decode_leaf(gp)
                                                             {
                                                                 let pinned = u64::try_from(s)
@@ -2053,8 +2145,10 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
             }
         }
 
-        ops.pt_write_host(node.hdl, idx_big, h_big);
-        ops.pt_write_host(node.hdl, idx_sml, h_sml);
+        if slot_dirty {
+            ops.pt_write_host(node.hdl, idx_big, h_big);
+            ops.pt_write_host(node.hdl, idx_sml, h_sml);
+        }
         i = i.saturating_add(1);
     }
 
@@ -2063,9 +2157,9 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         parent_hdl,
         pd0_sys,
         node_has_sys_desc,
-        false,
-        0,
-        false,
+        true,
+        pd0_hash,
+        !pd0_pin_fail,
         true,
         false,
     );
@@ -2131,36 +2225,50 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd1) {
         return None;
     }
+    let dir_hash = vas_table_hash_u64s(&scratch.g_pd1);
+    let dir_unchanged = node.hash_valid && node.last_hash == dir_hash && !hole_needs_strip;
     let mut node_has_sys_desc = false;
 
     let mut i: usize = 0;
     while i < 512 {
-        if (i & 31) == 0 {
+        if !dir_unchanged && (i & 31) == 0 {
             ops.cond_resched();
         }
         // Host-only physical-CE shadow VA reservation (PD3[0]->PD2[3]->PD1[511]):
         // unconditionally clear in every shared guest VAS mirror so no guest
         // channel can map or alias [0x00FF_E000_0000 .. 0x0100_0000_0000).
         if strip_shadow_hole && i == SHADOW_VA_HOLE_PD1 {
-            ops.pt_write_host(node.hdl, i, 0);
+            if !dir_unchanged {
+                ops.pt_write_host(node.hdl, i, 0);
+            }
             i = i.saturating_add(1);
             continue;
         }
         let e = scratch.g_pd1.get(i).copied().unwrap_or(0);
-        let prev_h = ops.pt_read_host(node.hdl, i);
         // Preserve GSP-RM server-reserved slot when host already holds a firmware-populated
         // server PDE (VID_MEM=2 on discrete GPUs, SYS_COH=4 on 0FB GB10) or guest has no PDE.
-        if i32::try_from(i).ok() == Some(node.reserved_slot)
-            && prev_h != 0
-            && (e == 0 || (prev_h & 6u64) == 2u64 || (prev_h & 6u64) == 4u64)
-        {
+        if i32::try_from(i).ok() == Some(node.reserved_slot) {
+            let prev_h = ops.pt_read_host(node.hdl, i);
+            if prev_h != 0
+                && (e == 0 || (prev_h & 6u64) == 2u64 || (prev_h & 6u64) == 4u64)
+            {
+                i = i.saturating_add(1);
+                continue;
+            }
+        }
+        if e == 0 && dir_unchanged {
             i = i.saturating_add(1);
             continue;
+        }
+        if dir_unchanged {
+            ops.cond_resched();
         }
         let h_new = mirror_pde_child::<F, _, _>(ops, e, &mut node_has_sys_desc, |o, c_pa, c_sys| {
             mirror_pd0_fmt::<F, _>(o, sl, node.hdl, c_pa, c_sys, insts, scratch, vid_cnt, sys_cnt)
         })?;
-        ops.pt_write_host(node.hdl, i, h_new);
+        if !dir_unchanged {
+            ops.pt_write_host(node.hdl, i, h_new);
+        }
         i = i.saturating_add(1);
     }
 
@@ -2169,9 +2277,9 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
         parent_hdl,
         pd1_sys,
         node_has_sys_desc,
-        false,
-        0,
-        false,
+        true,
+        dir_hash,
+        true,
         true,
         false,
     );
@@ -2207,18 +2315,26 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd2) {
         return None;
     }
+    let dir_hash = vas_table_hash_u64s(&scratch.g_pd2);
+    let dir_unchanged = node.hash_valid && node.last_hash == dir_hash;
     let mut node_has_sys_desc = false;
 
     let mut i: usize = 0;
     while i < 512 {
         let e = scratch.g_pd2.get(i).copied().unwrap_or(0);
+        if e == 0 && dir_unchanged {
+            i = i.saturating_add(1);
+            continue;
+        }
         let strip_hole = pd3_is_shadow_hole && i == SHADOW_VA_HOLE_PD2;
         let h_new = mirror_pde_child::<F, _, _>(ops, e, &mut node_has_sys_desc, |o, c_pa, c_sys| {
             mirror_pd1::<F, _>(
                 o, sl, node.hdl, c_pa, c_sys, strip_hole, insts, scratch, vid_cnt, sys_cnt,
             )
         })?;
-        ops.pt_write_host(node.hdl, i, h_new);
+        if !dir_unchanged {
+            ops.pt_write_host(node.hdl, i, h_new);
+        }
         i = i.saturating_add(1);
     }
 
@@ -2227,9 +2343,9 @@ fn mirror_pd2<F: GmmuFmt, O: VasMirrorOps>(
         parent_hdl,
         pd2_sys,
         node_has_sys_desc,
-        false,
-        0,
-        false,
+        true,
+        dir_hash,
+        true,
         true,
         false,
     );
@@ -2265,11 +2381,17 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
     if !ops.pt_read_guest(node.hdl, &mut scratch.g_pd3) {
         return None;
     }
+    let dir_hash = vas_table_hash_u64s(&scratch.g_pd3);
+    let dir_unchanged = node.hash_valid && node.last_hash == dir_hash;
     let mut node_has_sys_desc = false;
 
     let mut i: usize = 0;
     while i < 512 {
         let e = scratch.g_pd3.get(i).copied().unwrap_or(0);
+        if e == 0 && dir_unchanged {
+            i = i.saturating_add(1);
+            continue;
+        }
         let pd3_is_hole = pd4_is_shadow_hole && i == SHADOW_VA_HOLE_PD3;
         let h_new =
             mirror_pde_child::<GmmuV3, _, _>(ops, e, &mut node_has_sys_desc, |o, c_pa, c_sys| {
@@ -2277,7 +2399,9 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
                     o, sl, node.hdl, c_pa, c_sys, pd3_is_hole, insts, scratch, vid_cnt, sys_cnt,
                 )
             })?;
-        ops.pt_write_host(node.hdl, i, h_new);
+        if !dir_unchanged {
+            ops.pt_write_host(node.hdl, i, h_new);
+        }
         i = i.saturating_add(1);
     }
 
@@ -2286,9 +2410,9 @@ fn mirror_pd3_v3<O: VasMirrorOps>(
         parent_hdl,
         pd3_sys,
         node_has_sys_desc,
-        false,
-        0,
-        false,
+        true,
+        dir_hash,
+        true,
         true,
         false,
     );
@@ -3570,5 +3694,242 @@ mod tests {
             reserved_pde,
             "PD0 reserved_slot must preserve GSP-RM 0x90f10106 SYS_COH entry"
         );
+    }
+
+    #[test]
+    fn vas_table_hash_4way_detects_single_bit_flips_all_lanes() {
+        let mut tbl32 = [0u64; 32];
+        let base32 = vas_table_hash_u64s(&tbl32);
+        for idx in 0..tbl32.len() {
+            for bit in 0u32..64 {
+                tbl32[idx] ^= 1u64 << bit;
+                let h = vas_table_hash_u64s(&tbl32);
+                assert_ne!(h & !1u64, base32 & !1u64, "32-word hash (PT_BIG masked) missed flip at idx={idx} bit={bit}");
+                tbl32[idx] ^= 1u64 << bit;
+            }
+        }
+        let mut tbl512 = [0u64; 512];
+        let base512 = vas_table_hash_u64s(&tbl512);
+        for idx in [0usize, 1, 2, 3, 255, 256, 508, 509, 510, 511] {
+            for bit in 0u32..64 {
+                tbl512[idx] ^= 1u64 << bit;
+                assert_ne!(vas_table_hash_u64s(&tbl512), base512, "512-word hash missed flip at idx={idx} bit={bit}");
+                tbl512[idx] ^= 1u64 << bit;
+            }
+        }
+        // Non-multiple-of-4 remainder path
+        let mut tbl7 = [0x11u64, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let base7 = vas_table_hash_u64s(&tbl7);
+        for idx in 0..tbl7.len() {
+            for bit in 0u32..64 {
+                tbl7[idx] ^= 1u64 << bit;
+                assert_ne!(vas_table_hash_u64s(&tbl7), base7, "7-word hash missed flip at idx={idx} bit={bit}");
+                tbl7[idx] ^= 1u64 << bit;
+            }
+        }
+        assert_eq!(vas_table_hash_u64s(&tbl7), base7);
+    }
+
+    #[test]
+    fn v3_vas_smsked_message_pte_skips_pin_gpa_and_preserves_hash_valid() {
+        struct CountPinBackend {
+            inner: RecVasBackend,
+            pin_calls: u32,
+            saw_zero_pin: bool,
+        }
+        impl VasMirrorOps for CountPinBackend {
+            fn pt_acquire(&mut self, pa: u64, sys: bool, lvl: u8, ph: u64) -> Option<VasPtNodeInfo> {
+                self.inner.pt_acquire(pa, sys, lvl, ph)
+            }
+            fn pt_read_guest(&mut self, hdl: u64, dst: &mut [u64]) -> bool {
+                self.inner.pt_read_guest(hdl, dst)
+            }
+            fn pt_read_host(&mut self, hdl: u64, idx: usize) -> u64 {
+                self.inner.pt_read_host(hdl, idx)
+            }
+            fn pt_write_host(&mut self, hdl: u64, idx: usize, val: u64) {
+                self.inner.pt_write_host(hdl, idx, val);
+            }
+            fn pt_finish(
+                &mut self,
+                hdl: u64,
+                ph: u64,
+                sys: bool,
+                hsd: bool,
+                sh: bool,
+                nh: u64,
+                hv: bool,
+                ccd: bool,
+                bar: bool,
+            ) {
+                self.inner.pt_finish(hdl, ph, sys, hsd, sh, nh, hv, ccd, bar);
+            }
+            fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
+                self.pin_calls += 1;
+                if gpa == 0 {
+                    self.saw_zero_pin = true;
+                    return None;
+                }
+                self.inner.pin_gpa(gpa)
+            }
+            fn cond_resched(&mut self) {}
+        }
+
+        let sl = VramSlice { base: 0, size: 0 };
+        let pd0_pa = 0x30_0000u64;
+        let pt_sml_pa = 0x31_0000u64;
+        let pt_big_pa = 0x32_0000u64;
+        let mut ops = CountPinBackend {
+            inner: RecVasBackend {
+                guest_pages: BTreeMap::new(),
+                nodes: BTreeMap::new(),
+                pool: Vec::new(),
+            },
+            pin_calls: 0,
+            saw_zero_pin: false,
+        };
+        let mut pd0 = alloc::vec![0u64; 512];
+        pd0[0] = v3_encode_sys_pde_big(pt_big_pa);
+        pd0[1] = v3_encode_sys_pde4k(pt_sml_pa);
+        ops.inner.guest_pages.insert((pd0_pa, true), pd0);
+
+        // NV_MMU_PTE_KIND_SMSKED_MESSAGE (VALID=1, AP=SYS_NCOH=3, KIND=0xF at bits[11:8], ADDR=0)
+        let smsked_pte = 1u64 | (3u64 << 1) | (0x0fu64 << 8);
+        let mut pt_sml = alloc::vec![0u64; 512];
+        pt_sml[0] = smsked_pte;
+        pt_sml[1] = 0x0040_0000u64 | (2u64 << 1) | 1u64; // ordinary SYS 4K leaf
+        ops.inner.guest_pages.insert((pt_sml_pa, true), pt_sml);
+
+        let mut pt_big = alloc::vec![0u64; 32];
+        pt_big[0] = smsked_pte;
+        ops.inner.guest_pages.insert((pt_big_pa, true), pt_big);
+
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let (mut vid_cnt, mut sys_cnt) = (0u32, 0u32);
+        assert!(
+            mirror_pd0_v3(&mut ops, sl, 0, pd0_pa, true, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt)
+                .is_some()
+        );
+        assert!(!ops.saw_zero_pin, "SMSKED_MESSAGE (ADDR=0) must never invoke pin_gpa(0)");
+        assert_eq!(ops.pin_calls, 1, "only the ordinary SYS leaf should invoke pin_gpa");
+
+        let sml_idx = ops.inner.nodes[&(pt_sml_pa, true, 4)];
+        let big_idx = ops.inner.nodes[&(pt_big_pa, true, 5)];
+        assert_eq!(ops.inner.pool[sml_idx].host_entries[0], 0, "SMSKED_MESSAGE must stay unmapped (0)");
+        assert_ne!(ops.inner.pool[sml_idx].host_entries[1] & 1u64, 0, "ordinary SYS leaf must map");
+        assert!(ops.inner.pool[sml_idx].hash_valid, "PT_SMALL hash_valid must stay true");
+        assert!(ops.inner.pool[big_idx].hash_valid, "PT_BIG hash_valid must stay true");
+
+        // Second pass with unchanged tables must perform 0 pin_gpa calls.
+        ops.pin_calls = 0;
+        assert!(
+            mirror_pd0_v3(&mut ops, sl, 0, pd0_pa, true, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt)
+                .is_some()
+        );
+        assert_eq!(ops.pin_calls, 0, "unchanged tables with SMSKED_MESSAGE must hit hash cache");
+    }
+
+    #[test]
+    fn v3_vas_unchanged_dirs_and_split_2m_skip_redundant_writes_and_pins() {
+        struct MetricVasBackend {
+            inner: RecVasBackend,
+            write_calls: u32,
+            pin_calls: u32,
+        }
+        impl VasMirrorOps for MetricVasBackend {
+            fn pt_acquire(&mut self, pa: u64, sys: bool, lvl: u8, ph: u64) -> Option<VasPtNodeInfo> {
+                self.inner.pt_acquire(pa, sys, lvl, ph)
+            }
+            fn pt_read_guest(&mut self, hdl: u64, dst: &mut [u64]) -> bool {
+                self.inner.pt_read_guest(hdl, dst)
+            }
+            fn pt_read_host(&mut self, hdl: u64, idx: usize) -> u64 {
+                self.inner.pt_read_host(hdl, idx)
+            }
+            fn pt_write_host(&mut self, hdl: u64, idx: usize, val: u64) {
+                self.write_calls += 1;
+                self.inner.pt_write_host(hdl, idx, val);
+            }
+            fn pt_finish(
+                &mut self,
+                hdl: u64,
+                ph: u64,
+                sys: bool,
+                hsd: bool,
+                sh: bool,
+                nh: u64,
+                hv: bool,
+                ccd: bool,
+                bar: bool,
+            ) {
+                self.inner.pt_finish(hdl, ph, sys, hsd, sh, nh, hv, ccd, bar);
+            }
+            fn pin_gpa(&mut self, gpa: u64) -> Option<(u64, bool)> {
+                self.pin_calls += 1;
+                // Force 2 MiB leaf to split (in_2m = false, misaligned DMA base)
+                Some((0x8_0000_1000u64.wrapping_add(gpa), false))
+            }
+            fn cond_resched(&mut self) {}
+        }
+
+        let sl = VramSlice { base: 0, size: 0 };
+        let pd4_pa = 0x10_0000u64;
+        let pd3_pa = 0x11_0000u64;
+        let pd2_pa = 0x12_0000u64;
+        let pd1_pa = 0x13_0000u64;
+        let pd0_pa = 0x14_0000u64;
+        let mut ops = MetricVasBackend {
+            inner: RecVasBackend {
+                guest_pages: BTreeMap::new(),
+                nodes: BTreeMap::new(),
+                pool: Vec::new(),
+            },
+            write_calls: 0,
+            pin_calls: 0,
+        };
+        let mut pd3 = alloc::vec![0u64; 512];
+        pd3[0] = v3_encode_sys_pde4k(pd2_pa);
+        let mut pd2 = alloc::vec![0u64; 512];
+        pd2[0] = v3_encode_sys_pde4k(pd1_pa);
+        let mut pd1 = alloc::vec![0u64; 512];
+        pd1[0] = v3_encode_sys_pde4k(pd0_pa);
+        let mut pd0 = alloc::vec![0u64; 512];
+        // Slot 0: 2 MiB SYS leaf that will split into a synthetic 4K PT
+        pd0[0] = 0x0040_0000u64 | (2u64 << 1) | 1u64;
+        ops.inner.guest_pages.insert((pd3_pa, true), pd3);
+        ops.inner.guest_pages.insert((pd2_pa, true), pd2);
+        ops.inner.guest_pages.insert((pd1_pa, true), pd1);
+        ops.inner.guest_pages.insert((pd0_pa, true), pd0);
+        let g_pd4 = [v3_encode_sys_pde4k(pd3_pa), 0u64];
+
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        let r1 = vas_mirror_pd4_v3(&mut ops, sl, pd4_pa, true, &g_pd4, &[], &mut scratch);
+        assert!(r1.ok);
+        assert!(ops.pin_calls > 0 && ops.write_calls > 0);
+
+        // Pass 2: unchanged SYS hierarchy + previously split 2 MiB leaf must incur
+        // 0 pin_gpa calls and only the 2 root PD4 writes (0 writes in PD3/PD2/PD1/PD0/synth).
+        ops.pin_calls = 0;
+        ops.write_calls = 0;
+        let r2 = vas_mirror_pd4_v3(&mut ops, sl, pd4_pa, true, &g_pd4, &[], &mut scratch);
+        assert!(r2.ok);
+        assert_eq!(ops.pin_calls, 0, "split 2 MiB leaf must not re-pin when PD0 is unchanged");
+        assert_eq!(ops.write_calls, 2, "unchanged PD3/PD2/PD1/PD0 must skip redundant host writes");
     }
 }

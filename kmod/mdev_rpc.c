@@ -1822,6 +1822,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			levels[k].pa = (u64)nd->dma;
 			levels[k].ap = 4u; /* GMMU_APERTURE_SYS_COH */
 		}
+		m->vas_fast_epoch++;
 		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
 		for (k = 0; k + 1u < cnt; k++) {
 			u8 ps = levels[k].page_shift;
@@ -2302,9 +2303,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 			struct vgpu_alloc_mem_entry *ae, *ae_tmp;
 			list_for_each_entry_safe(ae, ae_tmp, &m->alloc_mem_list, lnode) {
 				if (ae->hc == hr) {
-					list_del(&ae->lnode);
-					if (m->alloc_mem_count > 0u)
-						m->alloc_mem_count--;
+					mdev_alloc_mem_remove_locked(m, ae);
 					kfree(ae);
 				}
 			}
@@ -2359,12 +2358,18 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				m->set_pd3[k].active = false;
 		}
 		{
-			struct vgpu_alloc_mem_entry *ae, *ae_tmp;
-			list_for_each_entry_safe(ae, ae_tmp, &m->alloc_mem_list, lnode) {
-				if (ae->hc == hr && (ae->ho == ho || ae->hp == ho)) {
-					list_del(&ae->lnode);
-					if (m->alloc_mem_count > 0u)
-						m->alloc_mem_count--;
+			struct vgpu_alloc_mem_entry *ae;
+			struct hlist_node *htmp;
+			u32 hp_bkt = ((hr ^ (ho * 0x9e3779b1u)) >> 4) & 255u;
+
+			ae = mdev_alloc_mem_find_locked(m, hr, ho);
+			if (ae) {
+				mdev_alloc_mem_remove_locked(m, ae);
+				kfree(ae);
+			}
+			hlist_for_each_entry_safe(ae, htmp, &m->alloc_mem_hp_ht[hp_bkt], hp_hnode) {
+				if (ae->hc == hr && ae->hp == ho) {
+					mdev_alloc_mem_remove_locked(m, ae);
 					kfree(ae);
 				}
 			}
@@ -2662,7 +2667,6 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	if (fn == RPC_FN_DUP_OBJECT && payload_len >= 20u) {
 		u32 dup_hcs = get_unaligned_le32(payload + 12u);
 		u32 dup_hos = get_unaligned_le32(payload + 16u);
-		struct vgpu_alloc_mem_entry *ae;
 		bool dup_tracked = false;
 
 		mutex_lock(&m->chan_lock);
@@ -2670,14 +2674,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		if (m->rpc_alloc_untracked)
 			dup_tracked = true;
 		mutex_unlock(&m->pin_lock);
-		if (!dup_tracked) {
-			list_for_each_entry(ae, &m->alloc_mem_list, lnode) {
-				if (ae->hc == dup_hcs && ae->ho == dup_hos) {
-					dup_tracked = true;
-					break;
-				}
-			}
-		}
+		if (!dup_tracked && mdev_alloc_mem_find_locked(m, dup_hcs, dup_hos) != NULL)
+			dup_tracked = true;
 		mutex_unlock(&m->chan_lock);
 		if (dup_tracked) {
 			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
@@ -2798,8 +2796,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			pending_am->pin_ovf = m->rpc_alloc_pin_ovf;
 			memcpy(pending_am->pin_lo, m->rpc_alloc_pin_lo, sizeof(pending_am->pin_lo));
 			memcpy(pending_am->pin_hi, m->rpc_alloc_pin_hi, sizeof(pending_am->pin_hi));
-			list_add_tail(&pending_am->lnode, &m->alloc_mem_list);
-			m->alloc_mem_count++;
+			mdev_alloc_mem_insert_locked(m, pending_am);
 			pending_am = NULL;
 		}
 		m->rpc_alloc_is_mem = false;

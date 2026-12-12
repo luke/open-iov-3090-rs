@@ -858,9 +858,10 @@ bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_
 					   ch->ctrl_sys_ranges[k].hi, u_lo, u_hi))
 			return true;
 	}
-	if (ch->inst_is_sys && mdev_page_range_overlaps(ch->inst_base, 0x1000ULL, u_lo, u_hi))
+	if (ch->inst_is_sys && !ch->is_shadowed && !ch->hw_inst_dma &&
+	    mdev_page_range_overlaps(ch->inst_base, 0x1000ULL, u_lo, u_hi))
 		return true;
-	if (ch->userd_is_sys) {
+	if (ch->userd_is_sys && !ch->is_shadowed) {
 		if (mdev_page_range_overlaps(ch->userd_base, 0x1000ULL, u_lo, u_hi))
 			return true;
 		if (ch->userd_alt && mdev_page_range_overlaps(ch->userd_alt, 0x1000ULL, u_lo, u_hi))

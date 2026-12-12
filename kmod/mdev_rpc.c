@@ -555,6 +555,42 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
  * Guest RPC dispatcher (forwards to real RTX 3090 GSP-RM with slice & handle isolation)
  * ------------------------------------------------------------------------- */
 
+static void mdev_patch_work_tok_notif_slot_locked(struct vgpu_rs_mdev *m,
+						  struct vgpu_guest_chan *ch,
+						  u32 idx)
+{
+	u32 cur;
+	__le32 cur_le = 0, gtok_le;
+	u64 addr;
+
+	if (idx >= 256u)
+		return;
+	addr = ch->errn_base + (u64)idx * 16ULL + 8ULL;
+	if (mdev_guest_mem_rw(m, addr, ch->errn_is_sys, &cur_le, 4, false) != 0)
+		return;
+	cur = le32_to_cpu(cur_le);
+	if (cur == ch->work_token || cur == (ch->work_token & 0xfffu)) {
+		gtok_le = cpu_to_le32(ch->guest_token);
+		(void)mdev_guest_mem_rw(m, addr, ch->errn_is_sys, &gtok_le, 4, true);
+	}
+}
+
+/* Rewrite host workSubmitToken written by GSP-RM into the guest errorNotifier
+ * slot (NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN = 1, or custom
+ * index set via 0xc36f0109) back to the guest-visible work token so
+ * OpenGL/Vulkan clients on vm_id >= 2 never see or ring the raw host ChID. */
+static void mdev_patch_work_tok_notif_locked(struct vgpu_rs_mdev *m,
+					     struct vgpu_guest_chan *ch)
+{
+	lockdep_assert_held(&m->chan_lock);
+	if (!ch || !ch->active || !ch->token_bound || !ch->errn_base ||
+	    ch->guest_token == ch->work_token)
+		return;
+	mdev_patch_work_tok_notif_slot_locked(m, ch, 1u);
+	if (ch->has_work_tok_notif_idx && ch->work_tok_notif_idx != 1u)
+		mdev_patch_work_tok_notif_slot_locked(m, ch, ch->work_tok_notif_idx);
+}
+
 static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 					    struct vgpu_guest_chan *ch,
 					    u32 host_hc, bool force_requery)
@@ -574,7 +610,10 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 	memset(req, 0, sizeof(req));
 	put_unaligned_le32(host_hc, req + 0);
 	put_unaligned_le32(ch->ho, req + 4);
-	put_unaligned_le32(0xc36f0108u, req + 8); /* NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN */
+	/* Prefer read-only INTERNAL_GPFIFO_GET_WORK_SUBMIT_TOKEN (0xc36f0301) first
+	 * so host-side queries do not overwrite the guest's errorNotifier slot with
+	 * the host ChID; fall back to 0xc36f0108 (and patch notifier) if unsupported. */
+	put_unaligned_le32(0xc36f0301u, req + 8);
 	put_unaligned_le32(0u, req + 12);
 	put_unaligned_le32(4u, req + 16); /* paramsSize = 4 */
 	put_unaligned_le32(0u, req + 20);
@@ -583,8 +622,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 				  &rpc_res, rsp, sizeof(rsp), &rsp_len);
 	if (!(rc == VGPU_OK && rpc_res == 0 && rsp_len >= req_len &&
 	      get_unaligned_le32(rsp + 12) == 0)) {
-		/* Try GSP-RM internal NVC36F_CTRL_CMD_INTERNAL_GPFIFO_GET_WORK_SUBMIT_TOKEN (0xc36f0301). */
-		put_unaligned_le32(0xc36f0301u, req + 8);
+		put_unaligned_le32(0xc36f0108u, req + 8); /* NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN */
 		rsp_len = 0;
 		rc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL, req, req_len,
 					  &rpc_res, rsp, sizeof(rsp), &rsp_len);
@@ -621,8 +659,10 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			lrc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
 						   guest_tok, &live_host);
 			mutex_unlock(&m->map_lock);
-			if (lrc == VGPU_OK && live_host == host_tok)
+			if (lrc == VGPU_OK && live_host == host_tok) {
+				mdev_patch_work_tok_notif_locked(m, ch);
 				return;
+			}
 		}
 		if (need_rl_policy &&
 		    vgpu_profile_engine_runlist_v1(
@@ -660,6 +700,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
 			ch->token_bound = true;
+			mdev_patch_work_tok_notif_locked(m, ch);
 		} else {
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
 				m->vm_id, ch->ho, guest_tok, host_tok, irc);
@@ -682,6 +723,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
 			ch->token_bound = true;
+			mdev_patch_work_tok_notif_locked(m, ch);
 		}
 	}
 }
@@ -766,6 +808,29 @@ static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res
 		u32 w3 = (len >= 16u) ? get_unaligned_le32(payload + 12u) : 0u;
 		pr_info_ratelimited("vgpu_rs[vm%u]: RPC NOT_SUPPORTED fn=%u rpc_res=0x%x w2=0x%x w3=0x%x len=%zu\n",
 				    m->vm_id, fn_num, rpc_res, w2, w3, len);
+	}
+	if (fn_num == RPC_FN_GSP_RM_CONTROL && rpc_res == 0u) {
+		size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
+		if (len >= ctrl_hdr + 4u &&
+		    get_unaligned_le32(payload + 8u) == 0xc36f0109u &&
+		    get_unaligned_le32(payload + 12u) == 0u) {
+			u32 nhc = get_unaligned_le32(payload + 0u);
+			u32 nho = get_unaligned_le32(payload + 4u);
+			u32 nidx = get_unaligned_le32(payload + ctrl_hdr);
+			u32 ck;
+
+			mutex_lock(&m->chan_lock);
+			for (ck = 0; ck < m->chan_hi_water; ck++) {
+				struct vgpu_guest_chan *ch = &m->chans[ck];
+				if (ch->active && ch->hc == nhc && ch->ho == nho) {
+					ch->work_tok_notif_idx = nidx;
+					ch->has_work_tok_notif_idx = true;
+					mdev_patch_work_tok_notif_locked(m, ch);
+					break;
+				}
+			}
+			mutex_unlock(&m->chan_lock);
+		}
 	}
 	guest_post_status_record(m, fn_num, rpc_res, rpc_seq, payload, len);
 }
@@ -2083,6 +2148,7 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 							   guest_tok, &live_host);
 				mutex_unlock(&m->map_lock);
 				if (lrc == VGPU_OK && live_host == host_tok) {
+					mdev_patch_work_tok_notif_locked(m, ch);
 					bound = true;
 					break;
 				}
@@ -2124,6 +2190,7 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 				ch->guest_token = guest_tok;
 				ch->work_token = host_tok;
 				ch->token_bound = true;
+				mdev_patch_work_tok_notif_locked(m, ch);
 				bound = true;
 			}
 			break;

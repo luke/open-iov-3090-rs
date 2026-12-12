@@ -2690,30 +2690,41 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					break;
 				}
 			}
-			if (host_hc && is_tsg) {
-				size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
-				size_t req_len = ctrl_hdr + 8u;
-				u8 req[48];
-				u8 rsp[64];
-				u32 rpc_res = 0;
-				size_t rsp_len = 0;
-				int prc;
+			if (host_hc) {
+				bool can_free_chan = false;
 
-				memset(req, 0, sizeof(req));
-				put_unaligned_le32(host_hc, req + 0);
-				put_unaligned_le32(ch->hp, req + 4);
-				put_unaligned_le32(0xa06c0105u, req + 8); /* NVA06C_CTRL_CMD_PREEMPT */
-				put_unaligned_le32(0u, req + 12);
-				put_unaligned_le32(8u, req + 16);       /* sizeof(NVA06C_CTRL_PREEMPT_PARAMS) = 8 */
-				put_unaligned_le32(0u, req + 20);
-				req[ctrl_hdr + 0] = 1u;                 /* bWait = NV_TRUE */
-				req[ctrl_hdr + 1] = 1u;                 /* bManualTimeout = NV_TRUE */
-				put_unaligned_le32(500000u, req + ctrl_hdr + 4); /* timeoutUs = 500 ms */
-				prc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL,
-							   req, req_len,
-							   &rpc_res, rsp, sizeof(rsp), &rsp_len);
-				if (prc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u &&
-				    get_unaligned_le32(rsp + 12) == 0u) {
+				if (is_tsg) {
+					size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
+					size_t req_len = ctrl_hdr + 8u;
+					u8 req[48];
+					u8 rsp[64];
+					u32 rpc_res = 0;
+					size_t rsp_len = 0;
+					int prc;
+
+					memset(req, 0, sizeof(req));
+					put_unaligned_le32(host_hc, req + 0);
+					put_unaligned_le32(ch->hp, req + 4);
+					put_unaligned_le32(0xa06c0105u, req + 8); /* NVA06C_CTRL_CMD_PREEMPT */
+					put_unaligned_le32(0u, req + 12);
+					put_unaligned_le32(8u, req + 16);       /* sizeof(NVA06C_CTRL_PREEMPT_PARAMS) = 8 */
+					put_unaligned_le32(0u, req + 20);
+					req[ctrl_hdr + 0] = 1u;                 /* bWait = NV_TRUE */
+					req[ctrl_hdr + 1] = 1u;                 /* bManualTimeout = NV_TRUE */
+					put_unaligned_le32(500000u, req + ctrl_hdr + 4); /* timeoutUs = 500 ms */
+					prc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL,
+								   req, req_len,
+								   &rpc_res, rsp, sizeof(rsp), &rsp_len);
+					if (prc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u &&
+					    get_unaligned_le32(rsp + 12) == 0u)
+						can_free_chan = true;
+				} else if (ch->hp == ch->h_dev) {
+					/* Standalone channel directly under hDevice (no shared TSG):
+					 * GSP-RM RPC_FN_FREE synchronously preempts its private implicit
+					 * TSG and removes it from hardware before returning NV_OK. */
+					can_free_chan = true;
+				}
+				if (can_free_chan) {
 					int frc = vgpu_rs_host_free_object(d, host_hc, ch->hp, ch->ho);
 					if (frc == 0) {
 						unsigned long pflags;

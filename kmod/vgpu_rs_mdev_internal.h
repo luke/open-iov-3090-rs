@@ -451,6 +451,8 @@ struct vgpu_rs_mdev {
 		u64 pd3_cache[4];
 		u32 pd3_cache_gen;
 		u32 pd3_cache_pdb_epoch;
+		u32 work_tok_notif_idx;
+		bool has_work_tok_notif_idx;
 	} chans[VGPU_MDEV_MAX_CHANS];
 	u32 chan_hi_water;                  /* pdb_lock & chan_lock monotonic high-water slot bound (<= ARRAY_SIZE(chans)) */
 	DECLARE_BITMAP(inst_pdb_bloom, 4096); /* pdb_lock monotonic bloom of 4K VRAM pages containing channel inst+0x200 */

@@ -1146,7 +1146,8 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 			mutex_lock(&m->chan_lock);
 			for (ci = 0; ci < m->chan_hi_water; ci++) {
 				struct vgpu_guest_chan *c = &m->chans[ci];
-				if (c->active && c->token_bound && c->work_token == host_tok) {
+				if (c->active && c->token_bound && c->work_token == host_tok &&
+				    c->hp != c->h_dev) {
 					hp_match = c->hp;
 					hc_match = c->hc;
 					break;

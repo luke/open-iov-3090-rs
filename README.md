@@ -4,9 +4,9 @@
 > **Part of the [Open-IOV](https://open-iov.org) project by Arthur Rasmusson ([@arthurrasmusson](https://github.com/arthurrasmusson)).**
 > This work builds directly on the origin of the idea and proof-of-concept in **[arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov)** — read Arthur's writeup **[Open-IOV: vGSP](https://vgpu.io/blog/open-iov-vgsp/)** for the pioneering RTX 2080 (TU104) breakthrough that showed unmodified NVIDIA guest drivers can run over an open-source GSP-RM VFIO-mdev layer without patching drivers, firmware, or hypervisors. This formally verified Rust GA102 (RTX 3090) & GB202 (RTX 5090) implementation is intended to live under Open-IOV.
 
-**Experimental VRAM-only Rust vGPU with a formally verified core for NVIDIA GA102 (GeForce RTX 3090) and GB202 (GeForce RTX 5090), firmware `570.144`, on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
+**Experimental Rust vGPU with a formally verified core for NVIDIA GA102 (GeForce RTX 3090), GB202 (GeForce RTX 5090), and GB10 / GB20B (NVIDIA DGX Spark `aarch64` `0FB`) on Linux `vfio-mdev` — running unmodified Linux & Windows NVIDIA guest drivers.**
 
-`open-iov-rs` partitions a physical RTX 3090 (GA102) or RTX 5090 (GB202) into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1, a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
+`open-iov-rs` partitions discrete RTX 3090 (GA102) and RTX 5090 (GB202) GPUs into isolated, contiguous 2 MiB-aligned real VRAM slices (`pci-1g`, `pci-2g`, `pci-4g`, `pci-8g`) with native 8 GiB PF ReBAR EPT BAR1, and partitions unified-memory DGX Spark GB10 (`aarch64`, `0FB`) GPUs across up to 16 isolated KVM guests over IOMMU-pinned guest sysmem — backed by a `#![no_std]` `#![forbid(unsafe_code)]` Verus-verified Rust core, a Kani-verified C ABI, and a thin Linux VFIO-mdev kernel module (`vgpu_rs.ko`).
 
 Built as part of the **[User & Agents](https://userandagents.org)** community — an open, non-profit community shaping the future of user-agent systems and building software that gives people agency, control, and choice in their digital lives across **Web Platform Change**, **End-User Programming**, and **User-Centered AI** (private, local AI infrastructure and cognitive augmentations).
 
@@ -14,10 +14,11 @@ Built as part of the **[User & Agents](https://userandagents.org)** community �
 
 ## Support Matrix
 
-| GPU (Arch) | Firmware | Native PF ReBAR EPT BAR1 | Linux Guest (`570.144`) | Windows Guest (`572.83` WDDM) | Dual-OS Concurrent |
+| GPU (Arch) | Firmware | BAR1 / Memory Model | Linux Guest | Windows Guest | Multi-VM Concurrent |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **GeForce RTX 3090** (GA102, 24 GiB) | `570.144` | 8 GiB (`24 × 256 MiB` slots) | CUDA `sm_86`, Vulkan 1.4, OpenGL 4.6, NVENC 13.0 | D3D11 + CUDA `sm_86` | Verified (up to 4+ VMs) |
-| **GeForce RTX 5090** (GB202, 32 GiB) | `570.144` | 8 GiB (`[8..248 MiB)` EPT mmap per slot) | CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6 | WDDM (`572.83`, `nvidia-smi` + D3D/compute) | Verified (Linux + Windows) |
+| **GeForce RTX 3090** (GA102, 24 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`24 × 256 MiB` slots) | `570.144`: CUDA `sm_86`, Vulkan 1.4, OpenGL 4.6, NVENC 13.0 | `572.83` WDDM: D3D11 + CUDA `sm_86` | Verified (up to 4–16 VMs, dual-OS) |
+| **GeForce RTX 5090** (GB202, 32 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`[8..248 MiB)` mmap/slot) | `570.144`: CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6 | `572.83` WDDM: `nvidia-smi` + D3D/compute | Verified (Linux + Windows dual-OS) |
+| **DGX Spark** (GB10 / GB20B, `0FB`, `aarch64`) | `580.178.04` | Unified `0FB` sysmem (`virtio-iommu-pci` + SMMUv3) | `580.178.04`: CUDA `sm_121`, Vulkan `1.4.312`, OpenGL `4.6.0` | Blocked on ABI mismatch (see below) | Verified (9 concurrent ARM64 VMs) |
 
 ---
 
@@ -65,6 +66,24 @@ Measured after the hot-path optimizations (bounded `chan_hi_water` + `inst_pdb_b
 | **4 KiB Async D2D Latency** | **`38.4 µs`** (`-7.5%`) | **`130.3 µs`** (nested L2) |
 | **Windows `572.83` Host Overhead (`PROF`)** | `db p50` **`2.0×` lower** (`2048 -> 1024 µs`), `ce` **`2.9×` faster** (`32.4 -> 11.2 s`), D3D11 **`42.8–44.2 FPS`** + CUDA `sm_86` PASS | `vas_slow` **`2.23×` faster** (`39.7 -> 17.8 s`), `db` **`2.39×` faster** (`69.9 -> 29.3 s`), `bar3` **`2.20×` faster** (`48.4 -> 22.0 s`) |
 
+### NVIDIA DGX Spark (GB10 / GB20B, `aarch64`, `0FB` Unified Sysmem)
+
+Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0.0-1019-nvidia` `aarch64`, R580 `580.178.04`, ARM64 KVM guests with `-device virtio-iommu-pci`):
+
+| Metric | Single ARM64 VM (`vm1`) | Multi-VM Concurrent |
+| :--- | :---: | :---: |
+| **CUDA SM 12.1 SAXPY Verify** | `PASS (bad=0)` | `PASS (bad=0)` across 2–9 VMs |
+| **Unified-Memory D2D Effective BW** | **`227.1–230.4 GB/s`** | `201–218 GB/s` (2 VMs) |
+| **cuBLAS FP32 SGEMM (`4096³`)** | **`18.72–19.21 TFLOP/s`** (avg `18.91`) | `~8.8–9.4 TFLOP/s` per VM (2–3 active VMs) |
+| **cuBLAS FP16 Tensor Core (`4096³`)** | **`77.22–79.70 TFLOP/s`** (avg `78.61`) | `~36–39 TFLOP/s` per VM (2–3 active VMs) |
+| **OpenGL 4.6 (`glmark2` 800×600 via `vglrun -d egl`)** | **Score `631`** (`build` 706, `texture` 697, `shading` 701, `jellyfish` 680, `terrain` 380 FPS) | 3-VM concurrent `terrain`: `593 / 517 / 589 FPS` |
+| **Vulkan `1.4.312` (`vkmark` 800×600 `--present-mode immediate`)** | **Score `526`** (`vertex` 508, `cube` 551, `texture` 520 FPS) | 3-VM concurrent: `774 / 767 / 771 FPS` (**`2,312 FPS` combined**) |
+| **Mid-GEMM `kill -9` Crash Containment** | N/A | 3-VM active GEMM -> `kill -9 vm2` -> `vm1`/`vm3` finish `[25/25]` cleanly, `vm2` mdev freed, replacement `vm4` passes CUDA/Vulkan/GL (**0 host faults**) |
+| **9-VM Simultaneous 3×3 Showcase** | N/A | **9 concurrent ARM64 VMs** (XFCE + CUDA Raytracer, LXQt + 80 TFLOPS Tensor Core, Vulkan `vkcube`, OpenArena 3D FPS, Neverball 3D, ExtremeTuxRacer 3D, `vkmark`, `glmark2`, Fluxbox + CUDA Julia) with **0 host faults** |
+
+> [!NOTE]
+> **Windows on ARM64 (DGX Spark):** NVIDIA does not ship an R580 Windows-on-ARM64 WDDM driver for GB10 — Windows-on-ARM64 support for GB10-class RTX Spark PCs starts on the R616/R617+ driver branch, whose GSP-RM RPC ABI is incompatible with the R580 (`580.178.04`) DGX Spark host firmware. Linux ARM64 guests on `580.178.04` are fully supported.
+
 ---
 
 ## Status: experimental
@@ -74,9 +93,9 @@ Measured after the hot-path optimizations (bounded `chan_hi_water` + `inst_pdb_b
 
 **What has been tested**
 
-- Two GPU models: GeForce RTX 3090 (GA102, 24 GiB) and GeForce RTX 5090 (GB202, 32 GiB), both with GSP firmware `570.144` and native 8 GiB PF ReBAR EPT BAR1.
-- Linux `7.0` hosts: Proxmox VE on Linux `7.0` (`7.0.14-28-pve`, RTX 3090 bare metal) and Ubuntu Linux `7.0` (`7.0.0-44-generic`, RTX 5090 inside a nested VFIO L1 test host).
-- Linux guests running the unmodified NVIDIA `570.144` driver (up to 4 concurrent VMs on RTX 3090; concurrent VMs on RTX 5090 covering CUDA `sm_120`, OpenGL 4.6, and Vulkan 1.4).
+- Three GPU models: GeForce RTX 3090 (GA102, 24 GiB, `x86_64`), GeForce RTX 5090 (GB202, 32 GiB, `x86_64`), and NVIDIA DGX Spark GB10 (GB20B, `0FB` unified sysmem, `aarch64`).
+- Linux `7.0` hosts: Proxmox VE `7.0` (`7.0.14-25/28-pve`, RTX 3090 bare metal), Ubuntu `7.0` (`7.0.0-44-generic`, RTX 5090 inside a nested VFIO L1 test host), and DGX OS / Ubuntu `7.0` (`7.0.0-1019-nvidia` `aarch64`, DGX Spark bare metal).
+- Linux guests running unmodified NVIDIA `570.144` (GA102/GB202) and `580.178.04` (GB10 `aarch64`, up to 9 concurrent VMs covering CUDA `sm_121`, Vulkan `1.4.312`, and OpenGL `4.6.0`).
 - Windows Server 2022 guests running the unmodified NVIDIA `572.83` WDDM driver on both RTX 3090 and RTX 5090 (including concurrent Windows + Linux dual-OS runs on both GPUs).
 
 **What the results do and do not show**
@@ -87,11 +106,11 @@ Measured after the hot-path optimizations (bounded `chan_hi_water` + `inst_pdb_b
 
 **Known limits**
 
-- Guest driver and firmware versions are pinned (`570.144` on Linux, `572.83` WDDM on Windows); other versions are not expected to work.
+- Guest driver and firmware versions are pinned (`570.144` Linux / `572.83` WDDM on GA102 & GB202; `580.178.04` Linux ARM64 on GB10); other versions are not expected to work.
 - Host Linux kernel `>= 6.13` is required (`folio_add_pins()`).
 - Hosts with UEFI Secure Boot enabled require either disabling Secure Boot or signing `vgpu_rs.ko` with an enrolled MOK key.
-- No display output from guests (render and compute only).
-- VRAM is split into fixed slices, not shared dynamically.
+- No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).
+- On discrete GPUs (GA102/GB202), VRAM is split into fixed slices, not shared dynamically. On integrated GB10 (`000f:01:00.0`), never write `1` to `pci/.../remove` (no PCIe hotplug rescan).
 - The host cannot use the card while this module owns it.
 - Other GPU models and generations are not supported.
 
@@ -109,19 +128,19 @@ Measured after the hot-path optimizations (bounded `chan_hi_water` + `inst_pdb_b
 
 | Check | Result | Target |
 | :--- | :--- | :--- |
-| **Verus** | **940 verified, 0 errors** (`0` `assume`/`admit`/`external_body`) | `core/` (`vgpu-core`) |
+| **Verus** | **938 verified, 0 errors** (`0` `assume`/`admit`/`external_body`) | `core/` (`vgpu-core`) |
 | **Kani** | **31 / 31 harnesses verified** | `ffi/` (`vgpu-ffi`) |
-| **Unit & E2E tests** | **61 / 61 passing** (`cargo test --offline`) | Workspace |
+| **Unit & E2E tests** | **68 / 68 passing** (`cargo test --offline`) | Workspace |
 | **Clippy** | **0 warnings** (`--all-targets -- -D warnings`) | Workspace |
-| **TCB_SYMS & ELF audit** | **87 / 87 exports verified** (`panic-never` + 3/3 negatives), `ELF AUDIT PASS` | `ffi/` + `kmod/vgpu_rs.ko` |
+| **TCB_SYMS & ELF audit** | **88 / 88 exports verified** (`panic-never` + 3/3 negatives, both `x86_64` & `aarch64`), `ELF AUDIT PASS` | `ffi/` + `kmod/vgpu_rs.ko` |
 
 ---
 
 ## Architecture
 
-- **`core/` (`vgpu-core`):** `#![no_std]`, `#![forbid(unsafe_code)]`, Verus-verified isolation primitives — `ArchProfile` (GA102 & GB202), `FbHeap` (disjoint VRAM slices past reserved regions, contiguous-run availability, scrub & poison state machine), 5-level GA102 GMMU and 6-level GB202 GMMU v3 relocation/sanitization, native ReBAR BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist, and release safety.
-- **`hw/` (`vgpu-hw`):** `#![no_std]`, `#![forbid(unsafe_code)]` — GA102 Booter-Load and GB202 FSP-COT `570.144` GSP-RM bring-up/teardown FSMs, WPR2 layout & ELF/FMC staging, RPC codec & mediator (`vgpu_mdev_handle_rpc_v2`), unified `GmmuFmt` V2/V3 VAS & BAR1 mirror engine (with Pass-0 TOCTOU staging and `SMSKED_MESSAGE` EPT pre-scan), CE shadow scanner, and guest emulated BAR0/GSP model.
-- **`ffi/` (`vgpu-ffi`) + `staticlib/`:** Minimal Kani-verified `unsafe` C ABI (`include/vgpu_rs.h`), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`87` `TCB_SYMS` verified panic-free).
+- **`core/` (`vgpu-core`):** `#![no_std]`, `#![forbid(unsafe_code)]`, Verus-verified isolation primitives — `ArchProfile` (GA102, GB202 & GB10/GB20B `0FB`), `FbHeap` (disjoint VRAM slices past reserved regions, contiguous-run availability, scrub & poison state machine), 5-level GA102 GMMU and 6-level GB202/GB10 GMMU v3 relocation/sanitization, native ReBAR BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist, and zero-FB/VRAM release safety.
+- **`hw/` (`vgpu-hw`):** `#![no_std]`, `#![forbid(unsafe_code)]` — GA102 Booter-Load, GB202 FSP-COT (`570.144`), and GB10/GB20B SEC2-COT-v2 (`580.178.04`) GSP-RM bring-up/teardown FSMs, WPR2/sysmem layout & ELF/FMC staging, R570/R580 RPC codec & mediator (`vgpu_mdev_handle_rpc_v2`), unified `GmmuFmt` V2/V3 VAS & BAR1 mirror engine (with Pass-0 TOCTOU staging and `SMSKED_MESSAGE` EPT pre-scan), CE shadow scanner, and guest emulated BAR0/GSP model.
+- **`ffi/` (`vgpu-ffi`) + `staticlib/`:** Minimal Kani-verified `unsafe` C ABI (`include/vgpu_rs.h`), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`88` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
 - **`kmod/` (`vgpu_rs.ko`):** Thin Linux VFIO-mdev C shim (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`) with `Kbuild` and `kmod/dkms.conf` for automatic Proxmox/Ubuntu kernel-upgrade rebuilds.
 
 See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.
@@ -173,12 +192,16 @@ sudo ./scripts/vgpu-rs-ctl.sh remove <uuid>
 sudo ./scripts/vgpu-rs-ctl.sh unload 0000:81:00.0
 ```
 
-Attach a created mdev behind a PCIe Root Port (required for `nvidia-uvm` / CUDA PCIe link-speed detection) via:
+Attach a created mdev behind a PCIe Root Port (required for `nvidia-uvm` / CUDA PCIe link-speed detection on `x86_64`) via:
 
 ```text
 -device pcie-root-port,id=rp1,slot=1 \
 -device vfio-pci,bus=rp1,sysfsdev=/sys/bus/mdev/devices/<uuid>
 ```
+
+### Option C: DGX Spark (GB10, `aarch64`) Quickstart
+
+On DGX Spark (`000f:01:00.0`, Linux `aarch64`, R580 `580.178.04`), build natively with `make -C kmod rust-obj-check modules elf-audit`, stop `dgx-dashboard.service` / `dgx-dashboard-admin.service` and unload host `nvidia*` modules while testing, load `vgpu_rs.ko bdf=000f:01:00.0 boot_gsp=1 hazard_ack=1`, create `pci-1g` mdevs, and boot ARM64 KVM guests with `-device virtio-iommu-pci -device vfio-pci,sysfsdev=/sys/bus/mdev/devices/<uuid>`. Inside ARM64 guests running OpenRM `580.178.04`, use VirtualGL (`vglrun -d egl`) for headless OpenGL 4.6 desktops/3D apps; if a guest userspace library probes Tegra SoC device-tree paths, preload a `dladdr`-scoped `libopeniov_gb10_nosoc.so` shim so only NVIDIA user-mode libraries see PCIe non-SoC mode.
 
 Reproducible host verification suites:
 - [`scripts/live_isolation_suite.sh`](scripts/live_isolation_suite.sh) — 5-test live multi-VM VRAM isolation, BAR0 allowlist, `kill -9` crash containment, and `0xDEADBEEF` physical scrub audit.

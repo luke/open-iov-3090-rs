@@ -25,6 +25,13 @@ REQUIRED_FW_GA102=(
     "nvidia/ga102/gsp/booter_unload-570.144.bin"
 )
 
+REQUIRED_FW_AD102=(
+    "nvidia/ad102/gsp/gsp-570.144.bin"
+    "nvidia/ad102/gsp/bootloader-570.144.bin"
+    "nvidia/ad102/gsp/booter_load-570.144.bin"
+    "nvidia/ad102/gsp/booter_unload-570.144.bin"
+)
+
 REQUIRED_FW_GB202=(
     "nvidia/gb202/gsp/gsp-570.144.bin"
     "nvidia/gb202/gsp/bootloader-570.144.bin"
@@ -175,6 +182,11 @@ check_firmware_files() {
             chip="GB20x"
             fw_ver="570.144"
             fw_list=("${REQUIRED_FW_GB202[@]}")
+            ;;
+        0x26*|0x27*|0x28*)
+            chip="AD10x"
+            fw_ver="570.144"
+            fw_list=("${REQUIRED_FW_AD102[@]}")
             ;;
         0x22*|0x24*|0x25*|"")
             chip="GA10x"
@@ -344,11 +356,17 @@ cmd_load() {
     modprobe vfio_iommu_type1 2>/dev/null || true
 
     # Perform PCI function reset so GPU enters a clean pre-WPR2 state.
-    # GB202 FSP secure boot takes ~1.5 s after PCI reset before BAR0 unlocks.
+    # GB20x FSP secure boot can take ~3-4 s after PCI reset before BAR0 unlocks.
     if [[ -w "${pci_dev}/reset" ]]; then
+        local reset_wait=2
+        if [[ -r "${pci_dev}/device" ]]; then
+            case "$(to_lower "$(tr -d '\n\r ' < "${pci_dev}/device")")" in
+                0x2b*|0x2c*|0x2f*) reset_wait=4 ;;
+            esac
+        fi
         info "Performing PCI function reset on ${bdf}..."
         echo 1 > "${pci_dev}/reset"
-        sleep 2
+        sleep "${reset_wait}"
     else
         warn "${pci_dev}/reset is not writable; proceeding without explicit sysfs PCI reset."
     fi

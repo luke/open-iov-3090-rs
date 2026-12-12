@@ -3185,6 +3185,11 @@ static const char *vgpu_chip_die_name(u32 chip_id)
 	case 0x174u: return "GA104";
 	case 0x176u: return "GA106";
 	case 0x177u: return "GA107";
+	case 0x192u: return "AD102";
+	case 0x193u: return "AD103";
+	case 0x194u: return "AD104";
+	case 0x196u: return "AD106";
+	case 0x197u: return "AD107";
 	case 0x1b2u: return "GB202";
 	case 0x1b3u: return "GB203";
 	case 0x1b5u: return "GB205";
@@ -3657,6 +3662,7 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	/* Fail closed unless a single PF with a validated profile is active. */
 	if (!d || !d->chip_detected ||
 	    (d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	     d->chip.profile_id != VGPU_PROFILE_AD102_RTX4090 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090 &&
 	     d->chip.profile_id != VGPU_PROFILE_GB10_DGX_SPARK))
 		return -EOPNOTSUPP;
@@ -3705,12 +3711,26 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			"NVIDIA GA10x 4GiB VRAM Slice (Verus-verified)",
 			"NVIDIA GA10x 8GiB VRAM Slice (Verus-verified)",
 		};
+		static const char *const names_rtx4090[4] = {
+			"RTX 4090 1GiB VRAM Slice (Verus-verified)",
+			"RTX 4090 2GiB VRAM Slice (Verus-verified)",
+			"RTX 4090 4GiB VRAM Slice (Verus-verified)",
+			"RTX 4090 8GiB VRAM Slice (Verus-verified)",
+		};
+		static const char *const names_ad10x[4] = {
+			"NVIDIA AD10x 1GiB VRAM Slice (Verus-verified)",
+			"NVIDIA AD10x 2GiB VRAM Slice (Verus-verified)",
+			"NVIDIA AD10x 4GiB VRAM Slice (Verus-verified)",
+			"NVIDIA AD10x 8GiB VRAM Slice (Verus-verified)",
+		};
 		const char *const *names;
 		u64 usable = d->usable_size;
 		int i;
 
 		if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
 			names = (d->chip.guest_pci_device == 0x2b85u) ? names_rtx5090 : names_gb20x;
+		else if (d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090)
+			names = (d->chip.guest_pci_device == 0x2684u) ? names_rtx4090 : names_ad10x;
 		else
 			names = (d->chip.guest_pci_device == 0x2204u) ? names_rtx3090 : names_ga10x;
 

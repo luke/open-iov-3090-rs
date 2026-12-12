@@ -23,11 +23,12 @@ use super::ce_ffi::{
     vgpu_ce_shadow_seal_v1, vgpu_ce_shadow_size_v1, vgpu_ce_shadow_stats_v1,
 };
 use super::chip_ffi::{
-    VGPU_CHIP_PROFILE_GA102_RTX3090, VGPU_CHIP_PROFILE_GB10_DGX_SPARK,
-    VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE, VGPU_FW_MANIFEST_GA102_570_144,
-    VGPU_FW_MANIFEST_GB202_570_144, VGPU_FW_MANIFEST_GB20B_580, VGPU_MEM_MODEL_UNIFIED_0FB,
-    VGPU_REG_STATE_VALID, VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1, vgpu_chip_detect_v1,
-    vgpu_chip_fw_paths_v1, vgpu_pci_candidate_v1,
+    VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
+    VGPU_CHIP_PROFILE_GB10_DGX_SPARK, VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE,
+    VGPU_FW_MANIFEST_AD102_570_144, VGPU_FW_MANIFEST_GA102_570_144, VGPU_FW_MANIFEST_GB202_570_144,
+    VGPU_FW_MANIFEST_GB20B_580, VGPU_MEM_MODEL_UNIFIED_0FB, VGPU_REG_STATE_VALID,
+    VgpuChipFwPathsV1, VgpuChipInfoV1, VgpuChipProbeV1, vgpu_chip_detect_v1, vgpu_chip_fw_paths_v1,
+    vgpu_pci_candidate_v1,
 };
 use super::mmu_ffi::vgpu_gmmu_decode_pde_v1;
 use super::tcb_ffi::{
@@ -1597,6 +1598,18 @@ fn prove_pci_candidate_and_chip_detect_v1() {
                 assert_eq!(info.gpu_va_bits, 49);
                 assert_eq!(info.gpfifo_va_bits, 40);
                 assert_eq!(info.dma_mask_bits, 40);
+            } else if info.profile_id == VGPU_CHIP_PROFILE_AD102_RTX4090 {
+                assert!(matches!(
+                    exp,
+                    ChipId::Ad102
+                        | ChipId::Ad103
+                        | ChipId::Ad104
+                        | ChipId::Ad106
+                        | ChipId::Ad107
+                ));
+                assert_eq!(info.gpu_va_bits, 49);
+                assert_eq!(info.gpfifo_va_bits, 40);
+                assert_eq!(info.dma_mask_bits, 40);
             } else if info.profile_id == VGPU_CHIP_PROFILE_GB202_RTX5090 {
                 assert!(matches!(exp, ChipId::Gb202 | ChipId::Gb203 | ChipId::Gb205));
                 assert_eq!(info.gpu_va_bits, 57);
@@ -1630,7 +1643,9 @@ fn prove_chip_fw_paths_v1() {
         assert_eq!(vgpu_chip_fw_paths_v1(manifest_id, bad_out), VGPU_ERR_INVAL);
 
         let rc = vgpu_chip_fw_paths_v1(manifest_id, &mut paths);
-        if manifest_id == VGPU_FW_MANIFEST_GA102_570_144 {
+        if manifest_id == VGPU_FW_MANIFEST_GA102_570_144
+            || manifest_id == VGPU_FW_MANIFEST_AD102_570_144
+        {
             assert_eq!(rc, VGPU_OK);
             assert_eq!(paths.has_booter_load, 1);
             assert_eq!(paths.has_booter_unload, 1);

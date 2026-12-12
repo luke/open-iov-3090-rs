@@ -24,9 +24,10 @@
 )]
 
 use vgpu_core::arch::{
-    VGPU_PROFILE_GA102_RTX3090, profile_from_id, profile_is_ce_class,
+    VGPU_PROFILE_GA102_RTX3090, profile_classify_alloc_kind, profile_from_id, profile_is_ce_class,
     profile_shadow_launch_dma_valid,
 };
+use vgpu_core::rpc_med::AllocClassKind;
 use vgpu_core::ce_precopy::{
     PbHeader, PreCopyRangeLog, ce_blocklinear_surface_bytes, ce_launch_spans, ce_plan_phys_vid,
     decode_pb_header, decode_pb_header_shadow, precopy_remap_fill_kind,
@@ -1014,7 +1015,10 @@ fn ce_handle_one_method<O: CeScanOps>(
             } else {
                 return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
             }
-        } else if cls16 == 0xc797 || cls16 == 0xc7c0 || cls16 == 0xc597 || cls16 == 0xc5c0 {
+        } else if matches!(
+            profile_classify_alloc_kind(profile_from_id(st.profile_id), cls16),
+            Some(AllocClassKind::EngineGr)
+        ) {
             st.regs.subch_mask &= !(1u8 << (subch & 7u8));
         }
         return true;

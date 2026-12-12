@@ -45,6 +45,9 @@ pub const VGPU_PROFILE_GB202_RTX5090: u32 = 2u32;
 /// Wire/FFI profile ID for the validated GB10/GB20B DGX Spark (`580.178.04`, `0FB`) profile.
 pub const VGPU_PROFILE_GB10_DGX_SPARK: u32 = 3u32;
 
+/// Wire/FFI profile ID for the Ada Lovelace `AD10x` (`570.144`, GMMU v2) family profile.
+pub const VGPU_PROFILE_AD102_RTX4090: u32 = 4u32;
+
 /// GA102 GMMU v2 49-bit GPU virtual address upper limit (`1 << 49`).
 pub const GA102_VA_DOMAIN_LIMIT: u64 = 1u64 << 49u64;
 
@@ -137,6 +140,8 @@ pub enum SupportedProfile {
     Gb202Rtx5090,
     /// Validated GB10/GB20B DGX Spark (`10de:2e12`, `580.178.04`, GMMU v3, `0FB` unified sysmem).
     Gb10DgxSpark,
+    /// Ada Lovelace `AD10x` (`570.144`, GMMU v2, 49-bit VA, Booter Load/Unload HS).
+    Ad102Rtx4090,
 }
 
 /// Distinct static addressing and protocol capabilities for a validated profile.
@@ -165,9 +170,21 @@ pub open spec fn spec_profile_from_id(id: u32) -> Option<SupportedProfile> {
         Some(SupportedProfile::Gb202Rtx5090)
     } else if id == VGPU_PROFILE_GB10_DGX_SPARK {
         Some(SupportedProfile::Gb10DgxSpark)
+    } else if id == VGPU_PROFILE_AD102_RTX4090 {
+        Some(SupportedProfile::Ad102Rtx4090)
     } else {
         None
     }
+}
+
+/// Spec for Ada Lovelace `AD10x` additional allowed alloc classes on top of GA102.
+pub open spec fn spec_ad102_extra_alloc_class(class_id: u32) -> bool {
+    class_id == 0xc997u32 // ADA_A (3D)
+        || class_id == 0xc9c0u32 // ADA_COMPUTE_A
+        || class_id == 0xc9b0u32 // NVC9B0_VIDEO_DECODER
+        || class_id == 0xc9b7u32 // NVC9B7_VIDEO_ENCODER
+        || class_id == 0xc9d1u32 // NVC9D1_VIDEO_NVJPG
+        || class_id == 0xc9fau32 // NVC9FA_VIDEO_OFA
 }
 
 /// Spec for Blackwell GB202 additional allowed alloc classes on top of GA102.
@@ -195,7 +212,7 @@ pub open spec fn spec_gb202_extra_alloc_class(class_id: u32) -> bool {
 /// Spec for profile-gated Copy Engine class check.
 pub open spec fn spec_profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> bool {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             ((cls16 & 0xffu32) == 0xb5u32) && cls16 >= 0xc0b5u32 && cls16 <= 0xc9b5u32
         }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
@@ -212,6 +229,13 @@ pub open spec fn spec_profile_allowlist_alloc_class(
 ) -> Action {
     match profile {
         Some(SupportedProfile::Ga102Rtx3090) => spec_classify_alloc_class(class_id),
+        Some(SupportedProfile::Ad102Rtx4090) => {
+            if spec_ad102_extra_alloc_class(class_id) {
+                Action::Forward
+            } else {
+                spec_classify_alloc_class(class_id)
+            }
+        }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             if spec_gb202_extra_alloc_class(class_id) {
                 Action::Forward
@@ -230,6 +254,17 @@ pub open spec fn spec_profile_alloc_kind(
 ) -> Option<AllocClassKind> {
     match profile {
         Some(SupportedProfile::Ga102Rtx3090) => Some(spec_classify_alloc_kind(hcls)),
+        Some(SupportedProfile::Ad102Rtx4090) => {
+            if hcls == 0xc997u32 || hcls == 0xc9c0u32 {
+                Some(AllocClassKind::EngineGr)
+            } else if hcls == 0xc9b0u32 {
+                Some(AllocClassKind::EngineNvdec)
+            } else if hcls == 0xc9b7u32 {
+                Some(AllocClassKind::EngineNvenc)
+            } else {
+                Some(spec_classify_alloc_kind(hcls))
+            }
+        }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             if hcls == 0xc96fu32 || hcls == 0xca6fu32 {
                 Some(AllocClassKind::Channel)
@@ -255,7 +290,7 @@ pub open spec fn spec_profile_shadow_chan_child_allowed(
     hcls: u32,
 ) -> bool {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             (((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xc9b5u32)
                 || hcls == 0x0005u32
                 || hcls == 0x0078u32
@@ -280,7 +315,7 @@ pub open spec fn spec_profile_shadow_chan_child_allowed(
 }
 
 /// Spec for profile-gated per-engine hardware runlist allowlist.
-/// - GA102: exact `b8e7397` table (`GR=0`, `CE=1..2`, `NVDEC=3..4`, `NVENC=4,6`; `5` and `>6` denied).
+/// - GA102 / AD102: exact `b8e7397` table (`GR=0`, `CE=1..2`, `NVDEC=3..4`, `NVENC=4,6`; `5` and `>6` denied).
 /// - GB202 / GB10 (GB20B): Blackwell `NV_PTOP_DEVICE_INFO2` table (`GR/GRCE0=0`, `LCE1..3=1..3`,
 ///   `LCE4..7=13..16`, `NVENC1..3=6..8`, `NVDEC0..3=9..12`; `SEC2=4`, `5`, and `>16` unconditionally denied).
 /// - `None`: fail-closed (`false`).
@@ -294,7 +329,7 @@ pub open spec fn spec_profile_engine_runlist_allowed(
     is_nvenc: bool,
 ) -> bool {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             spec_engine_runlist_allowed(
                 req_runlist,
                 has_work_token,
@@ -334,7 +369,7 @@ pub open spec fn spec_profile_va_range_in_domain(
     va_hi: u64,
 ) -> bool {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             va_lo < GA102_VA_DOMAIN_LIMIT && va_hi < GA102_VA_DOMAIN_LIMIT && va_hi >= va_lo
         }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
@@ -346,6 +381,7 @@ pub open spec fn spec_profile_va_range_in_domain(
 
 /// Spec for profile-gated physical-mode CE channel detection.
 /// - GA102: exact `b8e7397` parity (`eng_type == 0x0b` (`COPY2`) with bit 7 clear).
+/// - AD102: any Ada Copy Engine (`COPY0..COPY9 = 0x09..=0x12`) with bit 7 clear.
 /// - GB202 / GB10 (GB20B): any Copy Engine (`COPY0..COPY9 = 0x09..=0x12`, `COPY10..COPY19 = 0x34..=0x3d`)
 ///   with bit 7 (`NVOS04_FLAGS_CHANNEL_DENY_PHYSICAL_MODE_CE`) clear.
 /// - `None`: fail-closed (`false`).
@@ -359,6 +395,9 @@ pub open spec fn spec_profile_chan_requests_phys_ce(
     } else {
         match profile {
             Some(SupportedProfile::Ga102Rtx3090) => eng_type == 0x0bu32,
+            Some(SupportedProfile::Ad102Rtx4090) => {
+                eng_type >= 0x09u32 && eng_type <= 0x12u32
+            }
             Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
                 (eng_type >= 0x09u32 && eng_type <= 0x12u32)
                     || (eng_type >= 0x34u32 && eng_type <= 0x3du32)
@@ -390,7 +429,7 @@ pub open spec fn spec_profile_shadow_launch_dma_valid(
     val: u32,
 ) -> bool {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             (val & 3u32) <= 2u32
                 && ((val >> 3u32) & 3u32) <= 2u32
                 && ((val >> 5u32) & 3u32) <= 2u32
@@ -421,9 +460,11 @@ pub fn profile_from_id(id: u32) -> (r: Option<SupportedProfile>)
         (id == VGPU_PROFILE_GA102_RTX3090) <==> matches!(r, Some(SupportedProfile::Ga102Rtx3090)),
         (id == VGPU_PROFILE_GB202_RTX5090) <==> matches!(r, Some(SupportedProfile::Gb202Rtx5090)),
         (id == VGPU_PROFILE_GB10_DGX_SPARK) <==> matches!(r, Some(SupportedProfile::Gb10DgxSpark)),
+        (id == VGPU_PROFILE_AD102_RTX4090) <==> matches!(r, Some(SupportedProfile::Ad102Rtx4090)),
         (id != VGPU_PROFILE_GA102_RTX3090
             && id != VGPU_PROFILE_GB202_RTX5090
-            && id != VGPU_PROFILE_GB10_DGX_SPARK) <==> r.is_none(),
+            && id != VGPU_PROFILE_GB10_DGX_SPARK
+            && id != VGPU_PROFILE_AD102_RTX4090) <==> r.is_none(),
         (id == VGPU_PROFILE_NONE) ==> r.is_none(),
 {
     if id == VGPU_PROFILE_GA102_RTX3090 {
@@ -432,6 +473,8 @@ pub fn profile_from_id(id: u32) -> (r: Option<SupportedProfile>)
         Some(SupportedProfile::Gb202Rtx5090)
     } else if id == VGPU_PROFILE_GB10_DGX_SPARK {
         Some(SupportedProfile::Gb10DgxSpark)
+    } else if id == VGPU_PROFILE_AD102_RTX4090 {
+        Some(SupportedProfile::Ad102Rtx4090)
     } else {
         None
     }
@@ -443,12 +486,14 @@ pub fn profile_to_id(p: Option<SupportedProfile>) -> (id: u32)
         matches!(p, Some(SupportedProfile::Ga102Rtx3090)) <==> (id == VGPU_PROFILE_GA102_RTX3090),
         matches!(p, Some(SupportedProfile::Gb202Rtx5090)) <==> (id == VGPU_PROFILE_GB202_RTX5090),
         matches!(p, Some(SupportedProfile::Gb10DgxSpark)) <==> (id == VGPU_PROFILE_GB10_DGX_SPARK),
+        matches!(p, Some(SupportedProfile::Ad102Rtx4090)) <==> (id == VGPU_PROFILE_AD102_RTX4090),
         p.is_none() <==> (id == VGPU_PROFILE_NONE),
 {
     match p {
         Some(SupportedProfile::Ga102Rtx3090) => VGPU_PROFILE_GA102_RTX3090,
         Some(SupportedProfile::Gb202Rtx5090) => VGPU_PROFILE_GB202_RTX5090,
         Some(SupportedProfile::Gb10DgxSpark) => VGPU_PROFILE_GB10_DGX_SPARK,
+        Some(SupportedProfile::Ad102Rtx4090) => VGPU_PROFILE_AD102_RTX4090,
         None => VGPU_PROFILE_NONE,
     }
 }
@@ -460,6 +505,18 @@ pub fn profile_caps(p: SupportedProfile) -> (c: ProfileCaps)
             c.series == GpuSeries::Ampere30
             && c.mmu_format == MmuFormat::GmmuV2
             && c.boot_protocol == BootProtocol::AmpereBooterHs
+            && c.rpc_abi == RpcAbiVersion::R570_144
+            && c.memory_model == MemoryModel::DiscreteFb
+            && c.gpu_va_bits == 49u8
+            && c.gpfifo_va_bits == 40u8
+            && c.dma_mask_bits == 40u8
+            && c.bar0_min_size == 0x0100_0000u32
+            && c.supports_rebar_bar1
+        ),
+        matches!(p, SupportedProfile::Ad102Rtx4090) ==> (
+            c.series == GpuSeries::Ada40
+            && c.mmu_format == MmuFormat::GmmuV2
+            && c.boot_protocol == BootProtocol::AdaBooterHs
             && c.rpc_abi == RpcAbiVersion::R570_144
             && c.memory_model == MemoryModel::DiscreteFb
             && c.gpu_va_bits == 49u8
@@ -506,6 +563,18 @@ pub fn profile_caps(p: SupportedProfile) -> (c: ProfileCaps)
             bar0_min_size: 0x0100_0000u32,
             supports_rebar_bar1: true,
         },
+        SupportedProfile::Ad102Rtx4090 => ProfileCaps {
+            series: GpuSeries::Ada40,
+            mmu_format: MmuFormat::GmmuV2,
+            boot_protocol: BootProtocol::AdaBooterHs,
+            rpc_abi: RpcAbiVersion::R570_144,
+            memory_model: MemoryModel::DiscreteFb,
+            gpu_va_bits: 49u8,
+            gpfifo_va_bits: 40u8,
+            dma_mask_bits: 40u8,
+            bar0_min_size: 0x0100_0000u32,
+            supports_rebar_bar1: true,
+        },
         SupportedProfile::Gb202Rtx5090 => ProfileCaps {
             series: GpuSeries::Blackwell50,
             mmu_format: MmuFormat::GmmuV3,
@@ -533,13 +602,13 @@ pub fn profile_caps(p: SupportedProfile) -> (c: ProfileCaps)
     }
 }
 
-/// Profile-gated Copy Engine class check (exact `b8e7397` parity on GA102,
+/// Profile-gated Copy Engine class check (exact `b8e7397` parity on GA102/AD102,
 /// adds Blackwell `0xCAB5` on GB202/GB10, fail-closed for unsupported profiles).
 pub fn profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> (r: bool)
     ensures
         r == spec_profile_is_ce_class(profile, cls16),
         profile.is_none() ==> !r,
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
+        matches!(profile, Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090)) ==> (
             r == (((cls16 & 0xffu32) == 0xb5u32) && cls16 >= 0xc0b5u32 && cls16 <= 0xc9b5u32)
         ),
         matches!(profile, Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark)) ==> (
@@ -547,7 +616,7 @@ pub fn profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> (r:
         ),
 {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => is_ce_class(cls16),
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => is_ce_class(cls16),
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             ((cls16 & 0xffu32) == 0xb5u32) && cls16 >= 0xc0b5u32 && cls16 <= 0xcab5u32
         }
@@ -556,8 +625,8 @@ pub fn profile_is_ce_class(profile: Option<SupportedProfile>, cls16: u32) -> (r:
 }
 
 /// Profile-gated strict `GSP_RM_ALLOC` allowlist decision (exact `b8e7397`
-/// parity on GA102, Blackwell classes on GB202/GB10, unconditional `Action::Deny`
-/// for unsupported profiles).
+/// parity on GA102, Ada classes on AD102, Blackwell classes on GB202/GB10,
+/// unconditional `Action::Deny` for unsupported profiles).
 pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id: u32) -> (r: Action)
     ensures
         r == spec_profile_allowlist_alloc_class(profile, class_id),
@@ -568,6 +637,19 @@ pub fn profile_allowlist_alloc_class(profile: Option<SupportedProfile>, class_id
 {
     match profile {
         Some(SupportedProfile::Ga102Rtx3090) => classify_alloc_class(class_id),
+        Some(SupportedProfile::Ad102Rtx4090) => {
+            if class_id == 0xc997u32
+                || class_id == 0xc9c0u32
+                || class_id == 0xc9b0u32
+                || class_id == 0xc9b7u32
+                || class_id == 0xc9d1u32
+                || class_id == 0xc9fau32
+            {
+                Action::Forward
+            } else {
+                classify_alloc_class(class_id)
+            }
+        }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             if class_id == 0xc661u32
                 || class_id == 0xc761u32
@@ -613,6 +695,17 @@ pub fn profile_classify_alloc_kind(
 {
     match profile {
         Some(SupportedProfile::Ga102Rtx3090) => Some(classify_alloc_kind(hcls)),
+        Some(SupportedProfile::Ad102Rtx4090) => {
+            if hcls == 0xc997u32 || hcls == 0xc9c0u32 {
+                Some(AllocClassKind::EngineGr)
+            } else if hcls == 0xc9b0u32 {
+                Some(AllocClassKind::EngineNvdec)
+            } else if hcls == 0xc9b7u32 {
+                Some(AllocClassKind::EngineNvenc)
+            } else {
+                Some(classify_alloc_kind(hcls))
+            }
+        }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             if hcls == 0xc96fu32 || hcls == 0xca6fu32 {
                 Some(AllocClassKind::Channel)
@@ -633,12 +726,12 @@ pub fn profile_classify_alloc_kind(
 }
 
 /// Profile-gated shadowed physical-CE child allocation allowlist (exact `b8e7397`
-/// parity on GA102, adds `0xCAB5` on GB202/GB10, fail-closed for unsupported profiles).
+/// parity on GA102/AD102, adds `0xCAB5` on GB202/GB10, fail-closed for unsupported profiles).
 pub fn profile_shadow_chan_child_allowed(profile: Option<SupportedProfile>, hcls: u32) -> (ok: bool)
     ensures
         ok == spec_profile_shadow_chan_child_allowed(profile, hcls),
         profile.is_none() ==> !ok,
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
+        matches!(profile, Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090)) ==> (
             ok == (
                 (((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xc9b5u32)
                 || hcls == 0x0005u32
@@ -652,7 +745,9 @@ pub fn profile_shadow_chan_child_allowed(profile: Option<SupportedProfile>, hcls
         ),
 {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => shadow_chan_child_allowed(hcls),
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
+            shadow_chan_child_allowed(hcls)
+        }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             (((hcls & 0xffu32) == 0xb5u32) && hcls >= 0xc0b5u32 && hcls <= 0xcab5u32)
                 || hcls == 0x0005u32
@@ -668,7 +763,7 @@ pub fn profile_shadow_chan_child_allowed(profile: Option<SupportedProfile>, hcls
 }
 
 /// Profile-gated per-engine hardware runlist allowlist (exact `b8e7397` parity
-/// on GA102 including unconditional runlist-5 deny; fail-closed for unsupported profiles).
+/// on GA102/AD102 including unconditional runlist-5 deny; fail-closed for unsupported profiles).
 #[allow(clippy::fn_params_excessive_bools)]
 pub fn profile_engine_runlist_allowed(
     profile: Option<SupportedProfile>,
@@ -690,7 +785,7 @@ pub fn profile_engine_runlist_allowed(
             is_nvenc,
         ),
         profile.is_none() ==> !r,
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
+        matches!(profile, Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090)) ==> (
             r == spec_engine_runlist_allowed(
                 req_runlist,
                 has_work_token,
@@ -703,7 +798,7 @@ pub fn profile_engine_runlist_allowed(
         (req_runlist == 5u32) ==> !r,
 {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             engine_runlist_allowed(
                 req_runlist,
                 has_work_token,
@@ -724,7 +819,7 @@ pub fn profile_engine_runlist_allowed(
     }
 }
 
-/// Profile-gated GPU VA domain check for `[va_lo ..= va_hi]` (49-bit GA102
+/// Profile-gated GPU VA domain check for `[va_lo ..= va_hi]` (49-bit GA102/AD102
 /// GMMU v2 / 57-bit GB202 & GB10 GMMU v3 domain; fail-closed for unsupported profiles).
 pub fn profile_va_range_in_domain(
     profile: Option<SupportedProfile>,
@@ -734,7 +829,7 @@ pub fn profile_va_range_in_domain(
     ensures
         ok == spec_profile_va_range_in_domain(profile, va_lo, va_hi),
         profile.is_none() ==> !ok,
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
+        matches!(profile, Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090)) ==> (
             ok == (va_lo < GA102_VA_DOMAIN_LIMIT && va_hi < GA102_VA_DOMAIN_LIMIT && va_hi >= va_lo)
         ),
         matches!(profile, Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark)) ==> (
@@ -742,7 +837,7 @@ pub fn profile_va_range_in_domain(
         ),
 {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => {
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
             va_lo < GA102_VA_DOMAIN_LIMIT && va_hi < GA102_VA_DOMAIN_LIMIT && va_hi >= va_lo
         }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
@@ -768,6 +863,7 @@ pub fn profile_chan_requests_phys_ce(
     }
     match profile {
         Some(SupportedProfile::Ga102Rtx3090) => eng_type == 0x0bu32,
+        Some(SupportedProfile::Ad102Rtx4090) => eng_type >= 0x09u32 && eng_type <= 0x12u32,
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             (eng_type >= 0x09u32 && eng_type <= 0x12u32)
                 || (eng_type >= 0x34u32 && eng_type <= 0x3du32)
@@ -796,7 +892,7 @@ pub fn profile_shadow_launch_dma_valid(profile: Option<SupportedProfile>, val: u
     ensures
         ok == spec_profile_shadow_launch_dma_valid(profile, val),
         profile.is_none() ==> !ok,
-        matches!(profile, Some(SupportedProfile::Ga102Rtx3090)) ==> (
+        matches!(profile, Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090)) ==> (
             ok == (
                 (val & 3u32) <= 2u32
                 && ((val >> 3u32) & 3u32) <= 2u32
@@ -810,7 +906,9 @@ pub fn profile_shadow_launch_dma_valid(profile: Option<SupportedProfile>, val: u
         ),
 {
     match profile {
-        Some(SupportedProfile::Ga102Rtx3090) => shadow_launch_dma_valid(val),
+        Some(SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ad102Rtx4090) => {
+            shadow_launch_dma_valid(val)
+        }
         Some(SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark) => {
             let red = (val >> 14u32) & 0xfu32;
             (val & 3u32) <= 2u32
@@ -844,7 +942,8 @@ proof fn theorem_unsupported_profile_never_authorizes(
     requires
         id != VGPU_PROFILE_GA102_RTX3090
             && id != VGPU_PROFILE_GB202_RTX5090
-            && id != VGPU_PROFILE_GB10_DGX_SPARK,
+            && id != VGPU_PROFILE_GB10_DGX_SPARK
+            && id != VGPU_PROFILE_AD102_RTX4090,
     ensures
         spec_profile_from_id(id).is_none(),
         !spec_profile_is_ce_class(spec_profile_from_id(id), cls),

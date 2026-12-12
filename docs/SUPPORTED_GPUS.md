@@ -2,7 +2,7 @@
 
 `open-iov-rs` admits NVIDIA GPUs strictly by matching **both** the PCI Vendor/Device ID and the live hardware silicon identity registers (`NV_PMC_BOOT_0` and `NV_PMC_BOOT_42`), failing closed before unbinding drivers, resizing BARs, or loading firmware on any mismatch or unsupported architecture.
 
-Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** level (`nvidia/ga102/gsp/*-570.144.bin` across all Ampere `GA10x` dies; `nvidia/gb202/gsp/*-570.144.bin` across Blackwell `GB202`/`GB203`/`GB205`), `open-iov-rs` admits the full official NVIDIA `570.144` `GA10x` and `GB20x` families (98 discrete PCI IDs) plus the DGX Spark `GB20B` SoC (`0x2e12`).
+Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** level (`nvidia/ga102/gsp/*-570.144.bin` across Ampere `GA10x`, `nvidia/ad102/gsp/*-570.144.bin` across Ada Lovelace `AD10x`, and `nvidia/gb202/gsp/*-570.144.bin` across Blackwell `GB202`/`GB203`/`GB205`), `open-iov-rs` admits the full official NVIDIA `570.144` `GA10x`, `AD10x`, and `GB20x` families (149 discrete PCI IDs) plus the DGX Spark `GB20B` SoC (`0x2e12`).
 
 > [!IMPORTANT]
 > Only the **3 Verified GPUs** below have been tested end-to-end on physical hardware by the maintainers. All other admitted cards are **Experimental / Untested** — they share the same silicon architecture, GSP firmware, and GMMU format, and are admitted so the community can test them without waiting for per-SKU patches. **Please open a GitHub issue or PR with your test results (whether it worked or not!) so we can update this table.**
@@ -34,7 +34,7 @@ Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** leve
 All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware set (`gsp`, `bootloader`, `booter_load`, `booter_unload`), Booter-Load HS boot, and 5-level GMMU v2. Mdev slice counts (`pci-1g` / `pci-2g` / `pci-4g` / `pci-8g`) are computed dynamically from the card's usable VRAM (for example, a 4 GiB card exposes `pci-1g` ×3 and `pci-2g` ×1; a 12 GiB card exposes up to `pci-8g` ×1).
 
 > [!NOTE]
-> **Laptop / Mobile GPUs (`3D controller [0302]`):** Mobile `GA10xM` / `GB20xM` GPUs are admitted below, but laptops frequently involve ACPI Optimus power management (`D3cold`), muxless PCIe topologies, or non-standard VBIOS/FWSEC behavior. If you test on a laptop, please report your `lspci -nn`, `uname -r`, and `dmesg | grep vgpu_rs`.
+> **Laptop / Mobile GPUs (`3D controller [0302]`):** Mobile `GA10xM` / `AD10xM` / `GB20xM` GPUs are admitted below, but laptops frequently involve ACPI Optimus power management (`D3cold`), muxless PCIe topologies, or non-standard VBIOS/FWSEC behavior. If you test on a laptop, please report your `lspci -nn`, `uname -r`, and `dmesg | grep vgpu_rs`.
 
 ### `GA102` (`0x172`) — 16 PCI IDs
 
@@ -148,7 +148,92 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 
 ---
 
-## 3. Admitted / Experimental — Blackwell `GB20x` Family (`570.144`)
+## 3. Admitted / Experimental — Ada Lovelace `AD10x` Family (`570.144`)
+
+All Ada Lovelace `AD10x` cards below use the `nvidia/ad102/gsp/*-570.144.bin` firmware set (`gsp` with `.fwsignature_ad10x`, `bootloader`, `booter_load`, `booter_unload`), FWSEC-FRTS + SEC2 Booter-Load HS boot, Ada engine classes (`ADA_A` / `ADA_COMPUTE_A` / `NVC9B0` / `NVC9B7` / `NVC9D1` / `NVC9FA`), and 5-level GMMU v2.
+
+> [!IMPORTANT]
+> **No physical RTX 40-series card has been tested by the maintainers yet.** Ada `AD10x` is admitted experimentally so community testers can try it directly and report `dmesg | grep vgpu_rs` (including the `AD10x diag BSI_SECURE_SCRATCH_15` line logged on clean-board probe).
+
+### `AD102` (`0x192`) — 9 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2684` | GeForce RTX 4090 (24 GB) | Desktop | Experimental (Untested) |
+| `10de:2685` | GeForce RTX 4090 D (24 GB) | Desktop | Experimental (Untested) |
+| `10de:2689` | GeForce RTX 4070 Ti SUPER (AD102) | Desktop | Experimental (Untested) |
+| `10de:26b1` | RTX 6000 Ada Generation (48 GB) | Workstation | Experimental (Untested) |
+| `10de:26b2` | RTX 5000 Ada Generation (32 GB) | Workstation | Experimental (Untested) |
+| `10de:26b3` | RTX 5880 Ada Generation (48 GB) | Workstation | Experimental (Untested) |
+| `10de:26b5` | NVIDIA L40 (48 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:26b9` | NVIDIA L40S (48 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:26ba` | NVIDIA L20 (48 GB) | Server / Data Center | Experimental (Untested) |
+
+### `AD103` (`0x193`) — 8 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2702` | GeForce RTX 4080 SUPER (16 GB) | Desktop | Experimental (Untested) |
+| `10de:2704` | GeForce RTX 4080 (16 GB) | Desktop | Experimental (Untested) |
+| `10de:2705` | GeForce RTX 4070 Ti SUPER (16 GB) | Desktop | Experimental (Untested) |
+| `10de:2709` | GeForce RTX 4070 (AD103) | Desktop | Experimental (Untested) |
+| `10de:2717` | GeForce RTX 4090 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2730` | RTX 5000 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:2757` | GeForce RTX 4090 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2770` | RTX 5000 Ada Generation Embedded GPU | Embedded | Experimental (Untested) |
+
+### `AD104` (`0x194`) — 14 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2782` | GeForce RTX 4070 Ti (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2783` | GeForce RTX 4070 SUPER (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2786` | GeForce RTX 4070 (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2788` | GeForce RTX 4060 Ti (AD104) | Desktop | Experimental (Untested) |
+| `10de:27a0` | GeForce RTX 4080 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:27b0` | RTX 4000 SFF Ada Generation (20 GB) | Workstation | Experimental (Untested) |
+| `10de:27b1` | RTX 4500 Ada Generation (24 GB) | Workstation | Experimental (Untested) |
+| `10de:27b2` | RTX 4000 Ada Generation (20 GB) | Workstation | Experimental (Untested) |
+| `10de:27b6` | NVIDIA L2 (24 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:27b8` | NVIDIA L4 (24 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:27ba` | RTX 4000 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:27bb` | RTX 3500 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:27e0` | GeForce RTX 4080 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:27fb` | RTX 3500 Ada Generation Embedded GPU | Embedded | Experimental (Untested) |
+
+### `AD106` (`0x196`) — 7 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2803` | GeForce RTX 4060 Ti (8 GB) | Desktop | Experimental (Untested) |
+| `10de:2805` | GeForce RTX 4060 Ti (16 GB) | Desktop | Experimental (Untested) |
+| `10de:2808` | GeForce RTX 4060 (AD106) | Desktop | Experimental (Untested) |
+| `10de:2820` | GeForce RTX 4070 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:2822` | GeForce RTX 3050 A Laptop GPU (AD106M) | Mobile | Experimental (Untested) |
+| `10de:2838` | RTX 3000 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:2860` | GeForce RTX 4070 Laptop GPU | Mobile | Experimental (Untested) |
+
+### `AD107` (`0x197`) — 13 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:2882` | GeForce RTX 4060 (8 GB) | Desktop | Experimental (Untested) |
+| `10de:28a0` | GeForce RTX 4060 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:28a1` | GeForce RTX 4050 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:28a3` | GeForce RTX 3050 A Laptop GPU (AD107M) | Mobile | Experimental (Untested) |
+| `10de:28b0` | RTX 2000 / 2000E Ada Generation (16 GB) | Workstation | Experimental (Untested) |
+| `10de:28b8` | RTX 2000 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:28b9` | RTX 1000 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:28ba` | RTX 500 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:28bb` | RTX 500 Ada Generation Laptop GPU | Mobile Workstation | Experimental (Untested) |
+| `10de:28e0` | GeForce RTX 4060 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:28e1` | GeForce RTX 4050 Laptop GPU | Mobile | Experimental (Untested) |
+| `10de:28e3` | GeForce RTX 3050 A Laptop GPU (AD107M) | Mobile | Experimental (Untested) |
+| `10de:28f8` | RTX 2000 Ada Generation Embedded GPU | Embedded | Experimental (Untested) |
+
+---
+
+## 4. Admitted / Experimental — Blackwell `GB20x` Family (`570.144`)
 
 All discrete Blackwell `GB20x` cards below use the `nvidia/gb202/gsp/*-570.144.bin` firmware set (`gsp`, `bootloader`, `fmc`), FSP Chain-of-Trust boot, and 6-level GMMU v3.
 
@@ -182,27 +267,26 @@ All discrete Blackwell `GB20x` cards below use the `nvidia/gb202/gsp/*-570.144.b
 
 ---
 
-## 4. Not Currently Supported (Fail-Closed)
+## 5. Not Currently Supported (Fail-Closed)
 
 The following GPU families are **intentionally rejected** at PCI probe time (`-EOPNOTSUPP`) before driver unbind, BAR resize, or MMIO writes:
 
 | Family / Generation | Example Cards | Reason |
 | :--- | :--- | :--- |
 | **Turing (`TU10x` / `TU11x`)** | RTX 2080 Ti, RTX 2080, RTX 2070, RTX 2060, GTX 16xx | Different boot/GSP sequence (`tu102` firmware). See the original [arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov) PoC for TU104. |
-| **Ada Lovelace (`AD10x`)** | RTX 4090, RTX 4080, RTX 4070, RTX 4060, RTX 3050 **A** Laptop (`AD106M`/`AD107M`) | Requires Ada `ad102` GSP booter/signature path and Ada-specific bring-up validation. |
 | **Blackwell `GB206` / `GB207`** | RTX 5060 Ti, RTX 5060, RTX 5050 | Not supported by NVIDIA `570.144` GSP firmware (requires newer R575+ firmware ABI). |
 | **Data Center Compute (`GA100`, `GH100`, `GB100`/`GB102`)** | A100, H100, H200, B200 | Different hardware architecture / MIG / Hopper-Blackwell datacenter boot path. |
 
 ---
 
-## 5. How to Test Your GPU & Submit a Report
+## 6. How to Test Your GPU & Submit a Report
 
-1. Confirm host prerequisites: Linux kernel `>= 6.13` and `570.144` GSP firmware installed under `/lib/firmware/nvidia/ga102/gsp/` (for `GA10x`) or `/lib/firmware/nvidia/gb202/gsp/` (for `GB20x`).
+1. Confirm host prerequisites: Linux kernel `>= 6.13` and `570.144` GSP firmware installed under `/lib/firmware/nvidia/ga102/gsp/` (for `GA10x`), `/lib/firmware/nvidia/ad102/gsp/` (for `AD10x`), or `/lib/firmware/nvidia/gb202/gsp/` (for `GB20x`).
 2. Check your card's PCI ID and firmware:
    ```bash
    lspci -nn | grep -i nvidia
    uname -r
-   ls -la /lib/firmware/nvidia/{ga102,gb202}/gsp/*570.144*
+   ls -la /lib/firmware/nvidia/{ga102,ad102,gb202}/gsp/*570.144*
    ```
 3. Build, load, create a slice, test a guest (`570.144` Linux or `572.83` Windows), and unload cleanly using [`scripts/vgpu-rs-ctl.sh`](../scripts/vgpu-rs-ctl.sh):
    ```bash

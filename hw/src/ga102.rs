@@ -48,6 +48,30 @@ pub const FW_BOOTER_LOAD_PATH: &str = "nvidia/ga102/gsp/booter_load-570.144.bin"
 /// Linux-firmware relative path for the GA102 SEC2 Booter Unload HS image.
 pub const FW_BOOTER_UNLOAD_PATH: &str = "nvidia/ga102/gsp/booter_unload-570.144.bin";
 
+/// AD102 (RTX 4090) PCI device ID (`0x2684`).
+pub const PCI_DEVICE_AD102: u16 = 0x2684;
+
+/// Expected AD102 `NV_PMC_BOOT_0` value (`0x1920_00a1`).
+pub const AD102_PMC_BOOT_0: u32 = 0x1920_00a1;
+
+/// Expected AD102 `NV_PMC_BOOT_42` value (`0x192a_1000`).
+pub const AD102_PMC_BOOT_42: u32 = 0x192a_1000;
+
+/// ELF signature section inside `gsp-570.144.bin` for Ada Lovelace `AD10x`.
+pub const AD102_GSP_SIG_SECTION: &str = ".fwsignature_ad10x";
+
+/// Linux-firmware relative path for the AD102 `570.144` GSP ELF image.
+pub const FW_AD102_GSP_PATH: &str = "nvidia/ad102/gsp/gsp-570.144.bin";
+
+/// Linux-firmware relative path for the AD102 `570.144` FMC bootloader (`desc v5`).
+pub const FW_AD102_BOOTLOADER_PATH: &str = "nvidia/ad102/gsp/bootloader-570.144.bin";
+
+/// Linux-firmware relative path for the AD102 `570.144` SEC2 Booter Load HS image.
+pub const FW_AD102_BOOTER_LOAD_PATH: &str = "nvidia/ad102/gsp/booter_load-570.144.bin";
+
+/// Linux-firmware relative path for the AD102 `570.144` SEC2 Booter Unload HS image.
+pub const FW_AD102_BOOTER_UNLOAD_PATH: &str = "nvidia/ad102/gsp/booter_unload-570.144.bin";
+
 // ---------------------------------------------------------------------------
 // BAR0 geometry, PMC, FB sizing, and WPR2 registers
 // ---------------------------------------------------------------------------
@@ -145,6 +169,13 @@ pub const REG_BSI_SECURE_SCRATCH_14: u32 = 0x0011_80f8;
 
 /// `BOOT_STAGE_3_HANDOFF` bit (bit 26) in `REG_BSI_SECURE_SCRATCH_14`.
 pub const BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF: u32 = 1 << 26;
+
+/// `NV_PGC6_BSI_SECURE_SCRATCH_15` (`0x1180fc`): bits `[31:29]` report Ada
+/// (`AD10x`) FB scrubber handoff state (`>= 3` means `SCRUBBER_HANDOFF_DONE`).
+pub const REG_BSI_SECURE_SCRATCH_15: u32 = 0x0011_80fc;
+
+/// `NV_PGC6_BSI_VPR_SECURE_SCRATCH_15_SCRUBBER_HANDOFF_DONE` (`3 << 29`).
+pub const BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE: u32 = 3u32 << 29;
 
 /// `NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK` (`0x118128`): GFW
 /// boot status privilege level mask checked alongside `REG_GFW_BOOT_PROGRESS`.
@@ -619,6 +650,17 @@ pub const fn is_ga10x_boot0(pmc_boot_0: u32) -> bool {
         && matches!(
             extract_arch_impl_10b(pmc_boot_0),
             0x172 | 0x173 | 0x174 | 0x176 | 0x177
+        )
+}
+
+/// Returns `true` iff `pmc_boot_0` is not a PRI error and identifies discrete
+/// Ada Lovelace `AD10x` silicon (`AD102`/`AD103`/`AD104`/`AD106`/`AD107`).
+#[must_use]
+pub const fn is_ad10x_boot0(pmc_boot_0: u32) -> bool {
+    !is_pri_error(pmc_boot_0)
+        && matches!(
+            extract_arch_impl_10b(pmc_boot_0),
+            0x192 | 0x193 | 0x194 | 0x196 | 0x197
         )
 }
 

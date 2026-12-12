@@ -11,12 +11,33 @@
 
 static u32 mdev_pt_hash(u64 guest_pa, bool guest_sys, u8 level)
 {
-	return (u32)(((guest_pa >> 12) ^ (guest_pa >> 20) ^ ((u64)level << 4) ^ (u64)guest_sys) & 255u);
+	return (u32)(((guest_pa >> 12) ^ (guest_pa >> 24) ^ ((u64)level << 4) ^ (u64)guest_sys) & 4095u);
+}
+
+static u32 mdev_pt_dma_hash(u64 dma_pa, u8 level)
+{
+	return (u32)(((dma_pa >> 12) ^ (dma_pa >> 22) ^ ((u64)level << 4)) & 1023u);
+}
+
+static struct vgpu_pt_node *mdev_pt_find_locked(struct vgpu_rs_mdev *m,
+						u64 guest_pa, bool guest_sys, u8 level)
+{
+	u32 bkt = mdev_pt_hash(guest_pa, guest_sys, level);
+	struct vgpu_pt_node *node;
+
+	lockdep_assert_held(&m->pt_lock);
+	hlist_for_each_entry(node, &m->pt_ht[bkt], hnode) {
+		if (node->guest_pa == guest_pa &&
+		    node->guest_sys == guest_sys &&
+		    node->level == level)
+			return node;
+	}
+	return NULL;
 }
 
 static u32 mdev_meta_pin_hash(u64 iova)
 {
-	return (u32)(((iova >> 12) ^ (iova >> 20)) & 255u);
+	return (u32)(((iova >> 12) ^ (iova >> 22)) & 1023u);
 }
 
 /* Acquire a shared, read-only 4 KiB external VFIO pin for a guest SYS page-table
@@ -69,6 +90,7 @@ static int mdev_meta_pin_acquire(struct vgpu_rs_mdev *m, u64 gpa,
 	me->refcnt = 1u;
 	hlist_add_head(&me->hnode, &m->meta_pin_ht[bkt]);
 	list_add_tail(&me->lnode, &m->meta_pin_list);
+	mdev_meta_pin_rb_insert_locked(m, me);
 	m->meta_pin_count++;
 	if (out_me)
 		*out_me = me;
@@ -88,6 +110,7 @@ static void mdev_meta_pin_release(struct vgpu_rs_mdev *m, u64 gpa)
 			if (me->refcnt > 1u) {
 				me->refcnt--;
 			} else {
+				mdev_meta_pin_rb_erase_locked(m, me);
 				hlist_del(&me->hnode);
 				list_del(&me->lnode);
 				vfio_unpin_pages(&m->vdev, me->iova, 1);
@@ -157,7 +180,10 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	node->dirty = true;
 	node->child_dirty = true;
 	node->reserved_slot = -1;
+	node->hdma_min = U64_MAX;
+	node->hdma_max = 0ULL;
 	hlist_add_head(&node->hnode, &m->pt_ht[bkt]);
+	hlist_add_head(&node->dma_hnode, &m->pt_dma_ht[mdev_pt_dma_hash((u64)dma, level & 0x7fu)]);
 	list_add_tail(&node->lnode, &m->pt_list);
 	m->pt_node_count++;
 	if (guest_sys) {
@@ -233,9 +259,11 @@ static void mdev_mark_all_pt_nodes_dirty_locked(struct vgpu_rs_mdev *m)
 	struct vgpu_pt_node *node;
 
 	lockdep_assert_held(&m->pt_lock);
+	m->vas_fast_epoch++;
 	list_for_each_entry(node, &m->pt_list, lnode) {
 		node->dirty = true;
 		node->child_dirty = true;
+		node->vas_clean = false;
 	}
 }
 
@@ -245,10 +273,12 @@ static void mdev_invalidate_all_pt_nodes_locked(struct vgpu_rs_mdev *m)
 	struct vgpu_pt_node *node;
 
 	lockdep_assert_held(&m->pt_lock);
+	m->vas_fast_epoch++;
 	list_for_each_entry(node, &m->pt_list, lnode) {
 		node->dirty = true;
 		node->child_dirty = true;
 		node->hash_valid = false;
+		node->vas_clean = false;
 	}
 }
 
@@ -304,10 +334,13 @@ static void mdev_drain_dirty_pt_pages(struct vgpu_rs_mdev *m)
 static bool mdev_pt_reverse_dma(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level,
 				u64 *out_guest_pa, bool *out_guest_sys)
 {
+	u8 glvl = level & 0x7fu;
+	u32 bkt = mdev_pt_dma_hash(dma_pa, glvl);
 	struct vgpu_pt_node *node;
+
 	mutex_lock(&m->pt_lock);
-	list_for_each_entry(node, &m->pt_list, lnode) {
-		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == level) {
+	hlist_for_each_entry(node, &m->pt_dma_ht[bkt], dma_hnode) {
+		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == glvl) {
 			*out_guest_pa = node->guest_pa;
 			*out_guest_sys = node->guest_sys;
 			mutex_unlock(&m->pt_lock);
@@ -320,11 +353,13 @@ static bool mdev_pt_reverse_dma(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level,
 
 struct vgpu_pt_node *mdev_pt_find_node_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8 level)
 {
+	u8 glvl = level & 0x7fu;
+	u32 bkt = mdev_pt_dma_hash(dma_pa, glvl);
 	struct vgpu_pt_node *node;
 
 	lockdep_assert_held(&m->pt_lock);
-	list_for_each_entry(node, &m->pt_list, lnode) {
-		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == level)
+	hlist_for_each_entry(node, &m->pt_dma_ht[bkt], dma_hnode) {
+		if ((u64)node->dma == dma_pa && (node->level & 0x7fu) == glvl)
 			return node;
 	}
 	return NULL;
@@ -339,7 +374,16 @@ const u64 *mdev_pt_find_cpu_by_dma_locked(struct vgpu_rs_mdev *m, u64 dma_pa, u8
 
 void mdev_pt_free_shadow_root(struct vgpu_rs_dev *d, struct vgpu_pt_node *pt)
 {
-	if (!d || !d->pdev || !pt)
+	if (!pt)
+		return;
+	if (pt->vas_nodes) {
+		kvfree(pt->vas_nodes);
+		pt->vas_nodes = NULL;
+	}
+	pt->vas_node_cnt = 0;
+	pt->vas_node_cap = 0;
+	pt->vas_clean = false;
+	if (!d || !d->pdev)
 		return;
 	if (pt->priv_pd4_cpu) {
 		dma_free_coherent(&d->pdev->dev, PAGE_SIZE, pt->priv_pd4_cpu, pt->priv_pd4_dma);
@@ -518,8 +562,10 @@ int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 			}
 		}
 	}
-	if (changed)
+	if (changed) {
+		m->vas_fast_epoch++;
 		wmb();
+	}
 	/* Also invalidate Phase C BAR1 HW PT cache so any pre-existing EPT BAR1 mapping
 	 * overlapping this channel's inst_base is immediately revoked (Astra C1). */
 	memset(m->bar1_pt_hash, 0, sizeof(m->bar1_pt_hash));
@@ -614,8 +660,10 @@ void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 				node->child_dirty = true;
 		}
 	}
-	if (any)
+	if (any) {
+		m->vas_fast_epoch++;
 		atomic_set(&m->pt_vram_dirty, 1);
+	}
 	mutex_unlock(&m->pt_lock);
 }
 
@@ -717,6 +765,185 @@ static bool mdev_apply_ce_pre_overlays_locked(struct vgpu_rs_mdev *m, u64 guest_
 	return any_overlaid;
 }
 
+/* Fast 4-way parallel 64-bit table fingerprint — bit-for-bit identical to
+ * Rust `vas_table_hash_u64s()` in `hw/src/mdev_mmu.rs`. */
+static u64 mdev_vas_table_hash_u64s(const u64 *entries, size_t count)
+{
+	u64 h0 = 0xcbf29ce484222325ULL;
+	u64 h1 = 0x84222325cbf29ce4ULL;
+	u64 h2 = 0x517cc1b727220a95ULL;
+	u64 h3 = 0x9e3779b97f4a7c15ULL;
+	size_t i = 0;
+	size_t n4 = count & ~(size_t)3u;
+	u64 h;
+
+	for (; i < n4; i += 4) {
+		h0 = (h0 ^ entries[i + 0]) * 0xbf58476d1ce4e5b9ULL;
+		h0 ^= h0 >> 31;
+		h1 = (h1 ^ entries[i + 1]) * 0x94d049bb133111ebULL;
+		h1 ^= h1 >> 31;
+		h2 = (h2 ^ entries[i + 2]) * 0xbf58476d1ce4e5b9ULL;
+		h2 ^= h2 >> 31;
+		h3 = (h3 ^ entries[i + 3]) * 0x94d049bb133111ebULL;
+		h3 ^= h3 >> 31;
+	}
+	h = h0
+	  ^ rol64(h1 * 0x9e3779b97f4a7c15ULL, 17)
+	  ^ rol64(h2 * 0xbf58476d1ce4e5b9ULL, 31)
+	  ^ rol64(h3 * 0x94d049bb133111ebULL, 47);
+	for (; i < count; i++) {
+		h = (h ^ entries[i]) * 0xbf58476d1ce4e5b9ULL;
+		h ^= h >> 31;
+	}
+	h *= 0x94d049bb133111ebULL;
+	return h ^ (h >> 31);
+}
+
+/* Append a visited guest-SYSMEM PT node to the active root's flat fast-verify
+ * table list under pt_lock (deduplicated per mirror pass via vas_seen_seq). */
+static void mdev_vas_rec_append_locked(struct vgpu_rs_mdev *m, struct vgpu_pt_node *node)
+{
+	struct vgpu_pt_node *root = m->vas_rec_root;
+
+	if (!root || !m->vas_rec_ok)
+		return;
+	if (!node->guest_sys || !node->meta_pin || !node->meta_pin->page ||
+	    (node->guest_pa & 1ULL) != 0ULL) {
+		m->vas_rec_ok = false;
+		return;
+	}
+	if (node->vas_seen_seq == m->vas_rec_seq)
+		return;
+	node->vas_seen_seq = m->vas_rec_seq;
+
+	if (root->vas_node_cnt >= root->vas_node_cap) {
+		u32 new_cap = root->vas_node_cap ? (root->vas_node_cap * 2u) : 64u;
+		struct vgpu_pt_node **arr;
+
+		if (new_cap > VGPU_PT_MAX_NODES)
+			new_cap = VGPU_PT_MAX_NODES;
+		if (root->vas_node_cnt >= new_cap) {
+			m->vas_rec_ok = false;
+			return;
+		}
+		arr = kvmalloc_array(new_cap, sizeof(*arr), GFP_KERNEL);
+		if (!arr) {
+			m->vas_rec_ok = false;
+			return;
+		}
+		if (root->vas_nodes && root->vas_node_cnt > 0u)
+			memcpy(arr, root->vas_nodes,
+			       (size_t)root->vas_node_cnt * sizeof(*arr));
+		kvfree(root->vas_nodes);
+		root->vas_nodes = arr;
+		root->vas_node_cap = new_cap;
+	}
+	root->vas_nodes[root->vas_node_cnt++] = node;
+}
+
+/* On 0FB unified-sysmem GPUs (GB10 / GB20B), batch-pin contiguous ascending
+ * guest-mapped SYS IOVA runs inside a newly modified GMMU v3 leaf table
+ * (PT_SMALL 4 KiB, PT_BIG 64 KiB, or PD0 2 MiB leaves) via mdev_pin_span_iommu().
+ * Strictly bounded to the exact IOVAs present in the guest's own PTEs (zero
+ * speculative pinning outside guest mappings), avoiding per-4K SMMUv3 map/unmap
+ * overhead and enabling native 64 KiB / 2 MiB GMMU v3 leaves without 4K splits. */
+static void mdev_vas_prepin_v3_leaf_locked(struct vgpu_rs_mdev *m,
+					   const struct vgpu_pt_node *node,
+					   const u64 *entries, size_t count)
+{
+	u8 lvl = node->level & 0x7fu;
+	u64 h;
+
+	if (!mdev_is_zero_fb(m) || !mdev_is_v3(m))
+		return;
+	if (lvl != 4u && lvl != 5u && lvl != 0u)
+		return;
+
+	if (node->hash_valid) {
+		h = mdev_vas_table_hash_u64s(entries, count);
+		if (lvl == 5u) {
+			if ((h & ~1ULL) == (node->last_hash & ~1ULL))
+				return;
+		} else if (h == node->last_hash) {
+			return;
+		}
+	}
+
+	if (lvl == 4u && count == 512u) {
+		/* PT_SMALL: 512 x 4 KiB leaves */
+		u64 run_lo = 0ULL;
+		u32 run_pgs = 0u;
+		size_t i;
+
+		for (i = 0; i < 512u; i++) {
+			u64 e = entries[i];
+			bool is_sys_leaf = ((e & 1ULL) != 0ULL) && (((e >> 1) & 3ULL) >= 2ULL) &&
+					   (((e >> 8) & 0x0fULL) != 0x0fULL);
+			u64 pa = e & 0x000ffffffffff000ULL;
+
+			if (is_sys_leaf && pa != 0ULL) {
+				if (run_pgs > 0u && pa == run_lo + ((u64)run_pgs << 12) &&
+				    run_pgs < 512u) {
+					run_pgs++;
+				} else {
+					if (run_pgs >= 2u)
+						(void)mdev_pin_span_iommu(m, run_lo, run_pgs, false, NULL);
+					run_lo = pa;
+					run_pgs = 1u;
+				}
+			} else if (run_pgs > 0u) {
+				if (run_pgs >= 2u)
+					(void)mdev_pin_span_iommu(m, run_lo, run_pgs, false, NULL);
+				run_pgs = 0u;
+			}
+		}
+		if (run_pgs >= 2u)
+			(void)mdev_pin_span_iommu(m, run_lo, run_pgs, false, NULL);
+	} else if (lvl == 5u && count == 32u) {
+		/* PT_BIG: 32 x 64 KiB leaves (16 x 4 KiB pages each) */
+		u64 run_lo = 0ULL;
+		u32 run_pgs = 0u;
+		size_t i;
+
+		for (i = 0; i < 32u; i++) {
+			u64 e = entries[i];
+			bool is_sys_leaf = ((e & 1ULL) != 0ULL) && (((e >> 1) & 3ULL) >= 2ULL) &&
+					   (((e >> 8) & 0x0fULL) != 0x0fULL);
+			u64 pa = e & 0x000ffffffffff000ULL;
+
+			if (is_sys_leaf && pa != 0ULL && (pa & 0xffffULL) == 0ULL) {
+				if (run_pgs > 0u && pa == run_lo + ((u64)run_pgs << 12) &&
+				    run_pgs + 16u <= 512u) {
+					run_pgs += 16u;
+				} else {
+					if (run_pgs >= 16u)
+						(void)mdev_pin_span_iommu(m, run_lo, run_pgs, false, NULL);
+					run_lo = pa;
+					run_pgs = 16u;
+				}
+			} else if (run_pgs > 0u) {
+				if (run_pgs >= 16u)
+					(void)mdev_pin_span_iommu(m, run_lo, run_pgs, false, NULL);
+				run_pgs = 0u;
+			}
+		}
+		if (run_pgs >= 16u)
+			(void)mdev_pin_span_iommu(m, run_lo, run_pgs, false, NULL);
+	} else if (lvl == 0u && count == 512u) {
+		/* PD0: 256 dual-entries; even slot 2*i with bit 0 == 1 is a 2 MiB leaf */
+		size_t i;
+
+		for (i = 0; i < 256u; i++) {
+			u64 e = entries[i * 2u];
+			if (((e & 1ULL) != 0ULL) && (((e >> 1) & 3ULL) >= 2ULL)) {
+				u64 pa = e & 0x000ffffffffff000ULL;
+				if (pa != 0ULL && (pa & 0x1fffffULL) == 0ULL)
+					(void)mdev_pin_span_iommu(m, pa, 512u, false, NULL);
+			}
+		}
+	}
+}
+
 static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64,
 				      size_t count_u64)
 {
@@ -734,7 +961,11 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 			return -EIO;
 		memcpy_from_page((char *)dst_u64, node->meta_pin->page, pg_off, sz);
 		rc = 0;
+		mdev_vas_rec_append_locked(m, node);
+		mdev_vas_prepin_v3_leaf_locked(m, node, dst_u64, count_u64);
 	} else if (node->gcopy) {
+		if (m->vas_rec_root)
+			m->vas_rec_ok = false;
 		if (!node->gcopy_valid || node->dirty) {
 			if (mdev_guest_mem_rw(m, node->guest_pa, false, node->gcopy, sz, false))
 				return -EIO;
@@ -744,6 +975,8 @@ static int32_t mdev_vas_read_guest_cb(void *ctx, uint64_t hdl, uint64_t *dst_u64
 		memcpy(dst_u64, node->gcopy, sz);
 		rc = 0;
 	} else {
+		if (m->vas_rec_root)
+			m->vas_rec_ok = false;
 		rc = mdev_guest_mem_rw(m, node->guest_pa, false, dst_u64, sz, false);
 	}
 	if (rc == 0 && !node->guest_sys &&
@@ -777,6 +1010,26 @@ static void mdev_vas_write_host_cb(void *ctx, uint64_t hdl, size_t idx, uint64_t
 		WRITE_ONCE(htbl[idx], val);
 		m->pt_any_changed = true;
 		WRITE_ONCE(m->pt_mirror_gen, m->pt_mirror_gen + 1ULL);
+		if ((val & 1ULL) != 0ULL && ((val >> 1) & 3ULL) >= 2ULL) {
+			u8 glvl = node->level & 0x7fu;
+			u64 leaf_sz = 0ULL;
+
+			if (glvl == 4u)
+				leaf_sz = 0x1000ULL;
+			else if (glvl == 5u)
+				leaf_sz = 0x10000ULL;
+			else if (glvl == 0u && (idx & 1u) == 0u)
+				leaf_sz = 2ULL << 20;
+			if (leaf_sz) {
+				u64 hdma = mdev_is_v3(m)
+					? (val & 0x000ffffffffff000ULL)
+					: (((val >> 8) & 0x0fffffffffffULL) << 12);
+				if (hdma < node->hdma_min)
+					node->hdma_min = hdma;
+				if (hdma + leaf_sz > node->hdma_max)
+					node->hdma_max = hdma + leaf_sz;
+			}
+		}
 	}
 }
 
@@ -786,9 +1039,9 @@ static void mdev_vas_finish_cb(void *ctx, uint64_t hdl, uint64_t parent_hdl,
 			       uint32_t hash_valid, uint32_t clear_child_dirty,
 			       uint32_t barrier)
 {
+	struct vgpu_rs_mdev *m = (struct vgpu_rs_mdev *)ctx;
 	struct vgpu_pt_node *node = (struct vgpu_pt_node *)(uintptr_t)hdl;
 	struct vgpu_pt_node *parent_node = (struct vgpu_pt_node *)(uintptr_t)parent_hdl;
-	(void)ctx;
 
 	if (barrier)
 		wmb();
@@ -797,6 +1050,8 @@ static void mdev_vas_finish_cb(void *ctx, uint64_t hdl, uint64_t parent_hdl,
 	if (set_hash) {
 		node->last_hash = new_hash;
 		node->hash_valid = (hash_valid != 0u);
+		if (!hash_valid && m && m->vas_rec_root)
+			m->vas_rec_ok = false;
 	}
 	if (clear_child_dirty) {
 		node->has_sys_desc = (has_sys_desc != 0u);
@@ -896,6 +1151,67 @@ int mdev_flush_phys_mmu(struct vgpu_rs_dev *d)
 	return 0;
 }
 
+/* In-place zero-copy verification of all reachable guest-SYSMEM page tables
+ * under a previously clean 0FB GMMU v3 root node (PD4). Hashes the 16-byte
+ * root and every visited PD3/PD2/PD1/PD0/PT_BIG/PT_SMALL directly via
+ * kmap_local_page() against the exact 4-way hash stored by the last complete
+ * Verus-verified Rust mirror. Any 1-bit change in ANY reachable table (or any
+ * PT invalidation/dma_unmap bumping vas_fast_epoch) immediately falls through
+ * to the full Rust mirror. */
+static bool mdev_vas_root_fast_verify_locked(struct vgpu_rs_mdev *m,
+					     struct vgpu_pt_node *root,
+					     size_t root_bytes)
+{
+	size_t root_off;
+	void *rva;
+	bool root_same;
+	u32 k;
+
+	lockdep_assert_held(&m->pt_lock);
+	if (!root || !root->vas_clean || root->vas_fast_epoch != m->vas_fast_epoch ||
+	    !root->guest_sys || !root->meta_pin || !root->meta_pin->page)
+		return false;
+	root_off = (size_t)(root->guest_pa & 0xfffULL);
+	if (root_off > PAGE_SIZE - root_bytes)
+		return false;
+
+	rva = kmap_local_page(root->meta_pin->page);
+	root_same = (memcmp((const u8 *)rva + root_off, root->vas_root_raw, root_bytes) == 0);
+	kunmap_local(rva);
+	if (!root_same)
+		return false;
+
+	for (k = 0; k < root->vas_node_cnt; k++) {
+		struct vgpu_pt_node *n = root->vas_nodes[k];
+		u8 glvl;
+		size_t cnt_u64, pg_off;
+		void *va;
+		u64 h;
+
+		if (!n || !n->guest_sys || !n->hash_valid ||
+		    !n->meta_pin || !n->meta_pin->page)
+			return false;
+		glvl = n->level & 0x7fu;
+		cnt_u64 = (glvl == 5u) ? 32u : 512u;
+		pg_off = (size_t)(n->guest_pa & 0xfffULL);
+		if ((pg_off & 7u) != 0u || pg_off > PAGE_SIZE - cnt_u64 * sizeof(u64))
+			return false;
+
+		va = kmap_local_page(n->meta_pin->page);
+		h = mdev_vas_table_hash_u64s((const u64 *)((const u8 *)va + pg_off), cnt_u64);
+		kunmap_local(va);
+
+		if (glvl == 5u) {
+			if ((h & ~1ULL) != (n->last_hash & ~1ULL))
+				return false;
+		} else {
+			if (h != n->last_hash)
+				return false;
+		}
+	}
+	return true;
+}
+
 /* Unified PD3 root snapshot & mirror helper called under m->pt_lock by BOTH
  * mdev_sync_chan_vas() and mdev_mirror_pd3_root(). For guest SYS roots, this
  * acquires the read-only 4 KiB external VFIO metadata pin FIRST, reads the
@@ -904,7 +1220,8 @@ int mdev_flush_phys_mmu(struct vgpu_rs_dev *d)
  * pin (Astra PR #4 Round-5 #2). */
 static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 					       u64 pdb_pa, bool pdb_sys,
-					       struct vgpu_vas_mirror_result *out_mres)
+					       struct vgpu_vas_mirror_result *out_mres,
+					       bool *out_fast_hit)
 {
 	u64 g_pd3[4] = { 0, 0, 0, 0 };
 	size_t root_bytes = mdev_is_v3(m) ? 16u : sizeof(g_pd3);
@@ -913,19 +1230,63 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 
 	lockdep_assert_held(&m->pt_lock);
 	memset(out_mres, 0, sizeof(*out_mres));
+	if (out_fast_hit)
+		*out_fast_hit = false;
 
 	if (pdb_sys) {
 		struct vgpu_meta_pin_entry *root_me = NULL;
+		struct vgpu_pt_node *root = NULL;
 		size_t pg_off = (size_t)(pdb_pa & 0xfffULL);
+		bool can_fast = mdev_is_zero_fb(m) && mdev_is_v3(m);
 		int prc;
 
 		if (pg_off > PAGE_SIZE - root_bytes)
 			return -EINVAL;
+		if (can_fast) {
+			root = mdev_pt_find_locked(m, pdb_pa, true, 6u);
+			if (mdev_vas_root_fast_verify_locked(m, root, root_bytes)) {
+				out_mres->ok = 1u;
+				out_mres->pd3_dma = (u64)root->dma;
+				if (out_fast_hit)
+					*out_fast_hit = true;
+				return 0;
+			}
+		}
 		prc = mdev_meta_pin_acquire(m, pdb_pa, &root_me);
 		if (prc != 0)
 			return prc;
 		memcpy_from_page((char *)g_pd3, root_me->page, pg_off, root_bytes);
+		if (can_fast) {
+			root = mdev_pt_get_or_alloc(m, pdb_pa, true, 6u);
+			m->vas_rec_seq++;
+			m->vas_rec_root = root;
+			m->vas_rec_ok = (root != NULL);
+			if (root) {
+				root->vas_clean = false;
+				root->vas_node_cnt = 0;
+			}
+		}
 		mrc = mdev_run_vas_mirror_locked(m, pdb_pa, true, g_pd3, out_mres);
+		if (can_fast) {
+			bool rec_ok = m->vas_rec_ok;
+			m->vas_rec_root = NULL;
+			m->vas_rec_ok = false;
+			if (mrc == VGPU_OK && out_mres->ok && rec_ok && root &&
+			    root->guest_sys && root->meta_pin && root->meta_pin->page) {
+				u32 k;
+				for (k = 0; k < root->vas_node_cnt; k++) {
+					if (!root->vas_nodes[k] || !root->vas_nodes[k]->hash_valid) {
+						rec_ok = false;
+						break;
+					}
+				}
+				if (rec_ok) {
+					memcpy(root->vas_root_raw, g_pd3, root_bytes);
+					root->vas_fast_epoch = m->vas_fast_epoch;
+					root->vas_clean = true;
+				}
+			}
+		}
 		/* Release temporary snapshot ref: on success root node holds refcnt>=1
 		 * continuously; on failure before node creation refcnt drops to 0. */
 		mdev_meta_pin_release(m, pdb_pa);
@@ -954,7 +1315,7 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			      u64 pre_mirrored_pa, bool pre_mirrored_sys,
 			      u64 pre_mirrored_pd3_dma, u64 pre_mirror_gen,
-			      u64 *out_mirror_gen)
+			      u64 *out_mirror_gen, bool *out_fast_hit)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_vas_mirror_result mres;
@@ -1091,11 +1452,14 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 			}
 		}
 		if (!reused_mirror) {
-			snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, pdb_pa, pdb_sys, &mres);
+			snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, pdb_pa, pdb_sys,
+								      &mres, out_fast_hit);
 			if (snap_rc != 0) {
 				mutex_unlock(&m->pt_lock);
 				return snap_rc;
 			}
+		} else if (out_fast_hit) {
+			*out_fast_hit = true;
 		}
 		if (out_mirror_gen)
 			*out_mirror_gen = m->pt_mirror_gen;
@@ -1236,7 +1600,7 @@ int mdev_mirror_pd3_root(struct vgpu_rs_mdev *m, u64 gpa, bool pdb_sys,
 
 	mutex_lock(&m->pt_lock);
 	mdev_drain_dirty_pt_pages(m);
-	snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, gpa, pdb_sys, &mres);
+	snap_rc = mdev_snapshot_and_mirror_pd3_locked(m, gpa, pdb_sys, &mres, NULL);
 	if (snap_rc != 0) {
 		mutex_unlock(&m->pt_lock);
 		return snap_rc;
@@ -1371,7 +1735,7 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 			}
 		}
 		rc = mdev_sync_chan_vas(m, ch, pre_pa, pre_sys, pre_dma,
-					pre_mirror_gen, &done_mirror_gen);
+					pre_mirror_gen, &done_mirror_gen, NULL);
 		if (rc != 0) {
 			ret = rc;
 		} else {
@@ -1510,6 +1874,105 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 				(void)vgpu_chan_submit_note_flushed(&ch->submit, m->mirror_epoch);
 		}
 	}
+	mutex_unlock(&m->chan_lock);
+	return ret;
+}
+
+/* Targeted per-doorbell VAS sync for 0FB GMMU v3 (GB10 / GB20B): when the VM
+ * is in steady state (no pending VRAM PT dirty, full resync, MMU flush, CE
+ * reconcile, or pending fence retirement) and the rung channel is ACTIVE with
+ * an up-to-date mirror_epoch, verify/sync ONLY the rung channel's own VAS
+ * instead of walking every unrelated RM/UVM/process VAS in the VM. Falls back
+ * unconditionally to full mdev_sync_all_vas() on any non-steady condition. */
+int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
+{
+	struct vgpu_guest_chan *ch = NULL;
+	u64 vas_t0, done_gen = 0ULL;
+	u8 snap_pdb[8];
+	bool fast_hit = false;
+	u32 i;
+	int ret;
+
+	if (!mdev_is_zero_fb(m) || !mdev_is_v3(m))
+		return mdev_sync_all_vas(m);
+
+	mutex_lock(&m->chan_lock);
+	if ((m->fence_q && vgpu_fence_queue_has_pending(m->fence_q)) ||
+	    m->mmu_flush_pending ||
+	    atomic_read(&m->pt_vram_dirty) != 0 ||
+	    m->ce_reconcile_pending != 0u ||
+	    READ_ONCE(m->pt_full_resync)) {
+		mutex_unlock(&m->chan_lock);
+		return mdev_sync_all_vas(m);
+	}
+
+	for (i = 0; i < m->chan_hi_water; i++) {
+		struct vgpu_guest_chan *c = &m->chans[i];
+		if (c->active && c->token_bound && c->work_token == host_tok) {
+			ch = c;
+			break;
+		}
+	}
+	if (!ch || !ch->inst_base || !ch->guest_pdb_valid || !ch->mirror_installed ||
+	    ch->ce_dirty_state != 0u ||
+	    ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE ||
+	    ch->submit.mirror_epoch != m->mirror_epoch) {
+		mutex_unlock(&m->chan_lock);
+		return mdev_sync_all_vas(m);
+	}
+
+	{
+		unsigned long pflags;
+		spin_lock_irqsave(&m->pdb_lock, pflags);
+		memcpy(snap_pdb, ch->guest_pdb, sizeof(snap_pdb));
+		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+	}
+
+	vas_t0 = ktime_get_ns();
+	m->pt_any_changed = false;
+	ret = mdev_sync_chan_vas(m, ch, 0ULL, false, 0ULL, 0ULL, &done_gen, &fast_hit);
+	if (m->pt_any_changed)
+		m->mmu_flush_pending = true;
+	if (ret != 0)
+		mdev_mark_pt_full_resync(m);
+
+	if (fast_hit && !m->mmu_flush_pending && ret == 0) {
+		atomic64_inc(&m->prof_vas_fast);
+	} else {
+		atomic64_inc(&m->prof_vas_slow);
+		atomic64_add(ktime_get_ns() - vas_t0, &m->prof_vas_slow_ns);
+	}
+
+	if (m->mmu_flush_pending) {
+		u64 mf_t0 = ktime_get_ns();
+		int rc = mdev_flush_phys_mmu(m->parent);
+		atomic64_inc(&m->prof_mmu_ops);
+		atomic64_add(ktime_get_ns() - mf_t0, &m->prof_mmu_ns);
+		if (rc) {
+			atomic_set(&m->pt_vram_dirty, 1);
+			ret = rc;
+		} else {
+			m->mmu_flush_pending = false;
+			m->mirror_epoch++;
+			/* Advance mirror_epoch for all ACTIVE channels sharing this VAS. */
+			for (i = 0; i < m->chan_hi_water; i++) {
+				struct vgpu_guest_chan *c = &m->chans[i];
+				unsigned long pflags;
+				bool same_vas = false;
+
+				if (!c->active || c->submit.lifecycle != VGPU_CHAN_LC_ACTIVE)
+					continue;
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				same_vas = c->guest_pdb_valid && c->mirror_installed &&
+					   memcmp(c->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0;
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				if (same_vas)
+					(void)vgpu_chan_submit_note_flushed(&c->submit,
+									    m->mirror_epoch);
+			}
+		}
+	}
+
 	mutex_unlock(&m->chan_lock);
 	return ret;
 }
@@ -1714,12 +2177,18 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 	struct vgpu_rs_dev *d = m->parent;
 
 	if (is_sys) {
+		size_t done = 0;
+
 		if (atomic_read(&m->open_count) <= 0)
 			return -ENODEV;
-		/* Fast path: already-pinned single-page guest SYSMEM access via kmap_local_page
-		 * avoids vfio_dma_rw pin/unpin overhead (~50 ns vs ~20 us). */
-		if (len > 0 && ((pa & 0xfffULL) + len) <= 4096ULL) {
-			u64 iova = pa & ~0xfffULL;
+		/* Fast path: already-pinned guest SYSMEM access via kmap_local_page
+		 * (covers 2 MiB runs, 0FB var_run RB-tree spans, 4 KiB pins, and
+		 * read-only meta_pin PT pages) — avoids ~20 us vfio_dma_rw overhead. */
+		while (done < len) {
+			u64 cur = pa + done;
+			u64 iova = cur & ~0xfffULL;
+			size_t pg_off = (size_t)(cur & 0xfffULL);
+			size_t chunk = min_t(size_t, len - done, PAGE_SIZE - pg_off);
 			u64 base2m = iova & ~0x1fffffULL;
 			u32 rbkt = (u32)(((base2m >> 21) ^ (base2m >> 29)) & 255ULL);
 			u32 bkt = (u32)((iova >> 12) & 1023u);
@@ -1734,6 +2203,11 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					break;
 				}
 			}
+			if (!hit_pg && m->var_run_count > 0u) {
+				re = mdev_run_rb_find_locked(m, iova);
+				if (re && re->pages)
+					hit_pg = re->pages[(iova - re->iova) >> 12];
+			}
 			if (!hit_pg) {
 				hlist_for_each_entry(pe, &m->pin_ht[bkt], hnode) {
 					if (pe->iova == iova) {
@@ -1742,19 +2216,31 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 					}
 				}
 			}
+			if (!hit_pg && !write && m->meta_pin_count > 0u) {
+				u32 mbkt = mdev_meta_pin_hash(iova);
+				struct vgpu_meta_pin_entry *me;
+				hlist_for_each_entry(me, &m->meta_pin_ht[mbkt], hnode) {
+					if (me->iova == iova) {
+						hit_pg = me->page;
+						break;
+					}
+				}
+			}
 			if (hit_pg) {
 				void *va = kmap_local_page(hit_pg);
 				if (write)
-					memcpy((u8 *)va + (pa & 0xfffULL), buf, len);
+					memcpy((u8 *)va + pg_off, (const u8 *)buf + done, chunk);
 				else
-					memcpy(buf, (u8 *)va + (pa & 0xfffULL), len);
+					memcpy((u8 *)buf + done, (const u8 *)va + pg_off, chunk);
 				kunmap_local(va);
 				mutex_unlock(&m->pin_lock);
-				return 0;
+				done += chunk;
+				continue;
 			}
 			mutex_unlock(&m->pin_lock);
+			return vfio_dma_rw(&m->vdev, cur, (u8 *)buf + done, len - done, write);
 		}
-		return vfio_dma_rw(&m->vdev, pa, buf, len, write);
+		return 0;
 	}
 	if (mdev_is_zero_fb(m))
 		return -EINVAL;

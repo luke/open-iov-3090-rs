@@ -1125,8 +1125,16 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 				   READ_ONCE(m->ce_reconcile_pending) == 0u,
 				   msecs_to_jiffies(2000));
 	mdev_mark_bar1_mapped_pts_dirty(m);
+
+	mutex_lock(&m->map_lock);
+	tlk_rc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
+				      guest_tok, &host_tok);
+	mutex_unlock(&m->map_lock);
+
 	{
-		int vas_rc = mdev_sync_all_vas(m);
+		int vas_rc = (tlk_rc == VGPU_OK)
+			? mdev_sync_vas_for_doorbell(m, host_tok)
+			: mdev_sync_all_vas(m);
 		if (vas_rc != 0) {
 			pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
 					   m->vm_id, guest_tok, vas_rc);
@@ -1134,10 +1142,6 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		}
 	}
 
-	mutex_lock(&m->map_lock);
-	tlk_rc = vgpu_tokenmap_lookup(m->tmap, m->vm_id, m->generation,
-				      guest_tok, &host_tok);
-	mutex_unlock(&m->map_lock);
 	if (tlk_rc != VGPU_OK)
 		tlk_rc = mdev_bind_doorbell_token(m, guest_tok, &host_tok);
 

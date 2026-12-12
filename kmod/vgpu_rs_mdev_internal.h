@@ -28,6 +28,7 @@
 #include <linux/iommu.h>
 #include <linux/iommufd.h>
 #include <linux/kernel.h>
+#include <linux/rbtree_augmented.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/list.h>
@@ -36,6 +37,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/rbtree.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -241,20 +243,23 @@ struct vgpu_rs_mdev {
 	struct vgpu_bar1_sync_state bar1_sync;
 	atomic_t doorbell_seen;
 
-	/* Per-VM pinned guest sysmem pages (O(1) hash table, IOMMU dma_map_page safe) */
+	/* Per-VM pinned guest sysmem pages (O(1) hash table + O(log N) range RB-trees) */
 	struct mutex pin_lock;
 	struct hlist_head pin_ht[1024];
 	struct list_head pin_list;
+	struct rb_root pin_rb;
 	u32 pin_count;
 	struct hlist_head run_ht[256];
 	struct list_head run_list;
 	struct list_head var_run_list;
+	struct rb_root run_rb;
 	u32 run_count;
 	u32 var_run_count;
 	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
 	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
-	struct hlist_head meta_pin_ht[256];
+	struct hlist_head meta_pin_ht[1024];
 	struct list_head meta_pin_list;
+	struct rb_root meta_pin_rb;
 	u32 meta_pin_count;
 
 	/* Per-VM handle namespace base, Verus HandleMap/TokenMap, & tracked root clients */
@@ -485,11 +490,15 @@ struct vgpu_rs_mdev {
 
 	/* Tracked RPC_FN_ALLOC_MEMORY (0x81 SYSMEM) objects for VFIO dma_unmap retirement */
 	struct list_head alloc_mem_list; /* protected by chan_lock */
+	struct hlist_head alloc_mem_ht[4096]; /* keyed by (hc, ho) for O(1) FREE / DUP_OBJECT */
+	struct hlist_head alloc_mem_hp_ht[256]; /* keyed by (hc, hp) for O(1) parent-device FREE */
+	struct rb_root alloc_mem_rb; /* augmented interval tree on [lo .. hi) for O(log N) dma_unmap */
 	u32 alloc_mem_count;
 
-	/* Verus-verified host GMMU v2 mirror page table pool (stable heap nodes, O(1) hash) */
+	/* Verus-verified host GMMU v2/v3 mirror page table pool (stable heap nodes, O(1) hash) */
 	struct mutex pt_lock;
-	struct hlist_head pt_ht[256];
+	struct hlist_head pt_ht[4096];
+	struct hlist_head pt_dma_ht[1024];
 	struct list_head pt_list;
 	struct list_head ce_pre_overlays; /* host-exclusive monotonic PT overlays during pre-sync (Astra R4 #8) */
 	u32 pt_node_count;
@@ -497,6 +506,10 @@ struct vgpu_rs_mdev {
 	bool has_sys_pt;
 	bool pt_any_changed;
 	u64 pt_mirror_gen;
+	u64 vas_fast_epoch; /* pt_lock: bumped on any PT invalidation/free/reserve so per-VAS fast-verify rebuilds */
+	u64 vas_rec_seq;    /* pt_lock: per-walk dedup sequence for recording root->vas_nodes[] */
+	struct vgpu_pt_node *vas_rec_root;
+	bool vas_rec_ok;
 	DECLARE_BITMAP(pt_page_bloom, 65536);
 	u64 *shadow_pd0_cpu;                      /* pt_lock: shared 256-slot PD0 for all VM shadow channels */
 	dma_addr_t shadow_pd0_dma;
@@ -567,16 +580,20 @@ struct vgpu_rs_mdev {
 	atomic64_t prof_large_sys_fallback;
 };
 
-#define VGPU_MDEV_MAX_ALLOC_MEMS 16384u
+#define VGPU_MDEV_MAX_ALLOC_MEMS 131072u
 
 struct vgpu_alloc_mem_entry {
 	struct list_head lnode;
+	struct hlist_node ho_hnode;
+	struct hlist_node hp_hnode;
+	struct rb_node rb;
 	u32 hc;
 	u32 hp;
 	u32 ho;
 	u32 host_hc;
 	u64 lo;
 	u64 hi;
+	u64 subtree_max_hi;
 	u64 pin_lo[16];
 	u64 pin_hi[16];
 	u32 pin_cnt;
@@ -587,6 +604,7 @@ struct vgpu_run_entry {
 	struct hlist_node hnode;
 	struct list_head lnode;
 	struct list_head vnode;
+	struct rb_node rb;
 	bool is_var_run;
 	u64 iova;
 	u32 npages;
@@ -605,6 +623,7 @@ struct vgpu_contig_entry {
 struct vgpu_pin_entry {
 	struct hlist_node hnode;
 	struct list_head lnode;
+	struct rb_node rb;
 	u64 iova;
 	struct page *page;
 	dma_addr_t dma;
@@ -613,6 +632,7 @@ struct vgpu_pin_entry {
 struct vgpu_meta_pin_entry {
 	struct hlist_node hnode;
 	struct list_head lnode;
+	struct rb_node rb;
 	u64 iova;
 	struct page *page;
 	u32 refcnt;
@@ -620,12 +640,13 @@ struct vgpu_meta_pin_entry {
 
 struct vgpu_pt_node {
 	struct hlist_node hnode;
+	struct hlist_node dma_hnode;
 	struct list_head lnode;
 	struct vgpu_pt_node *parent;
 	struct vgpu_meta_pin_entry *meta_pin; /* read-only 4 KiB VFIO pin when guest_sys */
 	u64 guest_pa;
 	bool guest_sys;
-	u8 level; /* 3=PD3, 2=PD2, 1=PD1, 0=PD0, 4=PT_SMALL, 5=PT_BIG */
+	u8 level; /* 6=PD4, 3=PD3, 2=PD2, 1=PD1, 0=PD0, 4=PT_SMALL, 5=PT_BIG */
 	void *cpu;
 	dma_addr_t dma;
 	void *gcopy;      /* cached host RAM copy of guest VRAM PT (zero PRAMIN reads when clean) */
@@ -637,6 +658,16 @@ struct vgpu_pt_node {
 	s32 reserved_slot; /* >= 0: slot index owned by GSP-RM via 0x90f10106 */
 	bool hash_valid;
 	u64 last_hash;
+	u64 hdma_min; /* pt_lock: sound bounding box of live SYS leaf host DMAs in cpu[] */
+	u64 hdma_max;
+	u64 vas_seen_seq;
+	/* Per-VAS root fast-verify table list (root PD4/PD3 nodes only, pt_lock) */
+	struct vgpu_pt_node **vas_nodes;
+	u32 vas_node_cnt;
+	u32 vas_node_cap;
+	u64 vas_root_raw[4];
+	u64 vas_fast_epoch;
+	bool vas_clean;
 	/* Shared per-VAS shadow overlay (root PD4/PD3 nodes only) so sibling
 	 * shadowed channels in the same TSG share one identical hardware PDB. */
 	bool priv_vas_installed;
@@ -666,7 +697,7 @@ struct vgpu_ce_staged_pre {
 	u8 *old_data; /* VRAM snapshot at validation time for monotonic 0->valid check (Astra R4 #8) */
 };
 
-#define VGPU_PT_MAX_NODES 16384u
+#define VGPU_PT_MAX_NODES 131072u
 
 enum vgpu_singleton_state {
 	VGPU_SGL_UNCLAIMED = 0,
@@ -693,6 +724,14 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 			   bool *out_in_2m_run, bool record_alloc);
 int mdev_pin_gpa(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma);
 int mdev_pin_gpa_alloc(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma);
+int mdev_pin_span_iommu(struct vgpu_rs_mdev *m, u64 first_pg, u32 npages,
+			bool record_alloc, u64 *out_dma);
+struct vgpu_run_entry *mdev_run_rb_find_locked(struct vgpu_rs_mdev *m, u64 iova);
+void mdev_meta_pin_rb_insert_locked(struct vgpu_rs_mdev *m, struct vgpu_meta_pin_entry *me);
+void mdev_meta_pin_rb_erase_locked(struct vgpu_rs_mdev *m, struct vgpu_meta_pin_entry *me);
+void mdev_alloc_mem_insert_locked(struct vgpu_rs_mdev *m, struct vgpu_alloc_mem_entry *ae);
+void mdev_alloc_mem_remove_locked(struct vgpu_rs_mdev *m, struct vgpu_alloc_mem_entry *ae);
+struct vgpu_alloc_mem_entry *mdev_alloc_mem_find_locked(struct vgpu_rs_mdev *m, u32 hc, u32 ho);
 int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 				  const char *tag, bool record_alloc, u64 *out_dma);
 int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
@@ -723,6 +762,7 @@ int mdev_flush_phys_mmu(struct vgpu_rs_dev *d);
 int mdev_mirror_pd3_root(struct vgpu_rs_mdev *m, u64 gpa, bool pdb_sys,
 				u64 *out_dma, u32 *vid_cnt, u32 *sys_cnt);
 int mdev_sync_all_vas(struct vgpu_rs_mdev *m);
+int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok);
 int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			       u64 va, u64 *out_pa, bool *out_sys);
 void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch, u64 va);

@@ -638,6 +638,13 @@ struct vgpu_meta_pin_entry {
 	u32 refcnt;
 };
 
+struct vgpu_pt_node;
+
+struct vgpu_vas_fast_entry {
+	struct vgpu_pt_node *node;
+	u64 expected_hash;
+};
+
 struct vgpu_pt_node {
 	struct hlist_node hnode;
 	struct hlist_node dma_hnode;
@@ -662,7 +669,7 @@ struct vgpu_pt_node {
 	u64 hdma_max;
 	u64 vas_seen_seq;
 	/* Per-VAS root fast-verify table list (root PD4/PD3 nodes only, pt_lock) */
-	struct vgpu_pt_node **vas_nodes;
+	struct vgpu_vas_fast_entry *vas_nodes;
 	u32 vas_node_cnt;
 	u32 vas_node_cap;
 	u64 vas_root_raw[4];

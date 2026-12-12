@@ -494,6 +494,9 @@ int mdev_pt_sync_shared_shadow_root_locked(struct vgpu_rs_mdev *m,
 	root->priv_last_pd1_e = h_pd1_e;
 	root->priv_last_gen = m->pt_mirror_gen;
 	root->priv_vas_installed = true;
+	/* Ensure callers flush GPU MMU TLB/PDE caches after rewriting priv_pd4/3/2/1
+	 * (e.g., when a non-shadow sibling previously synced root_node without updating priv_*). */
+	m->pt_any_changed = true;
 	return 0;
 
 err_alloc:
@@ -818,7 +821,7 @@ static void mdev_vas_rec_append_locked(struct vgpu_rs_mdev *m, struct vgpu_pt_no
 
 	if (root->vas_node_cnt >= root->vas_node_cap) {
 		u32 new_cap = root->vas_node_cap ? (root->vas_node_cap * 2u) : 64u;
-		struct vgpu_pt_node **arr;
+		struct vgpu_vas_fast_entry *arr;
 
 		if (new_cap > VGPU_PT_MAX_NODES)
 			new_cap = VGPU_PT_MAX_NODES;
@@ -838,7 +841,9 @@ static void mdev_vas_rec_append_locked(struct vgpu_rs_mdev *m, struct vgpu_pt_no
 		root->vas_nodes = arr;
 		root->vas_node_cap = new_cap;
 	}
-	root->vas_nodes[root->vas_node_cnt++] = node;
+	root->vas_nodes[root->vas_node_cnt].node = node;
+	root->vas_nodes[root->vas_node_cnt].expected_hash = 0ULL;
+	root->vas_node_cnt++;
 }
 
 /* On 0FB unified-sysmem GPUs (GB10 / GB20B), batch-pin contiguous ascending
@@ -1182,7 +1187,8 @@ static bool mdev_vas_root_fast_verify_locked(struct vgpu_rs_mdev *m,
 		return false;
 
 	for (k = 0; k < root->vas_node_cnt; k++) {
-		struct vgpu_pt_node *n = root->vas_nodes[k];
+		struct vgpu_pt_node *n = root->vas_nodes[k].node;
+		u64 exp_h = root->vas_nodes[k].expected_hash;
 		u8 glvl;
 		size_t cnt_u64, pg_off;
 		void *va;
@@ -1201,11 +1207,15 @@ static bool mdev_vas_root_fast_verify_locked(struct vgpu_rs_mdev *m,
 		h = mdev_vas_table_hash_u64s((const u64 *)((const u8 *)va + pg_off), cnt_u64);
 		kunmap_local(va);
 
+		/* Verify against BOTH this root's snapshot expected_hash (catches
+		 * shared non-root PT swaps or snode_synth staleness caused by another
+		 * PD4 root) AND n->last_hash (catches live host table divergence). */
 		if (glvl == 5u) {
-			if ((h & ~1ULL) != (n->last_hash & ~1ULL))
+			if ((h & ~1ULL) != (exp_h & ~1ULL) ||
+			    (h & ~1ULL) != (n->last_hash & ~1ULL))
 				return false;
 		} else {
-			if (h != n->last_hash)
+			if (h != exp_h || h != n->last_hash)
 				return false;
 		}
 	}
@@ -1275,10 +1285,12 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 			    root->guest_sys && root->meta_pin && root->meta_pin->page) {
 				u32 k;
 				for (k = 0; k < root->vas_node_cnt; k++) {
-					if (!root->vas_nodes[k] || !root->vas_nodes[k]->hash_valid) {
+					struct vgpu_pt_node *n = root->vas_nodes[k].node;
+					if (!n || !n->hash_valid) {
 						rec_ok = false;
 						break;
 					}
+					root->vas_nodes[k].expected_hash = n->last_hash;
 				}
 				if (rec_ok) {
 					memcpy(root->vas_root_raw, g_pd3, root_bytes);

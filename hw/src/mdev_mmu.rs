@@ -1758,13 +1758,22 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         // 2. 2 MiB leaf OR 64 KiB PT_BIG
         if (g_big & 1u64) != 0 {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
+            let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
             let mut leaf_2m_reused = false;
             if (!pd0_was_dirty || pd0_unchanged) && prev_big != 0 {
                 h_big = prev_big;
                 leaf_2m_reused = true;
-            } else if pd0_unchanged && prev_big == 0 {
+            } else if pd0_unchanged
+                && prev_big == 0
+                && prev_sml != 0
+                && prev_sml != h_sml
+                && matches!(F::decode_leaf(g_big), LeafTarget::Sys(_))
+            {
                 // Previously split 2 MiB leaf: reuse cached synthetic 4 KiB table directly
                 // when both PD0 and native PT_SMALL hashes are unchanged.
+                // Guarding on `prev_sml != 0 && prev_sml != h_sml` + `LeafTarget::Sys`
+                // prevents allocating spurious synthetic PT nodes for non-split leaves
+                // (e.g., SMSKED_MESSAGE, PEER, or out-of-slice/0FB VID leaves).
                 let sk = u64::try_from(i)
                     .ok()
                     .and_then(|v| v.checked_mul(16))

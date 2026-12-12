@@ -1149,6 +1149,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		mdev_handle_shadow_ce_doorbell(m, host_tok, false, 0u, 0ULL, 0ULL);
 	} else if (tlk_rc == VGPU_OK) {
 		u32 sib_toks[8];
+		bool sib_need_sync[8];
 		u32 sib_cnt = 0u;
 
 		mdev_handle_legacy_doorbell(m, host_tok);
@@ -1158,14 +1159,23 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		 * whose guest GP_PUT advanced through the same Verus-gated legacy path. */
 		if (mdev_is_v3(m)) {
 			u32 ci, hp_match = 0u, hc_match = 0u;
+			u8 rung_pdb[8] = { 0 };
+			bool rung_pdb_valid = false;
 
 			mutex_lock(&m->chan_lock);
 			for (ci = 0; ci < m->chan_hi_water; ci++) {
 				struct vgpu_guest_chan *c = &m->chans[ci];
 				if (c->active && c->token_bound && c->work_token == host_tok &&
 				    c->hp != c->h_dev) {
+					unsigned long pflags;
+
 					hp_match = c->hp;
 					hc_match = c->hc;
+					spin_lock_irqsave(&m->pdb_lock, pflags);
+					rung_pdb_valid = c->guest_pdb_valid;
+					if (rung_pdb_valid)
+						memcpy(rung_pdb, c->guest_pdb, sizeof(rung_pdb));
+					spin_unlock_irqrestore(&m->pdb_lock, pflags);
 					break;
 				}
 			}
@@ -1186,13 +1196,31 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 					if (mdev_guest_mem_rw(m, uaddr + 0x8cu,
 							      s->userd_is_sys, &cur_put, 4, false) == 0 &&
 					    cur_put != s->last_gp_put) {
-						sib_toks[sib_cnt++] = s->work_token;
+						unsigned long pflags;
+						bool same_pdb;
+
+						spin_lock_irqsave(&m->pdb_lock, pflags);
+						same_pdb = rung_pdb_valid && s->guest_pdb_valid &&
+							(memcmp(s->guest_pdb, rung_pdb, sizeof(rung_pdb)) == 0);
+						spin_unlock_irqrestore(&m->pdb_lock, pflags);
+						sib_toks[sib_cnt] = s->work_token;
+						sib_need_sync[sib_cnt] = !same_pdb;
+						sib_cnt++;
 					}
 				}
 			}
 			mutex_unlock(&m->chan_lock);
-			for (ci = 0; ci < sib_cnt; ci++)
+			for (ci = 0; ci < sib_cnt; ci++) {
+				if (sib_need_sync[ci]) {
+					int sib_vas_rc = mdev_sync_vas_for_doorbell(m, sib_toks[ci]);
+					if (sib_vas_rc != 0) {
+						pr_err_ratelimited("vgpu_rs[vm%u]: BLOCKED SIBLING DOORBELL tok=0x%x (VAS sync/MMU flush failed rc=%d)\n",
+								   m->vm_id, sib_toks[ci], sib_vas_rc);
+						continue;
+					}
+				}
 				mdev_handle_legacy_doorbell(m, sib_toks[ci]);
+			}
 		}
 	} else {
 		static u32 unmap_dump = 0;

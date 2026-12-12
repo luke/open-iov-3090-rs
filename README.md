@@ -192,7 +192,7 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/SUPPORTED_GPU
 Pre-releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz` (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.7.0-alpha.1"
+VER="0.7.0-alpha.2"
 ARCH="$(uname -m)"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"
@@ -202,6 +202,13 @@ sudo tar -xzf "vgpu_rs-${VER}-${ARCH}-dkms.tar.gz" -C /usr/src/
 sudo dkms add -m vgpu_rs -v "${VER}"
 sudo dkms build -m vgpu_rs -v "${VER}"
 sudo dkms install -m vgpu_rs -v "${VER}"
+
+# Load on your target GPU (make sure your host display is NOT on this GPU before --unbind):
+sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh load <BDF> --unbind
+sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh status <BDF>
+sudo /usr/src/vgpu_rs-${VER}/scripts/vgpu-rs-ctl.sh unload <BDF> --force
+# Or via modprobe directly after unbinding nvidia/nouveau:
+# sudo modprobe vgpu_rs bdf=<BDF> hazard_ack=1 boot_gsp=1
 ```
 
 ### Option B: Build from Source & Manage with `vgpu-rs-ctl.sh`

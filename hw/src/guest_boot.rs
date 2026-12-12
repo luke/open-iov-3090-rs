@@ -575,12 +575,10 @@ impl GuestBar0Model {
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
 
             REG_PTIMER_TIME_0 | REG_VF_TIME_0 | REG_PGC6_SCI_SEC_TIMER_TIME_0 => {
-                if self.is_gb20b() {
-                    // `tmrGetTimeEx_GH100` requires TIME_0 low 5 bits == 0 (`NSEC_SHIFT_MASK`).
-                    Some(lo32(now_ns) & !0x1fu32)
-                } else {
-                    Some(lo32(now_ns))
-                }
+                // Real NVIDIA PTIMER hardware has 32 ns resolution (low 5 bits == 0,
+                // `NSEC_SHIFT_MASK`). Both `tmrGetTimeEx_GM107` (GA102/AD102) and
+                // `tmrGetTimeEx_GH100` (GB202/GB20B) complain if bits [4:0] are non-zero.
+                Some(lo32(now_ns) & !0x1fu32)
             }
             REG_PTIMER_TIME_1 | REG_VF_TIME_1 | REG_PGC6_SCI_SEC_TIMER_TIME_1 => Some(hi32(now_ns)),
             REG_PTIMER_PLM => Some(0x10),
@@ -1256,6 +1254,12 @@ mod tests {
             BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE
         );
         assert_eq!(ga102.mmio_read32(REG_BSI_SECURE_SCRATCH_15, 0), 0);
+
+        // PTIMER TIME_0 / VF_TIME_0 low 5 bits must be masked (0) across all profiles (Issue #32).
+        for m in [&ga102, &rtx4090_model, &rtx5080_model, &mmio.model] {
+            assert_eq!(m.mmio_read32(REG_PTIMER_TIME_0, 0x1234_567f), 0x1234_5660);
+            assert_eq!(m.mmio_read32(REG_VF_TIME_0, 0x1234_567f), 0x1234_5660);
+        }
     }
 
     #[test]

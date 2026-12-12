@@ -96,12 +96,16 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 	if (!elem_count || elem_count >= m->q_stat_mc)
 		return -EMSGSIZE;
 
-	/* Verify consumer space in status ring before writing (SWAP_RX: guest status rp is at q_cmd_off + 0x20, Astra #18). */
+	/* Verify consumer space in status ring before writing (SWAP_RX: guest status rp is at q_cmd_off + 0x20, Astra #18).
+	 * Backpressure up to ~2 s while queue is linked so status replies are not dropped under burst load. */
 	{
 		u32 tries;
 		bool has_space = false;
 
-		for (tries = 0; tries < 20u; tries++) {
+		for (tries = 0; tries < 2000u && !kthread_should_stop() &&
+				READ_ONCE(m->queue_linked) &&
+				READ_ONCE(m->reset_req_gen) <= READ_ONCE(m->reset_done_gen);
+		     tries++) {
 			__le32 srp_le = 0;
 			u32 srp, used, free_slots;
 
@@ -135,15 +139,18 @@ static int guest_post_status_record(struct vgpu_rs_mdev *m, u32 function,
 		if (rc)
 			return rc;
 	}
-	m->q_stat_wp = (m->q_stat_wp + elem_count) % m->q_stat_mc;
-	m->q_stat_seq++;
 
-	/* Publish writePtr into status queue TX header (+0x10) */
+	/* Publish writePtr into status queue TX header (+0x10) BEFORE advancing local
+	 * q_stat_wp / q_stat_seq so a failed publish never desynchronizes the ring. */
 	{
-		__le32 wp_le = cpu_to_le32(m->q_stat_wp);
+		u32 next_wp = (m->q_stat_wp + elem_count) % m->q_stat_mc;
+		__le32 wp_le = cpu_to_le32(next_wp);
+
 		rc = guest_q_rw(m, m->q_stat_off + 0x10u, &wp_le, 4, true);
 		if (rc)
 			return rc;
+		m->q_stat_wp = next_wp;
+		m->q_stat_seq++;
 	}
 
 	/* Raise GSP event IRQ (vector 155) + signal MSI-X */
@@ -1464,6 +1471,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				   (mdev_is_v3(m) && ch->eng_type == 0x3fu)) {
 				ch->is_nvenc_chan = true;
 			}
+			ch->ce_guard_rejected = false;
 			ch->active = true;
 			if (k + 1u > m->chan_hi_water)
 				m->chan_hi_water = k + 1u;
@@ -2388,6 +2396,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				ch->hw_inst_dma = 0;
 				ch->hw_inst_sz = 0;
 				ch->hw_ramfc_dma = 0;
+				ch->ce_guard_rejected = false;
 				ch->active = false;
 				ch->inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -2889,8 +2898,9 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		int rc;
 
 		/* Stop consuming queued commands immediately if an earlier command
-		 * quarantined or closed the VM (Astra R8 #4). */
-		if (!READ_ONCE(m->queue_linked) || !mdev_rpc_dispatch_allowed(m))
+		 * quarantined/closed the VM or a VFIO reset is pending (Astra R8 #4). */
+		if (!READ_ONCE(m->queue_linked) || !mdev_rpc_dispatch_allowed(m) ||
+		    READ_ONCE(m->reset_req_gen) > READ_ONCE(m->reset_done_gen))
 			return;
 
 		if (guest_q_rw(m, off0, m->rpc_req_buf, GSPRM_ELEM_SIZE, false))
@@ -2947,6 +2957,11 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 				u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 16);
 				if (ps <= (4u << 20) && ctrl_hdr + (size_t)ps > expected_pl)
 					expected_pl = ctrl_hdr + (size_t)ps;
+			} else if (fn == RPC_FN_GSP_RM_ALLOC && payload_len >= 24 &&
+				   elem_count == 16u) {
+				u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 20);
+				if (ps <= (4u << 20) && 32u + (size_t)ps > expected_pl)
+					expected_pl = 32u + (size_t)ps;
 			}
 			if (fn == RPC_FN_CONTINUATION) {
 				if (m->split_rem > 0) {
@@ -2954,19 +2969,21 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 						size_t first_len = min_t(size_t, m->split_first_len,
 									 VGPU_RX_BUF_SIZE - GSPRM_RECORD_PAYLOAD_OFF);
 						size_t rem = (m->split_first_len + m->split_exp_rem) - first_len;
-						size_t hdr_len = (m->split_fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 24u;
+						size_t hdr_len = (m->split_fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 32u;
+						bool bidir = (m->split_fn == RPC_FN_GSP_RM_CONTROL);
 						u32 seq = m->split_seq;
 						m->split_rem = 0;
-						/* Bidirectional >64K RPCs require the full multi-record
-						 * reply sequence (first record + CONTINUATION_RECORDs)
-						 * so rpcRecvPoll completes immediately with NV_ERR_NOT_SUPPORTED.
-						 * Guard against DoS / stuck loops (Astra H5). */
+						/* Bidirectional >64K RPCs (GSP_RM_CONTROL) require lead + CONTINUATION_RECORDs;
+						 * non-bidirectional >64K RPCs (GSP_RM_ALLOC) take a single lead record. */
 						if (first_len > 0) {
 							memset(m->rpc_rsp_buf, 0, first_len);
 							memcpy(m->rpc_rsp_buf, m->split_hdr,
 							       min_t(size_t, hdr_len, first_len));
-							if (guest_post_status_record(m, m->split_fn, 0u, seq,
-										     m->rpc_rsp_buf, first_len) == 0) {
+							if (guest_post_status_record(m, m->split_fn,
+										     bidir ? 0u : 0x56u, seq,
+										     m->rpc_rsp_buf,
+										     bidir ? first_len : min_t(size_t, hdr_len, first_len)) == 0 &&
+							    bidir) {
 								while (rem > 0 && !kthread_should_stop()) {
 									size_t chunk = min_t(size_t, rem, first_len);
 									seq++;
@@ -2987,7 +3004,7 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 			if (expected_pl > payload_len) {
 				u32 cmd = payload_len >= 12 ?
 					  get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 8) : 0;
-				size_t hdr_len = (fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 24u;
+				size_t hdr_len = (fn == RPC_FN_GSP_RM_CONTROL) ? ctrl_hdr : 32u;
 				m->split_fn = fn;
 				m->split_seq = rpc_seq;
 				m->split_rem = expected_pl - payload_len;
@@ -2998,6 +3015,8 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 				       min_t(size_t, payload_len, hdr_len));
 				if (fn == RPC_FN_GSP_RM_CONTROL) {
 					put_unaligned_le32(0x56u, m->split_hdr + 12); /* NV_ERR_NOT_SUPPORTED */
+				} else if (fn == RPC_FN_GSP_RM_ALLOC) {
+					put_unaligned_le32(0x56u, m->split_hdr + 16); /* NV_ERR_NOT_SUPPORTED */
 				}
 				pr_info("vgpu_rs[vm%u]: draining split >64K RPC fn=%u cmd=0x%08x pl=%zu exp=%zu rem=%zu\n",
 					m->vm_id, fn, cmd, payload_len, expected_pl, m->split_rem);

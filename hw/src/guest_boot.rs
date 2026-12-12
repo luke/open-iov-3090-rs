@@ -130,6 +130,11 @@ pub const REG_GB202_FBHUB_PCIE_FLUSH_LO: u32 = 0x008a_1d58;
 /// GB202 `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI` (virtualized zero so host PA is never exposed).
 pub const REG_GB202_FBHUB_PCIE_FLUSH_HI: u32 = 0x008a_1d5c;
 
+/// GA10x `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (shadowed per-VM so host DMA address is never exposed).
+pub const REG_PFB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x0010_0c10;
+/// GA10x `NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI` (shadowed per-VM so host DMA address is never exposed).
+pub const REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI: u32 = 0x0010_0c40;
+
 /// Usermode channel doorbell (`0x810090`).
 pub const REG_USERMODE_DOORBELL: u32 = 0x0081_0090;
 
@@ -335,6 +340,8 @@ pub struct GuestBar0Model {
     mmu_invalidate_pdb: u32,
     mmu_invalidate_upper_pdb: u32,
     mmu_invalidate_val: u32,
+    pfb_niso_flush_sysmem_lo: u32,
+    pfb_niso_flush_sysmem_hi: u32,
 
     // Blackwell GB202 virtual FSP EMEM ch0 & Hopper/Blackwell BAR0 state
     fsp_emem_off: Cell<u32>,
@@ -420,6 +427,8 @@ impl GuestBar0Model {
             mmu_invalidate_pdb: 0,
             mmu_invalidate_upper_pdb: 0,
             mmu_invalidate_val: 0,
+            pfb_niso_flush_sysmem_lo: 0,
+            pfb_niso_flush_sysmem_hi: 0,
 
             fsp_emem_off: Cell::new(0),
             fsp_emem_aincw: false,
@@ -504,21 +513,22 @@ impl GuestBar0Model {
         GuestTrapAction::RaiseMsix0
     }
 
-    /// Raise GA102 Subtree 0 (`LEAF[0..1]`, vectors `0..63`) non-stall engine
-    /// completion interrupts (GR0/CE/NVDEC/NVENC), masked by guest `LEAF_EN[0..1]`.
-    /// Returns `true` when at least one enabled bit was raised and `TOP_EN[0]` bit 0
-    /// is enabled so the caller should inject MSI-X vector 0.
+    /// Raise GA10x/Blackwell Subtree 0 (`LEAF[0..1]`, vectors `0..63`) non-stall engine
+    /// completion interrupts (GR0/CE/NVDEC/NVENC). Real hardware latches `LEAF` status
+    /// unconditionally regardless of `LEAF_EN`, while `LEAF_EN` and `TOP_EN` gate `TOP`
+    /// visibility and MSI-X 0 assertion. Returns `true` when at least one latched bit is
+    /// enabled in `LEAF_EN[0..1]` and `TOP_EN[0]` bit 0 is enabled.
     #[must_use]
     pub fn raise_nonstall_mask(&mut self, leaf0_mask: u32, leaf1_mask: u32) -> bool {
-        let m0 = leaf0_mask & self.intr_leaf_en[0];
-        let m1 = leaf1_mask & self.intr_leaf_en[1];
-        if m0 == 0 && m1 == 0 {
+        if leaf0_mask == 0 && leaf1_mask == 0 {
             return false;
         }
-        self.intr_leaf[0] |= m0;
-        self.intr_leaf[1] |= m1;
+        self.intr_leaf[0] |= leaf0_mask;
+        self.intr_leaf[1] |= leaf1_mask;
         self.recompute_intr_top_for_leaf(0);
-        (self.intr_top_en[0] & 1) != 0
+        let pending_enabled = (self.intr_leaf[0] & self.intr_leaf_en[0]) != 0
+            || (self.intr_leaf[1] & self.intr_leaf_en[1]) != 0;
+        pending_enabled && (self.intr_top_en[0] & 1) != 0
     }
 
     /// Read a 32-bit BAR0 register at byte offset `off`, returning `Some(val)`
@@ -532,6 +542,8 @@ impl GuestBar0Model {
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR => Some(self.pfb_niso_flush_sysmem_lo),
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI => Some(self.pfb_niso_flush_sysmem_hi),
             0x0000_05e0 if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
                 Some(0x0000_00ff)
             }
@@ -747,6 +759,14 @@ impl GuestBar0Model {
             }
             REG_MMU_INVALIDATE_UPPER_PDB | REG_MMU_INVALIDATE_UPPER_PDB_LEGACY => {
                 self.mmu_invalidate_upper_pdb = val;
+                GuestTrapAction::None
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR => {
+                self.pfb_niso_flush_sysmem_lo = val;
+                GuestTrapAction::None
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI => {
+                self.pfb_niso_flush_sysmem_hi = val;
                 GuestTrapAction::None
             }
             REG_MMU_INVALIDATE | REG_MMU_INVALIDATE_LEGACY => {
@@ -976,11 +996,22 @@ impl GuestBar0Model {
             if let Some(slot) = self.intr_leaf_en.get_mut(idx) {
                 *slot |= val;
             }
+            if idx <= 1 {
+                self.recompute_intr_top_for_leaf(idx);
+                let pending_enabled = (self.intr_leaf[0] & self.intr_leaf_en[0]) != 0
+                    || (self.intr_leaf[1] & self.intr_leaf_en[1]) != 0;
+                if pending_enabled && (self.intr_top_en[0] & 1) != 0 {
+                    return Some(GuestTrapAction::RaiseMsix0);
+                }
+            }
             return Some(GuestTrapAction::None);
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_LEAF_EN_CLR_BASE, NUM_INTR_LEAVES) {
             if let Some(slot) = self.intr_leaf_en.get_mut(idx) {
                 *slot &= !val;
+            }
+            if idx <= 1 {
+                self.recompute_intr_top_for_leaf(idx);
             }
             return Some(GuestTrapAction::None);
         }
@@ -993,6 +1024,9 @@ impl GuestBar0Model {
         if let Some(idx) = reg_index(off, REG_CPU_INTR_TOP_EN_SET_BASE, NUM_INTR_TOPS) {
             if let Some(slot) = self.intr_top_en.get_mut(idx) {
                 *slot |= val;
+            }
+            if idx == 0 && (val & 1) != 0 && (self.intr_top[0] & 1) != 0 {
+                return Some(GuestTrapAction::RaiseMsix0);
             }
             return Some(GuestTrapAction::None);
         }
@@ -1017,8 +1051,17 @@ impl GuestBar0Model {
     fn recompute_intr_top_for_leaf(&mut self, leaf_idx: usize) {
         let pair_base = leaf_idx & !1usize;
         let pair_hi = pair_base | 1usize;
-        let active = self.intr_leaf.get(pair_base).copied().unwrap_or(0) != 0
-            || self.intr_leaf.get(pair_hi).copied().unwrap_or(0) != 0;
+        // Subtree 0 (non-stall engine completions, LEAF[0..1]) gates TOP on LEAF & LEAF_EN
+        // so completions arriving while disabled stay latched in LEAF without losing edges.
+        // Higher subtrees (e.g. GSP event vector 155 in LEAF[4]) preserve legacy behavior
+        // during early boot before guest enables LEAF_EN[4].
+        let active = if pair_base == 0 {
+            (self.intr_leaf[0] & self.intr_leaf_en[0]) != 0
+                || (self.intr_leaf[1] & self.intr_leaf_en[1]) != 0
+        } else {
+            self.intr_leaf.get(pair_base).copied().unwrap_or(0) != 0
+                || self.intr_leaf.get(pair_hi).copied().unwrap_or(0) != 0
+        };
         let top_bit_total = leaf_idx.wrapping_shr(1);
         let top_idx = top_bit_total.wrapping_shr(5);
         let top_bit = u32::try_from(top_bit_total & 31).unwrap_or(0);

@@ -591,32 +591,53 @@ fn ga102_570_144_abi_encoders_and_sig_selection() {
 #[test]
 fn guest_bar0_raise_nonstall_mask_routes_gr0_and_ce_vectors() {
     use vgpu_hw::guest_boot::{
-        GuestBar0Model, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_SET_BASE,
-        REG_CPU_INTR_TOP_BASE, REG_CPU_INTR_TOP_EN_SET_BASE,
+        GuestBar0Model, GuestTrapAction, REG_CPU_INTR_LEAF_BASE, REG_CPU_INTR_LEAF_EN_CLR_BASE,
+        REG_CPU_INTR_LEAF_EN_SET_BASE, REG_CPU_INTR_TOP_BASE, REG_CPU_INTR_TOP_EN_SET_BASE,
+        REG_PFB_NISO_FLUSH_SYSMEM_ADDR, REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI,
     };
 
     let mut m = GuestBar0Model::new(4u64 << 30);
 
-    // Before guest enables leaf0/top0, raising bit 0 (GR0) or bit 7 (CE3) must not inject.
+    // GA10x sysmem flush buffer registers are shadowed per-VM (default 0, never leak host PA).
+    assert_eq!(m.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0), 0);
+    assert_eq!(m.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0), 0);
+    assert_eq!(m.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0x1234_5600), GuestTrapAction::None);
+    assert_eq!(m.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x0000_0005), GuestTrapAction::None);
+    assert_eq!(m.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0), 0x1234_5600);
+    assert_eq!(m.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0), 0x0000_0005);
+
+    // Before guest enables leaf0/top0, raising bit 0 (GR0) or bit 7 (CE3) latches LEAF
+    // without setting TOP or injecting MSI-X.
     assert!(!m.raise_nonstall_mask(0x0000_0081, 0));
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0081);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
 
-    // Enable subtree 0 top bit (bit 0) and leaf0 bits 0 (GR0) + 7 (CE3), plus leaf1 bit 0.
-    let _ = m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001);
-    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0081);
-    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + 4, 0x0000_0001);
+    // Enabling TOP_EN[0] and LEAF_EN[0] delivers a catch-up MSI-X 0 for the latched bits.
+    assert_eq!(m.mmio_write32(REG_CPU_INTR_TOP_EN_SET_BASE, 0x0000_0001), GuestTrapAction::None);
+    assert_eq!(
+        m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE, 0x0000_0081),
+        GuestTrapAction::RaiseMsix0
+    );
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE, 0x0000_0081);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
 
-    // Unmasked bits raise leaf0/leaf1 and set TOP0 bit 0; masked bits are ignored.
+    // Enable leaf1 bit 0 too; raising mixed enabled + disabled bits latches all in LEAF
+    // and injects because enabled bits are set.
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_SET_BASE + 4, 0x0000_0001);
     assert!(m.raise_nonstall_mask(0x0000_0083, 0x0000_0003));
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0081);
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0001);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0083);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0003);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0x0000_0001);
 
-    // W1C clearing leaf0 + leaf1 clears TOP0 bit 0 cleanly.
+    // Clearing the enabled bits in LEAF drops TOP0 bit 0 even while disabled bits stay latched.
     let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE, 0x0000_0081);
     let _ = m.mmio_write32(REG_CPU_INTR_LEAF_BASE + 4, 0x0000_0001);
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0);
-    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE, 0), 0x0000_0002);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_LEAF_BASE + 4, 0), 0x0000_0002);
+    assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
+
+    // Disabling LEAF_EN clears TOP0 cleanly if an enabled bit was pending.
+    let _ = m.mmio_write32(REG_CPU_INTR_LEAF_EN_CLR_BASE, 0x0000_0081);
     assert_eq!(m.mmio_read32(REG_CPU_INTR_TOP_BASE, 0), 0);
 }

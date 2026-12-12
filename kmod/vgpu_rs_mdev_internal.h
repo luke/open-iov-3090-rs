@@ -416,6 +416,7 @@ struct vgpu_rs_mdev {
 		bool pending_submit_canceled; /* set by dma_unmap; owner retains lock until rollback (Astra R4 #10) */
 		bool rescan_requested; /* latched if a second doorbell arrives during pending_submit_seq (Astra PR4 R2 #9) */
 		bool ce_ever_rung;
+		bool ce_guard_rejected;
 		bool ce_sem_valid;
 		u64 ce_sem_va;
 		u32 ce_sem_val;

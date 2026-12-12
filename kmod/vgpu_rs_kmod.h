@@ -213,6 +213,10 @@ struct vgpu_rs_dev {
 	wait_queue_head_t drain_readers_wq; /* PF-owned wait queue for mdev drain_readers (Astra R12 #10) */
 	void *rusd_va;
 	dma_addr_t rusd_dma;
+
+	/* GA10x sysmem flush buffer (NV_PFB_NISO_FLUSH_SYSMEM_ADDR 0x100c10 / _HI 0x100c40) */
+	void *flush_sysmem_va;
+	dma_addr_t flush_sysmem_dma;
 };
 
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */

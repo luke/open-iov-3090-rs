@@ -72,6 +72,7 @@ struct vgpu_rs_dev {
 	struct pci_dev *pdev;
 	struct pci_dev *bridge;
 	struct pci_dev *sibling;
+	void *devres_grp;
 	void __iomem *bar0_lo;   /* BAR0 [0x000000 .. 0x700000) UC */
 	void __iomem *pramin_wc; /* BAR0 [0x700000 .. 0x800000) WC for fast VRAM scrub/copy */
 	void __iomem *bar0_hi;   /* BAR0 [0x800000 .. 0x1000000) UC */
@@ -145,6 +146,23 @@ struct vgpu_rs_dev {
 	dma_addr_t booter_unload_dma;
 	u32 booter_unload_size;
 	struct vgpu_brom_params booter_unload_brom;
+
+	/* Turing direct Falcon PIO staged ucode buffers (kept for clean teardown) */
+	u8 *tu102_fwsec_frts_buf;
+	u32 tu102_fwsec_frts_size;
+	struct vgpu_tu102_direct_params tu102_fwsec_frts_params;
+
+	u8 *tu102_fwsec_sb_buf;
+	u32 tu102_fwsec_sb_size;
+	struct vgpu_tu102_direct_params tu102_fwsec_sb_params;
+
+	u8 *tu102_booter_load_buf;
+	u32 tu102_booter_load_size;
+	struct vgpu_tu102_direct_params tu102_booter_load_params;
+
+	u8 *tu102_booter_unload_buf;
+	u32 tu102_booter_unload_size;
+	struct vgpu_tu102_direct_params tu102_booter_unload_params;
 
 	/* Status queue cursor */
 	bool stat_linked;

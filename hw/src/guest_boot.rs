@@ -22,7 +22,11 @@ use vgpu_core::types::WIN_2M;
 
 use crate::chip::{
     AD102_GUEST_IDENTITY, GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY,
-    GuestIdentityProfile,
+    GuestIdentityProfile, TU102_GUEST_IDENTITY,
+};
+use crate::tu102::{
+    REG_TU102_FUSE_GSP_DEBUG_DIS, REG_TU102_GSP_RISCV_IRQDEST, REG_TU102_GSP_RISCV_IRQMASK,
+    REG_TU102_GSP_RISCV_STATUS, TU102_RISCV_STATUS_ACTIVE_BIT,
 };
 use crate::ga102::{BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE, REG_BSI_SECURE_SCRATCH_15};
 use crate::gb10::{
@@ -95,6 +99,8 @@ pub const REG_GSP_FALCON_OS: u32 = 0x0011_0080;
 pub const REG_GSP_HWCFG2: u32 = 0x0011_00f4;
 /// GSP falcon `CPUCTL`.
 pub const REG_GSP_CPUCTL: u32 = 0x0011_0100;
+/// GSP falcon `HWCFG` (`IMEM_SIZE[8:0]`, `DMEM_SIZE[17:9]`).
+pub const REG_GSP_HWCFG: u32 = 0x0011_0108;
 /// GSP falcon `DMATRFCMD`.
 pub const REG_GSP_DMATRFCMD: u32 = 0x0011_0118;
 /// GSP falcon `CPUCTL_ALIAS`.
@@ -159,6 +165,8 @@ pub const REG_SEC2_MAILBOX1: u32 = 0x0084_0044;
 pub const REG_SEC2_HWCFG2: u32 = 0x0084_00f4;
 /// SEC2 falcon `CPUCTL`.
 pub const REG_SEC2_CPUCTL: u32 = 0x0084_0100;
+/// SEC2 falcon `HWCFG` (`IMEM_SIZE[8:0]`, `DMEM_SIZE[17:9]`).
+pub const REG_SEC2_HWCFG: u32 = 0x0084_0108;
 /// SEC2 falcon `DMATRFCMD`.
 pub const REG_SEC2_DMATRFCMD: u32 = 0x0084_0118;
 /// SEC2 falcon `CPUCTL_ALIAS`.
@@ -379,6 +387,12 @@ impl GuestBar0Model {
         Self::new_with_identity(fb_bytes, AD102_GUEST_IDENTITY)
     }
 
+    /// Create a new TU102 RTX 2080 Ti BAR0 model seeded for a guest with `fb_bytes` of VRAM.
+    #[must_use]
+    pub fn new_tu102(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, TU102_GUEST_IDENTITY)
+    }
+
     /// Create a new GB202 RTX 5090 BAR0 model seeded for a guest with `fb_bytes` of VRAM.
     #[must_use]
     pub fn new_gb202(fb_bytes: u64) -> Self {
@@ -463,6 +477,11 @@ impl GuestBar0Model {
     /// preserving the guest-visible identity profile selected at construction.
     pub fn reset(&mut self) {
         *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
+    }
+
+    #[must_use]
+    const fn is_turing(&self) -> bool {
+        ((self.guest_id.bar0_pmc_boot_42 >> 24) & 0x3f) == 0x16
     }
 
     #[must_use]
@@ -565,6 +584,8 @@ impl GuestBar0Model {
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
+            0x0000_0140 if self.is_turing() => Some(0), // NV_PMC_INTR_EN(0) (legacy PMC intr)
+            REG_GSP_ENGINE => Some(0),
             REG_PFB_NISO_FLUSH_SYSMEM_ADDR => Some(self.pfb_niso_flush_sysmem_lo),
             REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI => Some(self.pfb_niso_flush_sysmem_hi),
             0x0000_05e0 if self.is_gb20b() => Some(0x0000_00ff),
@@ -624,10 +645,12 @@ impl GuestBar0Model {
 
             REG_PCIE_LINK_CAP => Some(0x103),
             REG_PCIE_LINK_CTRL => Some(0x0103_0000),
+            0x0000_0084 if self.is_turing() => Some(0x103),
+            0x0000_0088 if self.is_turing() => Some(0x0103_0000),
 
             REG_LOCAL_MEMORY_RANGE => Some(self.local_memory_range),
             REG_USABLE_FB_SIZE_MB => Some(self.usable_fb_mb),
-            REG_GFW_BOOT_PLM | REG_GSP_DEBUG_FUSE => Some(1),
+            REG_GFW_BOOT_PLM | REG_GSP_DEBUG_FUSE | REG_TU102_FUSE_GSP_DEBUG_DIS => Some(1),
             REG_GFW_BOOT_PROGRESS => Some(0xff),
             REG_BSI_SECURE_SCRATCH_15 if self.is_ada() => {
                 Some(BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE)
@@ -651,14 +674,36 @@ impl GuestBar0Model {
                     Some(GA102_HWCFG2_SEED)
                 }
             }
+            REG_GSP_HWCFG | REG_SEC2_HWCFG if self.is_turing() => Some(0x0002_0100),
+            0x0007_0010
+            | 0x0011_010c
+            | 0x0011_0610
+            | 0x0011_0624
+            | 0x0084_010c
+            | 0x0084_03c0
+            | 0x0084_0624
+            | 0x00b8_0f00
+            | 0x00b8_3028
+            | 0x00b8_302c
+            | 0x00b8_3070
+                if self.is_turing() =>
+            {
+                Some(0)
+            }
+            0x0008_a000..=0x0008_affc if self.is_turing() => Some(0),
             REG_GSP_RESET_PLM if self.is_blackwell() => Some(FALCON_RESET_PLM_ALL_ENABLED),
             REG_GSP_CPUCTL | REG_GSP_CPUCTL_ALIAS => Some(self.gsp_cpuctl),
             REG_GSP_DMATRFCMD | REG_SEC2_DMATRFCMD => Some(FALCON_DMATRFCMD_IDLE),
             REG_GSP_QUEUE_HEAD0 => Some(self.gsp_queue_head0),
             REG_GSP_QUEUE_TAIL0 => Some(self.gsp_queue_tail0),
+            REG_TU102_GSP_RISCV_STATUS => Some(if (self.gsp_riscv_cpuctl & GA10X_RISCV_ACTIVE_BIT) != 0 {
+                TU102_RISCV_STATUS_ACTIVE_BIT
+            } else {
+                0
+            }),
             REG_GSP_RISCV_CPUCTL => Some(self.gsp_riscv_cpuctl),
-            REG_GSP_RISCV_IRQMASK => Some(self.gsp_riscv_irqmask),
-            REG_GSP_RISCV_IRQDEST => Some(self.gsp_riscv_irqdest),
+            REG_GSP_RISCV_IRQMASK | REG_TU102_GSP_RISCV_IRQMASK => Some(self.gsp_riscv_irqmask),
+            REG_GSP_RISCV_IRQDEST | REG_TU102_GSP_RISCV_IRQDEST => Some(self.gsp_riscv_irqdest),
             REG_GSP_RISCV_BCR_CTRL => Some(self.gsp_riscv_bcr_ctrl | GA10X_RISCV_BCR_VALID),
 
             REG_SEC2_MAILBOX0 => Some(self.sec2_mailbox0),
@@ -821,11 +866,11 @@ impl GuestBar0Model {
                 self.gsp_queue_tail0 = val;
                 GuestTrapAction::None
             }
-            REG_GSP_RISCV_IRQMASK => {
+            REG_GSP_RISCV_IRQMASK | REG_TU102_GSP_RISCV_IRQMASK => {
                 self.gsp_riscv_irqmask = val;
                 GuestTrapAction::None
             }
-            REG_GSP_RISCV_IRQDEST => {
+            REG_GSP_RISCV_IRQDEST | REG_TU102_GSP_RISCV_IRQDEST => {
                 self.gsp_riscv_irqdest = val;
                 GuestTrapAction::None
             }
@@ -1256,6 +1301,41 @@ mod tests {
             BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE
         );
         assert_eq!(ga102.mmio_read32(REG_BSI_SECURE_SCRATCH_15, 0), 0);
+
+        // Turing TU10x/TU11x reports production debug fuse at 0x2174c, Falcon HWCFG
+        // at 0x110108/0x840108, and RISC-V status/IRQMASK/IRQDEST at 0x111240/2b4/2b8.
+        let mut rtx2080_model = GuestBar0Model::new_tu102(4u64 << 30);
+        assert_eq!(rtx2080_model.mmio_read32(REG_PMC_BOOT_0, 0), 0x1620_00a1);
+        assert_eq!(rtx2080_model.mmio_read32(REG_PMC_BOOT_42, 0), 0x162a_1000);
+        assert_eq!(rtx2080_model.mmio_read32(REG_TU102_FUSE_GSP_DEBUG_DIS, 0), 1);
+        assert_eq!(rtx2080_model.mmio_read32(REG_GSP_HWCFG, 0), 0x0002_0100);
+        assert_eq!(rtx2080_model.mmio_read32(REG_SEC2_HWCFG, 0), 0x0002_0100);
+        assert_eq!(rtx2080_model.mmio_read32(REG_TU102_GSP_RISCV_STATUS, 0), 0);
+        assert_eq!(
+            rtx2080_model.mmio_write32(REG_GSP_CPUCTL, FALCON_CPUCTL_STARTCPU),
+            GuestTrapAction::None
+        );
+        assert_eq!(rtx2080_model.state(), GuestBootState::FwsecDone);
+        let _ = rtx2080_model.mmio_write32(REG_GSP_MAILBOX0, 0x1234_0000);
+        assert_eq!(
+            rtx2080_model.mmio_write32(REG_SEC2_CPUCTL, FALCON_CPUCTL_STARTCPU),
+            GuestTrapAction::BooterLoaded {
+                rmargs_gpa: 0x1234_0000
+            }
+        );
+        assert_eq!(
+            rtx2080_model.mmio_read32(REG_TU102_GSP_RISCV_STATUS, 0),
+            TU102_RISCV_STATUS_ACTIVE_BIT
+        );
+        assert_eq!(rtx2080_model.raise_gsp_event_irq(), GuestTrapAction::RaiseMsix0);
+        assert_ne!(
+            rtx2080_model.mmio_read32(REG_TU102_GSP_RISCV_IRQMASK, 0) & FALCON_IRQ_SWGEN0,
+            0
+        );
+        assert_ne!(
+            rtx2080_model.mmio_read32(REG_TU102_GSP_RISCV_IRQDEST, 0) & FALCON_IRQ_SWGEN0,
+            0
+        );
     }
 
     #[test]

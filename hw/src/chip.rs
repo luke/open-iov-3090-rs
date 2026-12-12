@@ -45,6 +45,12 @@ use crate::gb202::{
     GB202_PMC_BOOT_0, GB202_PMC_BOOT_42, PCI_DEVICE_GB202, REG_GB202_BAR0_WINDOW,
     REG_GB202_FUSE_GSP_DEBUG_DIS, REG_GB202_THERM_I2CS_SCRATCH,
 };
+use crate::tu102::{
+    FW_TU102_BOOTER_LOAD_PATH, FW_TU102_BOOTER_UNLOAD_PATH, FW_TU102_BOOTLOADER_PATH,
+    FW_TU102_GSP_PATH, FW_TU116_BOOTER_LOAD_PATH, FW_TU116_BOOTER_UNLOAD_PATH,
+    FW_TU116_BOOTLOADER_PATH, FW_TU116_GSP_PATH, PCI_DEVICE_TU102, REG_TU102_FUSE_GSP_DEBUG_DIS,
+    REG_TU102_GSP_RISCV_STATUS, TU102_MMU_INV_TRIGGER_ALL, TU102_PMC_BOOT_0, TU102_PMC_BOOT_42,
+};
 
 // ---------------------------------------------------------------------------
 // Register read state & separate BOOT_0 / BOOT_42 decoders
@@ -333,6 +339,29 @@ pub const GB20B_REG_MAP: RegMap = RegMap {
     mmu_inv_trigger_val: MMU_INV_TRIGGER_ALL,
 };
 
+/// Turing `TU10x`/`TU11x` (`570.144`) register map sourced from [`crate::tu102`].
+pub const TU102_REG_MAP: RegMap = RegMap {
+    pmc_boot_0: REG_PMC_BOOT_0,
+    pmc_boot_42: REG_PMC_BOOT_42,
+    pbus_bar0_window: REG_PBUS_BAR0_WINDOW,
+    pramin_base: REG_PRAMIN_BASE,
+    pramin_size: PRAMIN_SIZE,
+    local_memory_range: REG_LOCAL_MEMORY_RANGE,
+    usable_fb_size_mb: 0,
+    wpr2_addr_lo: REG_WPR2_ADDR_LO,
+    wpr2_addr_hi: REG_WPR2_ADDR_HI,
+    gfw_boot_progress: REG_GFW_BOOT_PROGRESS,
+    fuse_gsp_debug_dis: REG_TU102_FUSE_GSP_DEBUG_DIS,
+    gsp_ucode_fuse0: 0,
+    sec2_ucode_fuse0: 0,
+    gsp_riscv_cpuctl: REG_TU102_GSP_RISCV_STATUS,
+    vf_doorbell: REG_VF_DOORBELL,
+    mmu_inv_lo: REG_MMU_INV_LO,
+    mmu_inv_hi: REG_MMU_INV_HI,
+    mmu_inv_trigger: REG_MMU_INV_TRIGGER,
+    mmu_inv_trigger_val: TU102_MMU_INV_TRIGGER_ALL,
+};
+
 /// Fixed firmware manifest identifier passed across the FFI boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -346,6 +375,10 @@ pub enum FirmwareManifestId {
     Gb20bR580 = 3,
     /// AD102 `570.144` (GSP ELF + RISC-V FMC bootloader + SEC2 Booter Load/Unload).
     Ad102R570_144 = 4,
+    /// TU10x (`TU102`/`TU104`/`TU106`) `570.144` (GSP ELF + bootloader + AES-128 Booter Load/Unload).
+    Tu102R570_144 = 5,
+    /// TU11x (`TU116`/`TU117`) `570.144` (GSP ELF + bootloader + AES-128 Booter Load/Unload).
+    Tu116R570_144 = 6,
 }
 
 /// Fixed firmware blob filenames for a validated [`FirmwareManifestId`].
@@ -402,6 +435,26 @@ pub const AD102_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
     fmc: None,
 };
 
+/// Turing `TU10x` (`TU102`/`TU104`/`TU106`) `570.144` firmware manifest.
+pub const TU102_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
+    id: FirmwareManifestId::Tu102R570_144,
+    gsp: FW_TU102_GSP_PATH,
+    bootloader: FW_TU102_BOOTLOADER_PATH,
+    booter_load: Some(FW_TU102_BOOTER_LOAD_PATH),
+    booter_unload: Some(FW_TU102_BOOTER_UNLOAD_PATH),
+    fmc: None,
+};
+
+/// Turing `TU11x` (`TU116`/`TU117`) `570.144` firmware manifest.
+pub const TU116_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
+    id: FirmwareManifestId::Tu116R570_144,
+    gsp: FW_TU116_GSP_PATH,
+    bootloader: FW_TU116_BOOTLOADER_PATH,
+    booter_load: Some(FW_TU116_BOOTER_LOAD_PATH),
+    booter_unload: Some(FW_TU116_BOOTER_UNLOAD_PATH),
+    fmc: None,
+};
+
 /// Look up the fixed firmware manifest for a wire `fw_manifest_id`.
 #[must_use]
 pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
@@ -413,6 +466,10 @@ pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
         Some(GB20B_FW_MANIFEST)
     } else if id == FirmwareManifestId::Ad102R570_144 as u32 {
         Some(AD102_FW_MANIFEST)
+    } else if id == FirmwareManifestId::Tu102R570_144 as u32 {
+        Some(TU102_FW_MANIFEST)
+    } else if id == FirmwareManifestId::Tu116R570_144 as u32 {
+        Some(TU116_FW_MANIFEST)
     } else {
         None
     }
@@ -475,6 +532,17 @@ pub const AD102_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     pci_rev: PCI_REV_A1,
     bar0_pmc_boot_0: AD102_PMC_BOOT_0,
     bar0_pmc_boot_42: AD102_PMC_BOOT_42,
+};
+
+/// Default Turing `TU102` (RTX 2080 Ti) guest-visible identity.
+pub const TU102_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_TU102,
+    pci_subsys_vendor: PCI_VENDOR_NVIDIA,
+    pci_subsys_device: PCI_DEVICE_TU102,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: TU102_PMC_BOOT_0,
+    bar0_pmc_boot_42: TU102_PMC_BOOT_42,
 };
 
 /// Static compile-time descriptor for a GPU chip.
@@ -581,6 +649,50 @@ pub const AD102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
     guest_id: Some(AD102_GUEST_IDENTITY),
 };
 
+/// Static descriptor for Turing `TU10x` (`TU102`/`TU104`/`TU106`, `570.144`, GMMU v2).
+pub const TU102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Tu102,
+    series: GpuSeries::Turing20,
+    profile: Some(SupportedProfile::Tu102Rtx2080Ti),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::Turing20,
+        mmu_format: MmuFormat::GmmuV2,
+        boot_protocol: BootProtocol::TuringGsp,
+        rpc_abi: RpcAbiVersion::R570_144,
+        memory_model: MemoryModel::DiscreteFb,
+        gpu_va_bits: 49,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 40,
+        bar0_min_size: BAR0_SIZE,
+        supports_rebar_bar1: false,
+    }),
+    fw_manifest: FirmwareManifestId::Tu102R570_144,
+    regs: Some(TU102_REG_MAP),
+    guest_id: Some(TU102_GUEST_IDENTITY),
+};
+
+/// Static descriptor for Turing `TU11x` (`TU116`/`TU117`, `570.144`, GMMU v2).
+pub const TU116_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Tu116,
+    series: GpuSeries::Turing20,
+    profile: Some(SupportedProfile::Tu102Rtx2080Ti),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::Turing20,
+        mmu_format: MmuFormat::GmmuV2,
+        boot_protocol: BootProtocol::TuringGsp,
+        rpc_abi: RpcAbiVersion::R570_144,
+        memory_model: MemoryModel::DiscreteFb,
+        gpu_va_bits: 49,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 40,
+        bar0_min_size: BAR0_SIZE,
+        supports_rebar_bar1: false,
+    }),
+    fw_manifest: FirmwareManifestId::Tu116R570_144,
+    regs: Some(TU102_REG_MAP),
+    guest_id: Some(TU102_GUEST_IDENTITY),
+};
+
 /// Construct a diagnostic-only (non-executable) descriptor for an unsupported chip.
 #[must_use]
 pub const fn unsupported_chip_descriptor(chip_id: ChipId) -> ChipDescriptor {
@@ -611,15 +723,50 @@ pub struct MeasuredPfResources {
 /// Map an admitted NVIDIA PCI device ID to its expected silicon die ([`ChipId`]).
 ///
 /// Sourced directly from the official NVIDIA Linux `570.144` supported-chips
-/// table cross-referenced with `pci.ids` (covering desktop, workstation, and
-/// mobile `GA10x`, `AD10x`, and `GB20x` GPUs that use the `ga102`/`ad102`/`gb202`
-/// `570.144` GSP firmware families), plus `0x2e12` (`GB20B` DGX Spark, `580.178.04`).
+/// table cross-referenced with `pci.ids` (covering desktop, workstation, server,
+/// and mobile `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` GPUs that use the
+/// `tu102`/`tu116`/`ga102`/`ad102`/`gb202` `570.144` GSP firmware families),
+/// plus `0x2e12` (`GB20B` DGX Spark, `580.178.04`).
 ///
-/// Any Turing, datacenter (`GA100`/`GH100`/`GB100`), or post-`570.144`
-/// (`GB206`/`GB207`) PCI ID returns `None` and fails closed before unbinding or MMIO access.
+/// Any pre-Turing (Pascal/Volta), datacenter (`GA100`/`GH100`/`GB100`), or
+/// post-`570.144` (`GB206`/`GB207`) PCI ID returns `None` and fails closed
+/// before unbinding or MMIO access.
 #[must_use]
 pub const fn pci_expected_chip(pci_device: u16) -> Option<ChipId> {
     match pci_device {
+        // TU102 (0x162): TITAN RTX, GeForce RTX 2080 Ti / Rev. A, CMP 50HX,
+        // Quadro RTX 6000 / 8000, Tesla T10
+        0x1e02 | 0x1e04 | 0x1e07 | 0x1e09 | 0x1e30 | 0x1e36 | 0x1e37 | 0x1e78 => {
+            Some(ChipId::Tu102)
+        }
+
+        // TU104 (0x164): GeForce RTX 2080 SUPER / 2080 / 2070 SUPER / 2060 (TU104),
+        // RTX 2080 / 2080 SUPER / 2070 SUPER Mobile & Max-Q, Quadro RTX 5000 / 4000
+        // (Desktop & Mobile), Tesla T4
+        0x1e81 | 0x1e82 | 0x1e84 | 0x1e87 | 0x1e89 | 0x1e90 | 0x1e91 | 0x1e93 | 0x1eb0
+        | 0x1eb1 | 0x1eb5 | 0x1eb6 | 0x1eb8 | 0x1ec2 | 0x1ec7 | 0x1ed0 | 0x1ed1 | 0x1ed3
+        | 0x1ef5 => Some(ChipId::Tu104),
+
+        // TU106 (0x166): GeForce RTX 2070 / 2060 SUPER / 2060 / 2060 12GB / GTX 1650 (TU106),
+        // CMP 40HX, RTX 2070 / 2060 Mobile & Max-Q, Quadro RTX 3000 Mobile
+        0x1f02 | 0x1f03 | 0x1f06 | 0x1f07 | 0x1f08 | 0x1f0a | 0x1f0b | 0x1f10 | 0x1f11
+        | 0x1f12 | 0x1f14 | 0x1f15 | 0x1f36 | 0x1f42 | 0x1f47 | 0x1f50 | 0x1f51 | 0x1f54
+        | 0x1f55 | 0x1f76 => Some(ChipId::Tu106),
+
+        // TU116 (0x168): GeForce GTX 1660 Ti / 1660 SUPER / 1660 / 1650 SUPER / 1650 (TU116),
+        // CMP 30HX, GTX 1660 Ti / 1650 Ti Mobile
+        0x2182 | 0x2184 | 0x2187 | 0x2188 | 0x2189 | 0x2191 | 0x2192 | 0x21c4 | 0x21d1 => {
+            Some(ChipId::Tu116)
+        }
+
+        // TU117 (0x167): GeForce GTX 1650 / 1630, GTX 1650 Ti / 1650 / MX550 / MX450 Mobile,
+        // T1000 / T600 / T400 / T2000 / T1200 / T550 / T500 (Desktop & Mobile)
+        0x1f82 | 0x1f83 | 0x1f91 | 0x1f95 | 0x1f96 | 0x1f97 | 0x1f98 | 0x1f99 | 0x1f9c
+        | 0x1f9d | 0x1f9f | 0x1fa0 | 0x1fb0 | 0x1fb1 | 0x1fb2 | 0x1fb6 | 0x1fb7 | 0x1fb8
+        | 0x1fb9 | 0x1fba | 0x1fbb | 0x1fbc | 0x1fdd | 0x1ff0 | 0x1ff2 | 0x1ff9 => {
+            Some(ChipId::Tu117)
+        }
+
         // GA102 (0x172): GeForce RTX 3090 Ti / 3090 / 3080 Ti / 3080 / 3070 Ti (GA102),
         // CMP 90HX, RTX A6000 / A5500 / A5000 / A4500, A40 / A10 / A10G / A10M
         0x2203 | 0x2204 | 0x2206 | 0x2207 | 0x2208 | 0x220a | 0x220d | 0x2216 | 0x2230
@@ -693,8 +840,9 @@ pub const fn pci_expected_chip(pci_device: u16) -> Option<ChipId> {
 /// Pure early PCI prefilter called immediately after BDF lookup and BEFORE
 /// power management, driver unbind, BAR1 resize, or MMIO mapping.
 ///
-/// Admits only NVIDIA PCI IDs in [`pci_expected_chip`] (`GA10x`, `GB20x`, and
-/// `GB20B`). All other PCI IDs fail closed with zero host side effects.
+/// Admits only NVIDIA PCI IDs in [`pci_expected_chip`] (`TU10x`, `TU11x`,
+/// `GA10x`, `AD10x`, `GB20x`, and `GB20B`). All other PCI IDs fail closed with
+/// zero host side effects.
 #[must_use]
 pub const fn pci_is_supported_candidate(pci_vendor: u16, pci_device: u16) -> bool {
     pci_vendor == PCI_VENDOR_NVIDIA && pci_expected_chip(pci_device).is_some()
@@ -794,6 +942,18 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
     }
 
     let (profile, base_desc, regs, guest_id) = match chip_id {
+        ChipId::Tu102 | ChipId::Tu104 | ChipId::Tu106 => (
+            SupportedProfile::Tu102Rtx2080Ti,
+            TU102_DESCRIPTOR,
+            TU102_REG_MAP,
+            host_derived_guest_id(input.pci_device, b0.raw, b42.raw),
+        ),
+        ChipId::Tu116 | ChipId::Tu117 => (
+            SupportedProfile::Tu102Rtx2080Ti,
+            TU116_DESCRIPTOR,
+            TU102_REG_MAP,
+            host_derived_guest_id(input.pci_device, b0.raw, b42.raw),
+        ),
         ChipId::Ga102 | ChipId::Ga103 | ChipId::Ga104 | ChipId::Ga106 | ChipId::Ga107 => (
             SupportedProfile::Ga102Rtx3090,
             GA102_DESCRIPTOR,
@@ -1150,11 +1310,11 @@ mod tests {
             }
         }
 
-        // 1. Known unsupported PCI IDs across 20xx Turing, datacenter GA100,
+        // 1. Known unsupported PCI IDs across Pascal GP102, datacenter GA100,
         //    post-570.144 GB206, and non-NVIDIA MUST trigger ZERO
         //    power locks, ZERO unbinds, ZERO resizes, ZERO MMIO ops, ZERO FW loads!
         for &(ven, dev) in &[
-            (0x10deu16, 0x1e04u16), // RTX 2080 Ti (TU102)
+            (0x10deu16, 0x1b06u16), // GeForce GTX 1080 Ti (GP102 Pascal)
             (0x10deu16, 0x20b0u16), // A100 (GA100 datacenter)
             (0x10deu16, 0x2d04u16), // RTX 5060 Ti (GB206 — post-570.144)
             (0x8086u16, 0x2204u16), // non-NVIDIA vendor with matching device ID
@@ -1300,9 +1460,15 @@ mod tests {
         assert_eq!(cross_spark.bus_master_enables, 0);
         assert_eq!(cross_spark.fw_requests, 0);
 
-        // 7. Family-level GA10x, AD10x & GB20x SKUs resolve to their family profile with
+        // 7. Family-level TU10x/TU11x, GA10x, AD10x & GB20x SKUs resolve to their family profile with
         //    host-derived guest identity while still rejecting cross-die mismatches.
         for &(dev, b0, b42, expect_chip, expect_profile, expect_fw_cnt) in &[
+            (0x1e04u16, 0x1620_00a1u32, 0x162a_1000u32, ChipId::Tu102, SupportedProfile::Tu102Rtx2080Ti, 4u32), // RTX 2080 Ti
+            (0x1ed3u16, 0x1640_00a1u32, 0x164a_1000u32, ChipId::Tu104, SupportedProfile::Tu102Rtx2080Ti, 4u32), // RTX 2080 SUPER Max-Q
+            (0x1eb8u16, 0x1640_00a1u32, 0x164a_1000u32, ChipId::Tu104, SupportedProfile::Tu102Rtx2080Ti, 4u32), // Tesla T4
+            (0x1f06u16, 0x1660_00a1u32, 0x166a_1000u32, ChipId::Tu106, SupportedProfile::Tu102Rtx2080Ti, 4u32), // RTX 2060 SUPER
+            (0x2182u16, 0x1680_00a1u32, 0x168a_1000u32, ChipId::Tu116, SupportedProfile::Tu102Rtx2080Ti, 4u32), // GTX 1660 Ti
+            (0x1f82u16, 0x1670_00a1u32, 0x167a_1000u32, ChipId::Tu117, SupportedProfile::Tu102Rtx2080Ti, 4u32), // GTX 1650
             (0x2206u16, 0x1720_00a1u32, 0x172a_1000u32, ChipId::Ga102, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3080
             (0x2414u16, 0x1730_00a1u32, 0x173a_1000u32, ChipId::Ga103, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3060 Ti GA103
             (0x2484u16, 0x1740_00a1u32, 0x174a_1000u32, ChipId::Ga104, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3070

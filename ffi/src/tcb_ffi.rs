@@ -1105,10 +1105,14 @@ pub unsafe extern "C" fn vgpu_bar1_layout_v1(
         } else {
             0
         },
+        // Legacy 256 MiB mode reserves a 2 MiB-aligned 2 MiB PT pool. Start the
+        // boot-time self-test scratch at offset 0 (2 MiB aligned for the 2 MiB leaf
+        // check, with PT scratch at +1 MiB strictly inside the 2 MiB pool) instead of
+        // +1 MiB (which failed 2 MiB alignment and placed +1 MiB PT scratch OOB).
         scratch_off: if l.rebar_mode {
             BAR1_REBAR_SCRATCH_OFF
         } else {
-            0x0010_0000
+            0
         },
     };
     #[allow(unsafe_code)]

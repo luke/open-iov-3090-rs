@@ -17,7 +17,7 @@ use vgpu_core::arch::{
     BootProtocol, GA102_VA_DOMAIN_LIMIT, GB202_VA_DOMAIN_LIMIT, GpuSeries, MemoryModel, MmuFormat,
     RpcAbiVersion, SupportedProfile, VGPU_PROFILE_AD102_RTX4090, VGPU_PROFILE_GA102_RTX3090,
     VGPU_PROFILE_GB10_DGX_SPARK, VGPU_PROFILE_GB202_RTX5090, VGPU_PROFILE_NONE,
-    profile_allowlist_alloc_class, profile_caps,
+    VGPU_PROFILE_TU102_RTX2080TI, profile_allowlist_alloc_class, profile_caps,
     profile_classify_alloc_kind, profile_engine_runlist_allowed, profile_from_id,
     profile_is_ce_class, profile_shadow_chan_child_allowed, profile_shadow_launch_dma_valid,
     profile_to_id, profile_va_range_in_domain,
@@ -36,22 +36,67 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
 
     // Wire ID roundtrip & fail-closed decoding for all unknown IDs.
     let p_ada = Some(SupportedProfile::Ad102Rtx4090);
+    let p_turing = Some(SupportedProfile::Tu102Rtx2080Ti);
     let p_blackwell = Some(SupportedProfile::Gb202Rtx5090);
     let p_spark = Some(SupportedProfile::Gb10DgxSpark);
     assert_eq!(profile_from_id(VGPU_PROFILE_NONE), None);
     assert_eq!(profile_from_id(VGPU_PROFILE_GA102_RTX3090), p_ampere);
     assert_eq!(profile_from_id(VGPU_PROFILE_AD102_RTX4090), p_ada);
+    assert_eq!(profile_from_id(VGPU_PROFILE_TU102_RTX2080TI), p_turing);
     assert_eq!(profile_from_id(VGPU_PROFILE_GB202_RTX5090), p_blackwell);
     assert_eq!(profile_from_id(VGPU_PROFILE_GB10_DGX_SPARK), p_spark);
     assert_eq!(profile_to_id(None), VGPU_PROFILE_NONE);
     assert_eq!(profile_to_id(p_ampere), VGPU_PROFILE_GA102_RTX3090);
     assert_eq!(profile_to_id(p_ada), VGPU_PROFILE_AD102_RTX4090);
+    assert_eq!(profile_to_id(p_turing), VGPU_PROFILE_TU102_RTX2080TI);
     assert_eq!(profile_to_id(p_blackwell), VGPU_PROFILE_GB202_RTX5090);
     assert_eq!(profile_to_id(p_spark), VGPU_PROFILE_GB10_DGX_SPARK);
     let ga102 = p_ampere;
-    for id in [5u32, 20, 30, 40, 50, 60, u32::MAX] {
+    for id in [6u32, 20, 30, 40, 50, 60, u32::MAX] {
         assert_eq!(profile_from_id(id), None);
     }
+
+    // Turing TU10x/TU11x caps & class routing (GMMU v2 49-bit VA, 570.144).
+    let turing_caps = profile_caps(SupportedProfile::Tu102Rtx2080Ti);
+    assert_eq!(turing_caps.series, GpuSeries::Turing20);
+    assert_eq!(turing_caps.mmu_format, MmuFormat::GmmuV2);
+    assert_eq!(turing_caps.boot_protocol, BootProtocol::TuringGsp);
+    assert_eq!(turing_caps.rpc_abi, RpcAbiVersion::R570_144);
+    assert_eq!(turing_caps.memory_model, MemoryModel::DiscreteFb);
+    assert_eq!(turing_caps.gpu_va_bits, 49);
+    assert_eq!(turing_caps.dma_mask_bits, 40);
+    assert_eq!(turing_caps.bar0_min_size, 0x0100_0000);
+    assert!(!turing_caps.supports_rebar_bar1);
+    assert!(profile_va_range_in_domain(p_turing, 0, GA102_VA_DOMAIN_LIMIT - 1));
+    assert!(!profile_va_range_in_domain(p_turing, 0, GA102_VA_DOMAIN_LIMIT));
+    assert!(profile_is_ce_class(p_turing, 0xc5b5));
+    assert_eq!(profile_allowlist_alloc_class(p_turing, 0xc461), Action::Emulate);
+    assert_eq!(profile_allowlist_alloc_class(p_turing, 0xc46f), Action::Forward);
+    assert_eq!(profile_allowlist_alloc_class(p_turing, 0xc5b5), Action::Forward);
+    assert_eq!(profile_allowlist_alloc_class(p_turing, 0xc597), Action::Forward);
+    assert_eq!(profile_allowlist_alloc_class(p_turing, 0xc5c0), Action::Forward);
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc46f), Some(AllocClassKind::Channel));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc5b5), Some(AllocClassKind::EngineCe));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc597), Some(AllocClassKind::EngineGr));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc5c0), Some(AllocClassKind::EngineGr));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc4b0), Some(AllocClassKind::EngineNvdec));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc4b7), Some(AllocClassKind::EngineNvenc));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc570), Some(AllocClassKind::DisplaylessReject));
+    assert_eq!(profile_classify_alloc_kind(p_turing, 0xc57d), Some(AllocClassKind::DisplaylessReject));
+    // Turing NV_PTOP_DEVICE_INFO runlist allowlist (GR/GRCE=0, NVDEC=1,6,7, NVENC=2,4, LCE2..4=8..10; SEC2=3 denied).
+    assert!(profile_engine_runlist_allowed(p_turing, 0, false, false, true, false, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 8, false, true, false, false, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 9, false, true, false, false, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 10, false, true, false, false, false));
+    assert!(!profile_engine_runlist_allowed(p_turing, 8, false, true, true, false, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 1, false, false, false, true, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 6, false, false, false, true, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 7, false, false, false, true, false));
+    assert!(profile_engine_runlist_allowed(p_turing, 2, false, false, false, false, true));
+    assert!(profile_engine_runlist_allowed(p_turing, 4, false, false, false, false, true));
+    assert!(!profile_engine_runlist_allowed(p_turing, 3, false, true, true, true, true));
+    assert!(!profile_engine_runlist_allowed(p_turing, 5, false, true, true, true, true));
+    assert!(!profile_engine_runlist_allowed(p_turing, 11, false, true, true, true, true));
 
     // Ada Lovelace AD10x caps & class routing (GMMU v2 49-bit VA, 570.144).
     let ada_caps = profile_caps(SupportedProfile::Ad102Rtx4090);

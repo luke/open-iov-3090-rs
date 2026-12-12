@@ -25,10 +25,10 @@ use vgpu_ffi::{
     VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_BOARD_CLEAN, VGPU_BOOT_STATE_BOOTER_LOADED,
     VGPU_BOOT_STATE_FWSEC_FRTS_DONE, VGPU_BOOT_STATE_INVALID, VGPU_BOOT_STATE_PREBOOT_RPCS_QUEUED,
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_GA102_RTX3090,
+    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
     VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE,
     VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_ERR_UNSUPPORTED,
-    VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
+    VGPU_FW_MANIFEST_AD102_570_144, VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
     VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_REG_STATE_FAILED,
     VGPU_REG_STATE_UNREAD, VGPU_REG_STATE_VALID, VGPU_VOL_FORCE1, VgpuAllowlistDecision,
     VgpuGuestBar0, VgpuRpcMedOpsC, VgpuRpcVmCfgC, VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle,
@@ -802,9 +802,14 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2b85), VGPU_OK); // RTX 5090 (GB202)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2c02), VGPU_OK); // RTX 5080 (GB203)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2f04), VGPU_OK); // RTX 5070 (GB205)
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_ERR_UNSUPPORTED); // RTX 4090 (AD102)
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x28a3), VGPU_ERR_UNSUPPORTED); // RTX 3050 A (AD107M)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2684), VGPU_OK); // RTX 4090 (AD102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2704), VGPU_OK); // RTX 4080 (AD103)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2786), VGPU_OK); // RTX 4070 (AD104)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2803), VGPU_OK); // RTX 4060 Ti (AD106)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2882), VGPU_OK); // RTX 4060 (AD107)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x28a3), VGPU_OK); // RTX 3050 A (AD107M)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti (TU102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x20b0), VGPU_ERR_UNSUPPORTED); // A100 (GA100)
 
     let mut info = VgpuChipInfoV1::default();
     let good = VgpuChipProbeV1 {
@@ -902,6 +907,43 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert!(fw.bootloader.starts_with(b"nvidia/ga102/gsp/bootloader-570.144.bin\0"));
     assert!(fw.booter_load.starts_with(b"nvidia/ga102/gsp/booter_load-570.144.bin\0"));
     assert!(fw.booter_unload.starts_with(b"nvidia/ga102/gsp/booter_unload-570.144.bin\0"));
+
+    // Ada Lovelace AD102 manifest paths & chip detection end-to-end.
+    unsafe {
+        assert_eq!(
+            vgpu_chip_fw_paths_v1(VGPU_FW_MANIFEST_AD102_570_144, &raw mut fw),
+            VGPU_OK
+        );
+    }
+    assert_eq!(fw.has_booter_load, 1);
+    assert_eq!(fw.has_booter_unload, 1);
+    assert_eq!(fw.has_fmc, 0);
+    assert!(fw.gsp.starts_with(b"nvidia/ad102/gsp/gsp-570.144.bin\0"));
+    assert!(fw.bootloader.starts_with(b"nvidia/ad102/gsp/bootloader-570.144.bin\0"));
+    assert!(fw.booter_load.starts_with(b"nvidia/ad102/gsp/booter_load-570.144.bin\0"));
+    assert!(fw.booter_unload.starts_with(b"nvidia/ad102/gsp/booter_unload-570.144.bin\0"));
+
+    let probe_4090 = VgpuChipProbeV1 {
+        pci_vendor: 0x10de,
+        pci_device: 0x2684,
+        boot0_state: VGPU_REG_STATE_VALID,
+        boot0_raw: 0x1920_00a1,
+        boot42_state: VGPU_REG_STATE_VALID,
+        boot42_raw: 0x192a_1000,
+    };
+    let mut info_4090 = VgpuChipInfoV1::default();
+    unsafe {
+        assert_eq!(
+            vgpu_chip_detect_v1(&raw const probe_4090, &raw mut info_4090),
+            VGPU_OK
+        );
+    }
+    assert_eq!(info_4090.profile_id, VGPU_CHIP_PROFILE_AD102_RTX4090);
+    assert_eq!(info_4090.fw_manifest_id, VGPU_FW_MANIFEST_AD102_570_144);
+    assert_eq!(info_4090.chip_id, 0x192);
+    assert_eq!(info_4090.guest_pci_device, 0x2684);
+    assert_eq!(info_4090.guest_bar0_pmc_boot_0, 0x1920_00a1);
+    assert_eq!(info_4090.guest_bar0_pmc_boot_42, 0x192a_1000);
 
     // Sibling SKU (RTX 5080 GB203) chip detection + vgpu_guest_bar0_init_chip_v1 end-to-end.
     let probe_5080 = VgpuChipProbeV1 {

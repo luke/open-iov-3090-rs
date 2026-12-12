@@ -1596,7 +1596,8 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 	mutex_unlock(&m->chan_lock);
 
 	if (((mdev_is_v3(m) && (hcls == 0xcd97u || hcls == 0xce97u)) ||
-	     (!mdev_is_v3(m) && hcls == 0xc797u)) &&
+	     (m->parent->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 && hcls == 0xc997u) ||
+	     (m->parent->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 && hcls == 0xc797u)) &&
 	    hp == 0xbaba0045u) {
 		u32 gk, expected_cnt = 0u, ok_cnt = 0u;
 		bool all_ok = true;

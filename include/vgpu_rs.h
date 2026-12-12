@@ -1310,6 +1310,7 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_PROFILE_NONE             0u
 #define VGPU_PROFILE_GA102_RTX3090    1u
 #define VGPU_PROFILE_GB202_RTX5090    2u
+#define VGPU_PROFILE_AD102_RTX4090    4u
 
 #define VGPU_MMU_FORMAT_NONE          0u
 #define VGPU_MMU_FORMAT_GMMU_V2       2u
@@ -1317,6 +1318,7 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 
 #define VGPU_BOOT_PROTO_NONE          0u
 #define VGPU_BOOT_PROTO_AMPERE_HS     2u
+#define VGPU_BOOT_PROTO_ADA_HS        3u
 #define VGPU_BOOT_PROTO_BLACKWELL_FMC 4u
 #define VGPU_BOOT_PROTO_BLACKWELL_SEC2_COT_0FB 6u
 
@@ -1327,6 +1329,7 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_FW_MANIFEST_NONE          0u
 #define VGPU_FW_MANIFEST_GA102_570_144 1u
 #define VGPU_FW_MANIFEST_GB202_570_144 2u
+#define VGPU_FW_MANIFEST_AD102_570_144 4u
 
 struct vgpu_chip_probe_v1 {
     uint16_t pci_vendor;

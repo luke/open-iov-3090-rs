@@ -26,12 +26,14 @@ use vgpu_core::arch::{
 };
 
 use crate::ga102::{
-    BAR0_SIZE, FW_BOOTER_LOAD_PATH, FW_BOOTER_UNLOAD_PATH, FW_BOOTLOADER_PATH, FW_GSP_PATH,
-    GA102_PMC_BOOT_0, GA102_PMC_BOOT_42, MMU_INV_TRIGGER_ALL, PCI_DEVICE_GA102, PCI_REV_A1,
-    PCI_VENDOR_NVIDIA, PMC_BOOT_0_ARCH_IMPL_MASK, PMC_BOOT_0_ARCH_IMPL_SHIFT, PRAMIN_SIZE,
-    REG_FUSE_GSP_DEBUG_DIS, REG_FUSE_GSP_UCODE1, REG_FUSE_SEC2_UCODE1, REG_GFW_BOOT_PROGRESS,
-    REG_GSP_RISCV_CPUCTL, REG_LOCAL_MEMORY_RANGE, REG_MMU_INV_HI, REG_MMU_INV_LO,
-    REG_MMU_INV_TRIGGER, REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0, REG_PMC_BOOT_42, REG_PRAMIN_BASE,
+    AD102_PMC_BOOT_0, AD102_PMC_BOOT_42, BAR0_SIZE, FW_AD102_BOOTER_LOAD_PATH,
+    FW_AD102_BOOTER_UNLOAD_PATH, FW_AD102_BOOTLOADER_PATH, FW_AD102_GSP_PATH, FW_BOOTER_LOAD_PATH,
+    FW_BOOTER_UNLOAD_PATH, FW_BOOTLOADER_PATH, FW_GSP_PATH, GA102_PMC_BOOT_0, GA102_PMC_BOOT_42,
+    MMU_INV_TRIGGER_ALL, PCI_DEVICE_AD102, PCI_DEVICE_GA102, PCI_REV_A1, PCI_VENDOR_NVIDIA,
+    PMC_BOOT_0_ARCH_IMPL_MASK, PMC_BOOT_0_ARCH_IMPL_SHIFT, PRAMIN_SIZE, REG_FUSE_GSP_DEBUG_DIS,
+    REG_FUSE_GSP_UCODE1, REG_FUSE_SEC2_UCODE1, REG_GFW_BOOT_PROGRESS, REG_GSP_RISCV_CPUCTL,
+    REG_LOCAL_MEMORY_RANGE, REG_MMU_INV_HI, REG_MMU_INV_LO, REG_MMU_INV_TRIGGER,
+    REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0, REG_PMC_BOOT_42, REG_PRAMIN_BASE,
     REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI, REG_WPR2_ADDR_LO, is_pri_error,
 };
 use crate::gb10::{
@@ -342,6 +344,8 @@ pub enum FirmwareManifestId {
     Gb202R570_144 = 2,
     /// GB20B `580.178.04` (GSP ELF + `"FGB1"` SEC2-COT FMC/bootloader bundle).
     Gb20bR580 = 3,
+    /// AD102 `570.144` (GSP ELF + RISC-V FMC bootloader + SEC2 Booter Load/Unload).
+    Ad102R570_144 = 4,
 }
 
 /// Fixed firmware blob filenames for a validated [`FirmwareManifestId`].
@@ -388,6 +392,16 @@ pub const GB20B_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
     fmc: Some(FW_GB20B_BUNDLE_PATH),
 };
 
+/// Ada Lovelace `AD10x` `570.144` firmware manifest.
+pub const AD102_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
+    id: FirmwareManifestId::Ad102R570_144,
+    gsp: FW_AD102_GSP_PATH,
+    bootloader: FW_AD102_BOOTLOADER_PATH,
+    booter_load: Some(FW_AD102_BOOTER_LOAD_PATH),
+    booter_unload: Some(FW_AD102_BOOTER_UNLOAD_PATH),
+    fmc: None,
+};
+
 /// Look up the fixed firmware manifest for a wire `fw_manifest_id`.
 #[must_use]
 pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
@@ -397,6 +411,8 @@ pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
         Some(GB202_FW_MANIFEST)
     } else if id == FirmwareManifestId::Gb20bR580 as u32 {
         Some(GB20B_FW_MANIFEST)
+    } else if id == FirmwareManifestId::Ad102R570_144 as u32 {
+        Some(AD102_FW_MANIFEST)
     } else {
         None
     }
@@ -448,6 +464,17 @@ pub const GB20B_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     pci_rev: PCI_REV_A1,
     bar0_pmc_boot_0: GB20B_PMC_BOOT_0,
     bar0_pmc_boot_42: GB20B_PMC_BOOT_42,
+};
+
+/// Default Ada Lovelace `AD102` (RTX 4090) guest-visible identity.
+pub const AD102_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_AD102,
+    pci_subsys_vendor: PCI_VENDOR_NVIDIA,
+    pci_subsys_device: PCI_DEVICE_AD102,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: AD102_PMC_BOOT_0,
+    bar0_pmc_boot_42: AD102_PMC_BOOT_42,
 };
 
 /// Static compile-time descriptor for a GPU chip.
@@ -532,6 +559,28 @@ pub const GB20B_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
     guest_id: Some(GB20B_GUEST_IDENTITY),
 };
 
+/// Static descriptor for Ada Lovelace `AD10x` (`570.144`, GMMU v2, Booter Load/Unload HS).
+pub const AD102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Ad102,
+    series: GpuSeries::Ada40,
+    profile: Some(SupportedProfile::Ad102Rtx4090),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::Ada40,
+        mmu_format: MmuFormat::GmmuV2,
+        boot_protocol: BootProtocol::AdaBooterHs,
+        rpc_abi: RpcAbiVersion::R570_144,
+        memory_model: MemoryModel::DiscreteFb,
+        gpu_va_bits: 49,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 40,
+        bar0_min_size: BAR0_SIZE,
+        supports_rebar_bar1: true,
+    }),
+    fw_manifest: FirmwareManifestId::Ad102R570_144,
+    regs: Some(GA102_REG_MAP),
+    guest_id: Some(AD102_GUEST_IDENTITY),
+};
+
 /// Construct a diagnostic-only (non-executable) descriptor for an unsupported chip.
 #[must_use]
 pub const fn unsupported_chip_descriptor(chip_id: ChipId) -> ChipDescriptor {
@@ -563,12 +612,11 @@ pub struct MeasuredPfResources {
 ///
 /// Sourced directly from the official NVIDIA Linux `570.144` supported-chips
 /// table cross-referenced with `pci.ids` (covering desktop, workstation, and
-/// mobile `GA10x` and `GB20x` GPUs that use the `ga102`/`gb202` `570.144` GSP
-/// firmware family), plus `0x2e12` (`GB20B` DGX Spark, `580.178.04`).
+/// mobile `GA10x`, `AD10x`, and `GB20x` GPUs that use the `ga102`/`ad102`/`gb202`
+/// `570.144` GSP firmware families), plus `0x2e12` (`GB20B` DGX Spark, `580.178.04`).
 ///
-/// Any Turing, Ada (including `AD106M`/`AD107M` RTX 3050 A Laptop), datacenter
-/// (`GA100`/`GH100`/`GB100`), or post-`570.144` (`GB206`/`GB207`) PCI ID
-/// returns `None` and fails closed before unbinding or MMIO access.
+/// Any Turing, datacenter (`GA100`/`GH100`/`GB100`), or post-`570.144`
+/// (`GB206`/`GB207`) PCI ID returns `None` and fails closed before unbinding or MMIO access.
 #[must_use]
 pub const fn pci_expected_chip(pci_device: u16) -> Option<ChipId> {
     match pci_device {
@@ -598,6 +646,33 @@ pub const fn pci_expected_chip(pci_device: u16) -> Option<ChipId> {
         | 0x25ab | 0x25ac | 0x25ad | 0x25b0 | 0x25b2 | 0x25b6 | 0x25b8 | 0x25b9 | 0x25ba
         | 0x25bb | 0x25bc | 0x25bd | 0x25e0 | 0x25e2 | 0x25e5 | 0x25ec | 0x25ed | 0x25f9
         | 0x25fa | 0x25fb => Some(ChipId::Ga107),
+
+        // AD102 (0x192): GeForce RTX 4090 / 4090 D / 4070 Ti SUPER (AD102),
+        // RTX 6000 / 5880 / 5000 Ada, L40 / L40S / L20
+        0x2684 | 0x2685 | 0x2689 | 0x26b1 | 0x26b2 | 0x26b3 | 0x26b5 | 0x26b9 | 0x26ba => {
+            Some(ChipId::Ad102)
+        }
+
+        // AD103 (0x193): GeForce RTX 4080 SUPER / 4080 / 4070 Ti SUPER / 4070 (AD103),
+        // RTX 4090 Laptop, RTX 5000 Ada Laptop / Embedded
+        0x2702 | 0x2704 | 0x2705 | 0x2709 | 0x2717 | 0x2730 | 0x2757 | 0x2770 => {
+            Some(ChipId::Ad103)
+        }
+
+        // AD104 (0x194): GeForce RTX 4070 Ti / 4070 SUPER / 4070 / 4060 Ti (AD104),
+        // RTX 4080 Laptop, RTX 4500 / 4000 / 4000 SFF Ada, L4 / L2,
+        // RTX 4000 / 3500 Ada Laptop & Embedded
+        0x2782 | 0x2783 | 0x2786 | 0x2788 | 0x27a0 | 0x27b0 | 0x27b1 | 0x27b2 | 0x27b6
+        | 0x27b8 | 0x27ba | 0x27bb | 0x27e0 | 0x27fb => Some(ChipId::Ad104),
+
+        // AD106 (0x196): GeForce RTX 4060 Ti 8GB/16GB / 4060 (AD106),
+        // RTX 4070 / 3050 A Laptop, RTX 3000 Ada Laptop
+        0x2803 | 0x2805 | 0x2808 | 0x2820 | 0x2822 | 0x2838 | 0x2860 => Some(ChipId::Ad106),
+
+        // AD107 (0x197): GeForce RTX 4060, RTX 4060 / 4050 / 3050 A Laptop,
+        // RTX 2000 / 2000E Ada, RTX 2000 / 1000 / 500 Ada Laptop & Embedded
+        0x2882 | 0x28a0 | 0x28a1 | 0x28a3 | 0x28b0 | 0x28b8 | 0x28b9 | 0x28ba | 0x28bb
+        | 0x28e0 | 0x28e1 | 0x28e3 | 0x28f8 => Some(ChipId::Ad107),
 
         // GB202 (0x1b2): GeForce RTX 5090 / 5090 D, RTX PRO 6000 Blackwell Workstation / Max-Q
         0x2b85 | 0x2b87 | 0x2bb1 | 0x2bb4 => Some(ChipId::Gb202),
@@ -728,6 +803,12 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
             } else {
                 host_derived_guest_id(input.pci_device, b0.raw, b42.raw)
             },
+        ),
+        ChipId::Ad102 | ChipId::Ad103 | ChipId::Ad104 | ChipId::Ad106 | ChipId::Ad107 => (
+            SupportedProfile::Ad102Rtx4090,
+            AD102_DESCRIPTOR,
+            GA102_REG_MAP,
+            host_derived_guest_id(input.pci_device, b0.raw, b42.raw),
         ),
         ChipId::Gb202 | ChipId::Gb203 | ChipId::Gb205 => (
             SupportedProfile::Gb202Rtx5090,
@@ -1069,14 +1150,12 @@ mod tests {
             }
         }
 
-        // 1. Known unsupported PCI IDs across 20xx, 40xx (including AD107M 3050 A),
-        //    datacenter GA100, post-570.144 GB206, and non-NVIDIA MUST trigger ZERO
+        // 1. Known unsupported PCI IDs across 20xx Turing, datacenter GA100,
+        //    post-570.144 GB206, and non-NVIDIA MUST trigger ZERO
         //    power locks, ZERO unbinds, ZERO resizes, ZERO MMIO ops, ZERO FW loads!
         for &(ven, dev) in &[
             (0x10deu16, 0x1e04u16), // RTX 2080 Ti (TU102)
             (0x10deu16, 0x20b0u16), // A100 (GA100 datacenter)
-            (0x10deu16, 0x2684u16), // RTX 4090 (AD102)
-            (0x10deu16, 0x28a3u16), // RTX 3050 A Laptop (AD107M — Ada, not Ampere!)
             (0x10deu16, 0x2d04u16), // RTX 5060 Ti (GB206 — post-570.144)
             (0x8086u16, 0x2204u16), // non-NVIDIA vendor with matching device ID
         ] {
@@ -1221,7 +1300,7 @@ mod tests {
         assert_eq!(cross_spark.bus_master_enables, 0);
         assert_eq!(cross_spark.fw_requests, 0);
 
-        // 7. Family-level GA10x & GB20x SKUs resolve to their family profile with
+        // 7. Family-level GA10x, AD10x & GB20x SKUs resolve to their family profile with
         //    host-derived guest identity while still rejecting cross-die mismatches.
         for &(dev, b0, b42, expect_chip, expect_profile, expect_fw_cnt) in &[
             (0x2206u16, 0x1720_00a1u32, 0x172a_1000u32, ChipId::Ga102, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3080
@@ -1230,6 +1309,12 @@ mod tests {
             (0x2504u16, 0x1760_00a1u32, 0x176a_1000u32, ChipId::Ga106, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3060 LHR
             (0x2584u16, 0x1770_00a1u32, 0x177a_1000u32, ChipId::Ga107, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3050 6GB
             (0x25a0u16, 0x1770_00a1u32, 0x177a_1000u32, ChipId::Ga107, SupportedProfile::Ga102Rtx3090, 4u32), // RTX 3050 Ti Mobile
+            (0x2684u16, 0x1920_00a1u32, 0x192a_1000u32, ChipId::Ad102, SupportedProfile::Ad102Rtx4090, 4u32), // RTX 4090
+            (0x2704u16, 0x1930_00a1u32, 0x193a_1000u32, ChipId::Ad103, SupportedProfile::Ad102Rtx4090, 4u32), // RTX 4080
+            (0x2786u16, 0x1940_00a1u32, 0x194a_1000u32, ChipId::Ad104, SupportedProfile::Ad102Rtx4090, 4u32), // RTX 4070
+            (0x2803u16, 0x1960_00a1u32, 0x196a_1000u32, ChipId::Ad106, SupportedProfile::Ad102Rtx4090, 4u32), // RTX 4060 Ti
+            (0x2882u16, 0x1970_00a1u32, 0x197a_1000u32, ChipId::Ad107, SupportedProfile::Ad102Rtx4090, 4u32), // RTX 4060
+            (0x28a3u16, 0x1970_00a1u32, 0x197a_1000u32, ChipId::Ad107, SupportedProfile::Ad102Rtx4090, 4u32), // RTX 3050 A Laptop (AD107M)
             (0x2bb1u16, 0x1b20_00a1u32, 0x1b2a_1000u32, ChipId::Gb202, SupportedProfile::Gb202Rtx5090, 3u32), // RTX PRO 6000
             (0x2c02u16, 0x1b30_00a1u32, 0x1b3a_1000u32, ChipId::Gb203, SupportedProfile::Gb202Rtx5090, 3u32), // RTX 5080
             (0x2f04u16, 0x1b50_00a1u32, 0x1b5a_1000u32, ChipId::Gb205, SupportedProfile::Gb202Rtx5090, 3u32), // RTX 5070

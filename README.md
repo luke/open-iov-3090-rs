@@ -20,7 +20,7 @@ Built as part of the **[User & Agents](https://userandagents.org)** community â€
 | **GeForce RTX 5090** (GB202, 32 GiB, `x86_64`) | `570.144` | 8 GiB native ReBAR EPT (`[8..248 MiB)` mmap/slot) | `570.144`: CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6 | `572.83` WDDM: `nvidia-smi` + D3D/compute | Verified (Linux + Windows dual-OS) |
 | **DGX Spark** (GB10 / GB20B, `0FB`, `aarch64`) | `580.178.04` | Unified `0FB` sysmem (`virtio-iommu-pci` + SMMUv3) | `580.178.04`: CUDA `sm_121`, Vulkan `1.4.312`, OpenGL `4.6.0` | Blocked on ABI mismatch (see below) | Verified (9 concurrent ARM64 VMs) |
 
-> **Full GPU Compatibility Matrix:** See [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the complete list of **verified GPUs** and all **98 admitted / experimental `GA10x` (RTX 30xx / A-series) and `GB20x` (RTX 50xx / PRO 6000) desktop, workstation, and mobile PCI IDs** supported by the `570.144` firmware family.
+> **Full GPU Compatibility Matrix:** See [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the complete list of **verified GPUs** and all **149 admitted / experimental `GA10x` (RTX 30xx / A-series), `AD10x` (RTX 40xx / Ada), and `GB20x` (RTX 50xx / PRO 6000) desktop, workstation, and mobile PCI IDs** supported by the `570.144` firmware family.
 
 ---
 

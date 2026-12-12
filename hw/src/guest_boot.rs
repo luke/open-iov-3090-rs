@@ -21,8 +21,10 @@ use core::cell::Cell;
 use vgpu_core::types::WIN_2M;
 
 use crate::chip::{
-    GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY, GuestIdentityProfile,
+    AD102_GUEST_IDENTITY, GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY,
+    GuestIdentityProfile,
 };
+use crate::ga102::{BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE, REG_BSI_SECURE_SCRATCH_15};
 use crate::gb10::{
     REG_PSEC_EMEMC_0, REG_PSEC_EMEMD_0, REG_PSEC_MSGQ_HEAD_0, REG_PSEC_MSGQ_TAIL_0,
     REG_PSEC_QUEUE_HEAD_0, REG_PSEC_QUEUE_TAIL_0,
@@ -371,6 +373,12 @@ impl GuestBar0Model {
         Self::new_with_identity(fb_bytes, GA102_GUEST_IDENTITY)
     }
 
+    /// Create a new AD102 RTX 4090 BAR0 model seeded for a guest with `fb_bytes` of VRAM.
+    #[must_use]
+    pub fn new_ad102(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, AD102_GUEST_IDENTITY)
+    }
+
     /// Create a new GB202 RTX 5090 BAR0 model seeded for a guest with `fb_bytes` of VRAM.
     #[must_use]
     pub fn new_gb202(fb_bytes: u64) -> Self {
@@ -455,6 +463,11 @@ impl GuestBar0Model {
     /// preserving the guest-visible identity profile selected at construction.
     pub fn reset(&mut self) {
         *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
+    }
+
+    #[must_use]
+    const fn is_ada(&self) -> bool {
+        ((self.guest_id.bar0_pmc_boot_42 >> 24) & 0x3f) == 0x19
     }
 
     #[must_use]
@@ -616,6 +629,9 @@ impl GuestBar0Model {
             REG_USABLE_FB_SIZE_MB => Some(self.usable_fb_mb),
             REG_GFW_BOOT_PLM | REG_GSP_DEBUG_FUSE => Some(1),
             REG_GFW_BOOT_PROGRESS => Some(0xff),
+            REG_BSI_SECURE_SCRATCH_15 if self.is_ada() => {
+                Some(BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE)
+            }
 
             REG_WPR2_ADDR_LO => Some(self.wpr2_lo),
             REG_WPR2_ADDR_HI => Some(self.wpr2_hi),
@@ -1229,6 +1245,17 @@ mod tests {
             rtx5080_model.mmio_read32(REG_GSP_RESET_PLM, 0),
             FALCON_RESET_PLM_ALL_ENABLED
         );
+
+        // Ada Lovelace AD10x reports scrubber handoff done on BSI_SECURE_SCRATCH_15;
+        // GA102 returns 0.
+        let rtx4090_model = GuestBar0Model::new_ad102(4u64 << 30);
+        assert_eq!(rtx4090_model.mmio_read32(REG_PMC_BOOT_0, 0), 0x1920_00a1);
+        assert_eq!(rtx4090_model.mmio_read32(REG_PMC_BOOT_42, 0), 0x192a_1000);
+        assert_eq!(
+            rtx4090_model.mmio_read32(REG_BSI_SECURE_SCRATCH_15, 0),
+            BSI_SCRATCH_15_SCRUBBER_HANDOFF_DONE
+        );
+        assert_eq!(ga102.mmio_read32(REG_BSI_SECURE_SCRATCH_15, 0), 0);
     }
 
     #[test]

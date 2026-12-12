@@ -1800,6 +1800,7 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	}
 
 	if (d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
+	    d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 ||
 	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
 		rc = vgpu_rs_mdev_init(d);
 		if (rc)
@@ -2314,10 +2315,11 @@ static int run_m3_1_full_boot(struct vgpu_rs_dev *d,
 
 	kmod_init_boot_ops(d, &mmio, &clk, &qops);
 
-	/* 1. Parse ELF (.fwimage + .fwsignature_ga10x) & bootloader desc in Rust. */
-	rc = vgpu_fw_parse_elf(fw_gsp->data, fw_gsp->size, &elf);
+	/* 1. Parse ELF (.fwimage + profile .fwsignature_*) & bootloader desc in Rust. */
+	rc = vgpu_fw_parse_elf_profile(d->chip.profile_id, fw_gsp->data, fw_gsp->size, &elf);
 	if (rc != VGPU_OK) {
-		pr_err("vgpu_rs: vgpu_fw_parse_elf failed rc=%d\n", rc);
+		pr_err("vgpu_rs: vgpu_fw_parse_elf_profile failed rc=%d (profile=%u)\n",
+		       rc, d->chip.profile_id);
 		return rc;
 	}
 	rc = vgpu_fw_parse_bootloader(fw_bl->data, fw_bl->size, &bl_desc);
@@ -2845,6 +2847,12 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	pr_info("vgpu_rs: %s CLEAN chip=0x%x series=%u profile=%u boot0=0x%08x boot42=0x%08x fb=%u MiB (lmr=0x%08x) gfw=0x%08x dbg_fuse=0x%x gsp_fuse=0x%x sec2_fuse=0x%x\n",
 		pci_name(d->pdev), d->chip.chip_id, d->chip.series, d->chip.profile_id,
 		boot0, cprobe.boot42_raw, fb_mb, lmr, gfw, dbg, gsp_fuse, sec2_fuse);
+	if (d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090) {
+		u32 sc15 = kmod_mmio_read32(d, 0x001180fcu);
+
+		pr_info("vgpu_rs: %s AD10x diag BSI_SECURE_SCRATCH_15=0x%08x (scrubber_handoff=%u)\n",
+			pci_name(d->pdev), sc15, (sc15 >> 29) & 0x7u);
+	}
 
 	rc = request_firmware(&fw_gsp, fw_paths.gsp, &d->pdev->dev);
 	if (rc)

@@ -185,6 +185,12 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_profile(
             }
             GuestBar0Model::new(fb_bytes)
         }
+        Some(SupportedProfile::Ad102Rtx4090) => {
+            if fb_bytes == 0 {
+                return VGPU_ERR_INVAL;
+            }
+            GuestBar0Model::new_ad102(fb_bytes)
+        }
         Some(SupportedProfile::Gb202Rtx5090) => {
             if fb_bytes == 0 {
                 return VGPU_ERR_INVAL;
@@ -253,6 +259,21 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_chip_v1(
                         | ChipId::Ga104
                         | ChipId::Ga106
                         | ChipId::Ga107
+                )
+            {
+                return VGPU_ERR_INVAL;
+            }
+            fb_bytes
+        }
+        SupportedProfile::Ad102Rtx4090 => {
+            if fb_bytes == 0
+                || !matches!(
+                    chip_id,
+                    ChipId::Ad102
+                        | ChipId::Ad103
+                        | ChipId::Ad104
+                        | ChipId::Ad106
+                        | ChipId::Ad107
                 )
             {
                 return VGPU_ERR_INVAL;

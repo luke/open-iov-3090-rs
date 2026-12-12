@@ -2,10 +2,10 @@
 
 `open-iov-rs` admits NVIDIA GPUs strictly by matching **both** the PCI Vendor/Device ID and the live hardware silicon identity registers (`NV_PMC_BOOT_0` and `NV_PMC_BOOT_42`), failing closed before unbinding drivers, resizing BARs, or loading firmware on any mismatch or unsupported architecture.
 
-Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** level (`nvidia/ga102/gsp/*-570.144.bin` across Ampere `GA10x`, `nvidia/ad102/gsp/*-570.144.bin` across Ada Lovelace `AD10x`, and `nvidia/gb202/gsp/*-570.144.bin` across Blackwell `GB202`/`GB203`/`GB205`), `open-iov-rs` admits the full official NVIDIA `570.144` `GA10x`, `AD10x`, and `GB20x` families (149 discrete PCI IDs) plus the DGX Spark `GB20B` SoC (`0x2e12`).
+Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** level (`nvidia/tu102/gsp/*-570.144.bin` across Turing `TU10x`, `nvidia/tu116/gsp/*-570.144.bin` across Turing `TU11x`, `nvidia/ga102/gsp/*-570.144.bin` across Ampere `GA10x`, `nvidia/ad102/gsp/*-570.144.bin` across Ada Lovelace `AD10x`, and `nvidia/gb202/gsp/*-570.144.bin` across Blackwell `GB202`/`GB203`/`GB205`), `open-iov-rs` admits the full official NVIDIA `570.144` `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` families (231 discrete PCI IDs) plus the DGX Spark `GB20B` SoC (`0x2e12`).
 
 > [!IMPORTANT]
-> Only the **3 Verified GPUs** below have been tested end-to-end on physical hardware by the maintainers. All other admitted cards are **Experimental / Untested** — they share the same silicon architecture, GSP firmware, and GMMU format, and are admitted so the community can test them without waiting for per-SKU patches. **Please open a GitHub issue or PR with your test results (whether it worked or not!) so we can update this table.**
+> Only the **4 Verified GPUs** below have been tested end-to-end on physical hardware by the maintainers. All other admitted cards are **Experimental / Untested** — they share the same silicon architecture, GSP firmware, and GMMU format, and are admitted so the community can test them without waiting for per-SKU patches. **Please open a GitHub issue or PR with your test results (whether it worked or not!) so we can update this table.**
 
 ---
 
@@ -23,13 +23,69 @@ Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** leve
 
 | GPU | PCI ID | Silicon Die (`BOOT_42`) | VRAM / Memory Model | Firmware | Linux Guest | Windows Guest | Multi-VM Tested |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **GeForce RTX 2080 SUPER Max-Q** | `10de:1ed3` | `TU104` (`0x164`) | 8 GiB Discrete (`pci-1g/2g/4g`, legacy 256 MiB BAR1 -> `3 × 64 MiB` EPT) | `tu102` `570.144` | `570.144` (CUDA `sm_75`, 15/15 BAT + 50× stress + concurrent + 16 MiB DMA) | Untested | Single-VM verified (up to 3 slices) |
 | **GeForce RTX 3090** | `10de:2204` | `GA102` (`0x172`) | 24 GiB Discrete (`pci-1g/2g/4g/8g`, 8 GiB ReBAR EPT BAR1) | `ga102` `570.144` | `570.144` (CUDA `sm_86`, Vulkan 1.4, OpenGL 4.6, NVENC 13.0) | `572.83` WDDM (D3D11 + CUDA) | Up to 16 VMs, dual-OS |
 | **GeForce RTX 5090** | `10de:2b85` | `GB202` (`0x1b2`) | 32 GiB Discrete (`pci-1g/2g/4g/8g`, 8 GiB ReBAR EPT BAR1) | `gb202` `570.144` | `570.144` (CUDA `sm_120`, Vulkan 1.4, OpenGL 4.6) | `572.83` WDDM (`nvidia-smi` + D3D/CUDA) | Linux + Windows dual-OS |
 | **NVIDIA DGX Spark (GB10)** | `10de:2e12` | `GB20B` (`0x1bb`) | Unified `0FB` Sysmem (`aarch64`, SMMUv3 + `virtio-iommu-pci`) | `gb20b` `580.178.04` | `580.178.04` (CUDA `sm_121`, Vulkan `1.4.312`, OpenGL 4.6) | Blocked on R580/R616+ ABI mismatch | 9 concurrent ARM64 VMs |
 
 ---
 
-## 2. Admitted / Experimental — Ampere `GA10x` Family (`570.144`)
+## 2. Admitted / Experimental — Turing `TU10x` / `TU11x` Family (`570.144`)
+
+All Turing `TU10x` (`TU102`/`TU104`/`TU106`) cards use `nvidia/tu102/gsp/*-570.144.bin` (with `.fwsignature_tu10x`), and `TU11x` (`TU116`/`TU117`) cards use `nvidia/tu116/gsp/*-570.144.bin` (with `.fwsignature_tu11x`). Turing boots via pure-Rust VBIOS FWSEC V2 parsing and AES-128 SEC2 Booter-Load/Unload over direct Falcon PIO (no HS DMA / BROM required), runs 5-level GMMU v2 with legacy 256 MiB BAR1 (`3 × 64 MiB` EPT slots) or native ReBAR where supported, and enforces the Turing `NV_PTOP_DEVICE_INFO` engine runlist policy (`GR=0`, `NVDEC=1/6/7`, `NVENC=2/4`, async `CE=8..10`; `SEC2=3` and `NVJPG=5` unconditionally denied).
+
+### `TU102` (`0x162`) — 8 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:1e02` | TITAN RTX (24 GB) | Desktop | Experimental (Untested) |
+| `10de:1e04` | GeForce RTX 2080 Ti (11 GB) | Desktop | Experimental (Untested) |
+| `10de:1e07` | GeForce RTX 2080 Ti Rev. A (11 GB) | Desktop | Experimental (Untested) |
+| `10de:1e09` | CMP 50HX | Mining / Compute | Experimental (Untested) |
+| `10de:1e30` | Quadro RTX 8000 / RTX 6000 | Workstation | Experimental (Untested) |
+| `10de:1e36` | Quadro RTX 6000 | Workstation | Experimental (Untested) |
+| `10de:1e37` | Tesla T10 | Server / Data Center | Experimental (Untested) |
+| `10de:1e78` | Quadro RTX 8000 / 6000 Passive | Server / Workstation | Experimental (Untested) |
+
+### `TU104` (`0x164`) — 19 PCI IDs
+
+| PCI ID | Model | Form Factor | Status |
+| :---: | :--- | :---: | :---: |
+| `10de:1ed3` | GeForce RTX 2080 SUPER Max-Q | Mobile | **Verified** |
+| `10de:1e81` | GeForce RTX 2080 SUPER | Desktop | Experimental (Untested) |
+| `10de:1e82` | GeForce RTX 2080 | Desktop | Experimental (Untested) |
+| `10de:1e84` | GeForce RTX 2070 SUPER | Desktop | Experimental (Untested) |
+| `10de:1e87` | GeForce RTX 2080 Rev. A | Desktop | Experimental (Untested) |
+| `10de:1e89` | GeForce RTX 2060 (TU104) | Desktop | Experimental (Untested) |
+| `10de:1e90` | GeForce RTX 2080 Mobile | Mobile | Experimental (Untested) |
+| `10de:1e91` | GeForce RTX 2070 SUPER Mobile / Max-Q | Mobile | Experimental (Untested) |
+| `10de:1e93` | GeForce RTX 2080 SUPER Mobile / Max-Q | Mobile | Experimental (Untested) |
+| `10de:1eb0` | Quadro RTX 5000 (16 GB) | Workstation | Experimental (Untested) |
+| `10de:1eb1` | Quadro RTX 4000 (8 GB) | Workstation | Experimental (Untested) |
+| `10de:1eb5` | Quadro RTX 5000 Mobile / Max-Q | Mobile Workstation | Experimental (Untested) |
+| `10de:1eb6` | Quadro RTX 4000 Mobile / Max-Q | Mobile Workstation | Experimental (Untested) |
+| `10de:1eb8` | Tesla T4 (16 GB) | Server / Data Center | Experimental (Untested) |
+| `10de:1ec2` | GeForce RTX 2070 SUPER | Desktop | Experimental (Untested) |
+| `10de:1ec7` | GeForce RTX 2070 SUPER | Desktop | Experimental (Untested) |
+| `10de:1ed0` | GeForce RTX 2080 Mobile | Mobile | Experimental (Untested) |
+| `10de:1ed1` | GeForce RTX 2070 SUPER Mobile / Max-Q | Mobile | Experimental (Untested) |
+| `10de:1ef5` | Quadro RTX 5000 Mobile | Mobile Workstation | Experimental (Untested) |
+
+### `TU106` (`0x166`) — 20 PCI IDs
+
+`10de:1f02`, `10de:1f03`, `10de:1f06`, `10de:1f07`, `10de:1f08`, `10de:1f0a`, `10de:1f0b`, `10de:1f10`, `10de:1f11`, `10de:1f12`, `10de:1f14`, `10de:1f15`, `10de:1f36`, `10de:1f42`, `10de:1f47`, `10de:1f50`, `10de:1f51`, `10de:1f54`, `10de:1f55`, `10de:1f76` (RTX 2070 / 2060 SUPER / 2060 / 2060 12GB, CMP 40HX, RTX 2070/2060 Mobile & Max-Q, Quadro RTX 3000 Mobile — all Experimental / Untested).
+
+### `TU116` (`0x168`) — 9 PCI IDs
+
+`10de:2182`, `10de:2184`, `10de:2187`, `10de:2188`, `10de:2189`, `10de:2191`, `10de:2192`, `10de:21c4`, `10de:21d1` (GTX 1660 Ti / 1660 SUPER / 1660 / 1650 SUPER / 1650 TU116, CMP 30HX, GTX 1660 Ti / 1650 Ti Mobile — all Experimental / Untested; uses `nvidia/tu116/gsp/*-570.144.bin`).
+
+### `TU117` (`0x167`) — 26 PCI IDs
+
+`10de:1f82`, `10de:1f83`, `10de:1f91`, `10de:1f95`, `10de:1f96`, `10de:1f97`, `10de:1f98`, `10de:1f99`, `10de:1f9c`, `10de:1f9d`, `10de:1f9f`, `10de:1fa0`, `10de:1fb0`, `10de:1fb1`, `10de:1fb2`, `10de:1fb6`, `10de:1fb7`, `10de:1fb8`, `10de:1fb9`, `10de:1fba`, `10de:1fbb`, `10de:1fbc`, `10de:1fdd`, `10de:1ff0`, `10de:1ff2`, `10de:1ff9` (GTX 1650 / 1630, GTX 1650 Ti / MX550 / MX450 Mobile, T1000 / T600 / T400 / T2000 / T1200 / T550 / T500 — all Experimental / Untested; uses `nvidia/tu116/gsp/*-570.144.bin`).
+
+---
+
+## 3. Admitted / Experimental — Ampere `GA10x` Family (`570.144`)
 
 All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware set (`gsp`, `bootloader`, `booter_load`, `booter_unload`), Booter-Load HS boot, and 5-level GMMU v2. Mdev slice counts (`pci-1g` / `pci-2g` / `pci-4g` / `pci-8g`) are computed dynamically from the card's usable VRAM (for example, a 4 GiB card exposes `pci-1g` ×3 and `pci-2g` ×1; a 12 GiB card exposes up to `pci-8g` ×1).
 
@@ -148,7 +204,7 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 
 ---
 
-## 3. Admitted / Experimental — Ada Lovelace `AD10x` Family (`570.144`)
+## 4. Admitted / Experimental — Ada Lovelace `AD10x` Family (`570.144`)
 
 All Ada Lovelace `AD10x` cards below use the `nvidia/ad102/gsp/*-570.144.bin` firmware set (`gsp` with `.fwsignature_ad10x`, `bootloader`, `booter_load`, `booter_unload`), FWSEC-FRTS + SEC2 Booter-Load HS boot, Ada engine classes (`ADA_A` / `ADA_COMPUTE_A` / `NVC9B0` / `NVC9B7` / `NVC9D1` / `NVC9FA`), and 5-level GMMU v2.
 
@@ -233,7 +289,7 @@ All Ada Lovelace `AD10x` cards below use the `nvidia/ad102/gsp/*-570.144.bin` fi
 
 ---
 
-## 4. Admitted / Experimental — Blackwell `GB20x` Family (`570.144`)
+## 5. Admitted / Experimental — Blackwell `GB20x` Family (`570.144`)
 
 All discrete Blackwell `GB20x` cards below use the `nvidia/gb202/gsp/*-570.144.bin` firmware set (`gsp`, `bootloader`, `fmc`), FSP Chain-of-Trust boot, and 6-level GMMU v3.
 
@@ -267,26 +323,26 @@ All discrete Blackwell `GB20x` cards below use the `nvidia/gb202/gsp/*-570.144.b
 
 ---
 
-## 5. Not Currently Supported (Fail-Closed)
+## 6. Not Currently Supported (Fail-Closed)
 
 The following GPU families are **intentionally rejected** at PCI probe time (`-EOPNOTSUPP`) before driver unbind, BAR resize, or MMIO writes:
 
 | Family / Generation | Example Cards | Reason |
 | :--- | :--- | :--- |
-| **Turing (`TU10x` / `TU11x`)** | RTX 2080 Ti, RTX 2080, RTX 2070, RTX 2060, GTX 16xx | Different boot/GSP sequence (`tu102` firmware). See the original [arthurrasmusson/open-iov](https://github.com/arthurrasmusson/open-iov) PoC for TU104. |
+| **Pre-Turing (Pascal / Volta / Maxwell)** | GTX 10xx, TITAN V | No GSP-RM support. |
 | **Blackwell `GB206` / `GB207`** | RTX 5060 Ti, RTX 5060, RTX 5050 | Not supported by NVIDIA `570.144` GSP firmware (requires newer R575+ firmware ABI). |
 | **Data Center Compute (`GA100`, `GH100`, `GB100`/`GB102`)** | A100, H100, H200, B200 | Different hardware architecture / MIG / Hopper-Blackwell datacenter boot path. |
 
 ---
 
-## 6. How to Test Your GPU & Submit a Report
+## 7. How to Test Your GPU & Submit a Report
 
-1. Confirm host prerequisites: Linux kernel `>= 6.13` and `570.144` GSP firmware installed under `/lib/firmware/nvidia/ga102/gsp/` (for `GA10x`), `/lib/firmware/nvidia/ad102/gsp/` (for `AD10x`), or `/lib/firmware/nvidia/gb202/gsp/` (for `GB20x`).
+1. Confirm host prerequisites: Linux kernel `>= 6.13` and `570.144` GSP firmware installed under `/lib/firmware/nvidia/tu102/gsp/` (for `TU10x`), `/lib/firmware/nvidia/tu116/gsp/` (for `TU11x`), `/lib/firmware/nvidia/ga102/gsp/` (for `GA10x`), `/lib/firmware/nvidia/ad102/gsp/` (for `AD10x`), or `/lib/firmware/nvidia/gb202/gsp/` (for `GB20x`).
 2. Check your card's PCI ID and firmware:
    ```bash
    lspci -nn | grep -i nvidia
    uname -r
-   ls -la /lib/firmware/nvidia/{ga102,ad102,gb202}/gsp/*570.144*
+   ls -la /lib/firmware/nvidia/{tu102,tu116,ga102,ad102,gb202}/gsp/*570.144*
    ```
 3. Build, load, create a slice, test a guest (`570.144` Linux or `572.83` Windows), and unload cleanly using [`scripts/vgpu-rs-ctl.sh`](../scripts/vgpu-rs-ctl.sh):
    ```bash

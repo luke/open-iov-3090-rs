@@ -712,11 +712,13 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
 				m->vm_id, ch->ho, guest_tok, host_tok, irc);
 		}
-	} else if (!mdev_is_v3(m) && !ch->token_bound && ch->is_phys_ce &&
+	} else if (!mdev_is_v3(m) &&
+		   m->parent->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI &&
+		   !ch->token_bound && ch->is_phys_ce &&
 		   ch->ho == 0x2u && (ch->flags & 0x200000u)) {
-		/* GA102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
-		 * On GB202, leave unbound until the first doorbell so the hardware-selected runlist +
-		 * bit-30 RUNLIST_DOORBELL_ENABLE is bound & locked via vgpu_profile_engine_runlist_v1. */
+		/* GA102/AD102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
+		 * On TU102 (async LCE runlists 8..10) and GB202, leave unbound until the first doorbell so the
+		 * hardware-selected runlist is bound & locked via vgpu_profile_engine_runlist_v1. */
 		u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
 		u32 vm_chid_off = (m->vm_id > 1u) ? ((m->vm_id - 1u) * 128u) : 0u;
 		u32 guest_tok = 0x00010000u | (guest_chid & 0xffffu);
@@ -1060,6 +1062,7 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	m->bar1_revoked = true;
 	m->bar1_pd3e = 0;
+	m->bar1_pd3e_from_base = false;
 	m->bar2_pd3e = 0;
 	m->bar_root_epoch++;
 	atomic_inc(&m->bar_tlb_gen);
@@ -1083,6 +1086,14 @@ static uint32_t mdev_rpc_unload_guest_cb(void *vctx)
 		unsigned long bflags;
 		spin_lock_irqsave(&m->bar0_lock, bflags);
 		(void)vgpu_guest_bar0_mark_gb202_halted(m->bar0_model);
+		spin_unlock_irqrestore(&m->bar0_lock, bflags);
+	} else {
+		unsigned long bflags;
+		struct vgpu_guest_trap_action act;
+		spin_lock_irqsave(&m->bar0_lock, bflags);
+		/* Signal LIBOS_INTERRUPT_PROCESSOR_SUSPENDED in GSP_MAILBOX0 so
+		 * guest kgspWaitForProcessorSuspend_TU102 returns immediately. */
+		(void)vgpu_guest_bar0_write32(m->bar0_model, 0x00110040u, 0x80000000u, &act);
 		spin_unlock_irqrestore(&m->bar0_lock, bflags);
 	}
 	return mdev_restart_admission_after_reset(m) ? 1u : 0u;
@@ -1478,8 +1489,19 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 			if (!ch->inst_is_sys && ch->inst_base) {
 				set_bit((unsigned long)(((ch->inst_base + 0x200u) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
-				set_bit((unsigned long)(((ch->inst_base + 0x207u) >> 12) & 0xfffULL),
+				set_bit((unsigned long)(((ch->inst_base + 0x69fu) >> 12) & 0xfffULL),
 					m->inst_pdb_bloom);
+			}
+			/* If this channel joins a TSG, GSP-RM may update sibling channels'
+			 * NV_RAMIN_SC_PAGE_DIR_BASE(0..63); re-sync their mirrored PDBs once. */
+			if (ch->hp && ch->hp != ch->h_dev) {
+				u32 si;
+				for (si = 0; si < m->chan_hi_water; si++) {
+					struct vgpu_guest_chan *s = &m->chans[si];
+					if (s != ch && s->active &&
+					    s->hc == ch->hc && s->hp == ch->hp)
+						s->mirror_installed = false;
+				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
@@ -1597,7 +1619,8 @@ static void mdev_rpc_alloc_engine_post_cb(void *vctx, uint32_t hc, uint32_t hp,
 
 	if (((mdev_is_v3(m) && (hcls == 0xcd97u || hcls == 0xce97u)) ||
 	     (m->parent->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 && hcls == 0xc997u) ||
-	     (m->parent->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 && hcls == 0xc797u)) &&
+	     (m->parent->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 && hcls == 0xc797u) ||
+	     (m->parent->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI && hcls == 0xc597u)) &&
 	    hp == 0xbaba0045u) {
 		u32 gk, expected_cnt = 0u, ok_cnt = 0u;
 		bool all_ok = true;
@@ -2586,11 +2609,50 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 		ch->pd3_cache_gen = 0;
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
 		if (ch->shadow && ch->shadow->hw_inst_cpu) {
+			u32 sci;
 			memset((u8 *)ch->shadow->hw_inst_cpu + 0x200u, 0, 8u);
+			for (sci = 0; sci < 64u; sci++) {
+				u32 inv[2] = { 0x00000001u, 0u };
+				memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, inv, 8u);
+			}
 			dma_wmb();
 		} else if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
 			memset((u8 *)ch->hw_inst_cpu + 0x200u, 0, 8u);
+			if (ch->hw_inst_sz >= 0x6a0u) {
+				u32 sci;
+				for (sci = 0; sci < 64u; sci++) {
+					u32 inv[2] = { 0x00000001u, 0u };
+					memcpy((u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, inv, 8u);
+				}
+			}
 			dma_wmb();
+		} else if (!ch->inst_is_sys && ch->inst_base && m->parent) {
+			struct vgpu_rs_dev *d = m->parent;
+			u32 zero[2] = { 0u, 0u };
+			if (mdev_fbheap_in_slice(d, &m->slice,
+						 m->slice.base + ch->inst_base + 0x200u, 8u))
+				(void)vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + 0x200u,
+							   zero, sizeof(zero), true);
+			if (mdev_fbheap_in_slice(d, &m->slice,
+						 m->slice.base + ch->inst_base + 0x2a0u, 0x400u)) {
+				u32 blk;
+				for (blk = 0; blk < 16u; blk++) {
+					u32 sc_chunk[16];
+					u64 off = ch->inst_base + 0x2a0u + (u64)blk * 64ULL;
+					u32 j;
+					if (vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+								 sc_chunk, sizeof(sc_chunk),
+								 false) != 0)
+						break;
+					for (j = 0; j < 4u; j++) {
+						sc_chunk[j * 4u] = 0x00000001u;
+						sc_chunk[j * 4u + 1u] = 0u;
+					}
+					(void)vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+								   sc_chunk, sizeof(sc_chunk),
+								   true);
+				}
+			}
 		}
 	}
 	atomic_inc(&m->va_tlb_gen);
@@ -3131,6 +3193,7 @@ int vgpu_rs_gsp_thread(void *data)
 				spin_lock_irqsave(&m->bar_root_lock, rflags);
 				m->bar1_revoked = true;
 				m->bar1_pd3e = 0;
+				m->bar1_pd3e_from_base = false;
 				m->bar2_pd3e = 0;
 				m->bar_root_epoch++;
 				atomic_inc(&m->bar_tlb_gen);

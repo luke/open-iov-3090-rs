@@ -235,6 +235,7 @@ struct vgpu_rs_mdev {
 	bool bar1_has_mapped_vram;
 	bool bar1_has_pt_overlap; /* pt_lock writer / acquire-release reader: skips pt_list scan on doorbell when false */
 	bool bar1_revoked;
+	bool bar1_pd3e_from_base; /* bar_root_lock: true iff bar1_pd3e was latched from slice.size - 2 MiB */
 	spinlock_t bar_root_lock;  /* atomic BAR1/BAR2 root + revocation + epoch (Astra R9 #3) */
 	u32 bar_root_epoch;
 	u32 xp_cya1;
@@ -472,6 +473,8 @@ struct vgpu_rs_mdev {
 		u32 ho;
 		u32 eng_type;
 	} tsgs[128];
+	u32 tu102_preempt_hc[128]; /* chan_lock scratch for mdev_sync_all_vas Turing TSG preempts */
+	u32 tu102_preempt_hp[128];
 	u32 emul_golden_hc;
 	u32 emul_golden_ho;
 	struct work_struct shadow_rescan_work;

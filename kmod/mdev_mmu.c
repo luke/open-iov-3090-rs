@@ -1327,7 +1327,8 @@ static int mdev_snapshot_and_mirror_pd3_locked(struct vgpu_rs_mdev *m,
 static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			      u64 pre_mirrored_pa, bool pre_mirrored_sys,
 			      u64 pre_mirrored_pd3_dma, u64 pre_mirror_gen,
-			      u64 *out_mirror_gen, bool *out_fast_hit)
+			      u64 *out_mirror_gen, bool *out_fast_hit,
+			      bool *out_inst_updated)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_vas_mirror_result mres;
@@ -1340,6 +1341,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	bool pdb_valid, pdb_unset;
 	int snap_rc;
 
+	if (out_inst_updated)
+		*out_inst_updated = false;
 	if (!ch || !ch->active || !ch->inst_base)
 		return 0;
 
@@ -1518,14 +1521,37 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		new_pdb[1] = (u32)(install_pd3_dma >> 32);
 		if (ch->shadow && ch->shadow->hw_inst_cpu) {
 			u32 cur_pdb[2];
+			u32 sci;
+			bool sc_dirty = false;
+
 			memcpy(cur_pdb, (const u8 *)ch->shadow->hw_inst_cpu + 0x200u, 8u);
 			if (!need_install && (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
 				pr_warn("vgpu_rs[vm%u]: SHADOW hw_inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
 					m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
 				need_install = true;
 			}
+			/* GSP-RM also populates NV_RAMIN_SC_PAGE_DIR_BASE(0..63) at hw_inst+0x2a0
+			 * with the non-shadowed h_pd3 during channel alloc / SET_PAGE_DIRECTORY.
+			 * Keep every valid subcontext PDB synchronized with priv_pd3 (new_pdb) so
+			 * HOST PBDMA on Turing/Volta+ never walks h_pd3 (missing 0xff_e000_0000). */
+			for (sci = 0; sci < 64u; sci++) {
+				u32 sc_cur[2];
+				memcpy(sc_cur, (const u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, 8u);
+				if ((sc_cur[0] & 3u) != 1u &&
+				    (sc_cur[0] != new_pdb[0] || sc_cur[1] != new_pdb[1])) {
+					sc_dirty = true;
+					break;
+				}
+			}
+			if (sc_dirty)
+				need_install = true;
 			if (need_install) {
 				memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x200u, new_pdb, 8u);
+				for (sci = 0; sci < 64u; sci++) {
+					u32 sc_lo = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u);
+					if ((sc_lo & 3u) != 1u)
+						memcpy((u8 *)ch->shadow->hw_inst_cpu + 0x2a0u + sci * 16u, new_pdb, 8u);
+				}
 				dma_wmb();
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
@@ -1535,6 +1561,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					atomic_set(&m->pt_vram_dirty, 1);
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
+				if (out_inst_updated)
+					*out_inst_updated = true;
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install)
@@ -1546,14 +1574,38 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 		if (ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
 			u32 cur_pdb[2];
+			bool sc_dirty = false;
+
 			memcpy(cur_pdb, (const u8 *)ch->hw_inst_cpu + 0x200u, 8u);
 			if (!need_install && (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
 				pr_warn("vgpu_rs[vm%u]: 0FB hw_inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
 					m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
 				need_install = true;
 			}
+			if (ch->hw_inst_sz >= 0x6a0u) {
+				u32 sci;
+				for (sci = 0; sci < 64u; sci++) {
+					u32 sc_cur[2];
+					memcpy(sc_cur, (const u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, 8u);
+					if ((sc_cur[0] & 3u) != 1u &&
+					    (sc_cur[0] != new_pdb[0] || sc_cur[1] != new_pdb[1])) {
+						sc_dirty = true;
+						break;
+					}
+				}
+			}
+			if (sc_dirty)
+				need_install = true;
 			if (need_install) {
 				memcpy((u8 *)ch->hw_inst_cpu + 0x200u, new_pdb, 8u);
+				if (ch->hw_inst_sz >= 0x6a0u) {
+					u32 sci;
+					for (sci = 0; sci < 64u; sci++) {
+						u32 sc_lo = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u);
+						if ((sc_lo & 3u) != 1u)
+							memcpy((u8 *)ch->hw_inst_cpu + 0x2a0u + sci * 16u, new_pdb, 8u);
+					}
+				}
 				dma_wmb();
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
@@ -1583,6 +1635,44 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					mutex_unlock(&m->pt_lock);
 					return -EIO;
 				}
+				/* Also synchronize all valid NV_RAMIN_SC_PAGE_DIR_BASE(0..63)
+				 * slots (+0x2a0..+0x69f) on unshadowed discrete-FB channels so
+				 * subcontext PDBs cannot point to unmirrored/forged page tables. */
+				if (mdev_fbheap_in_slice(d, &m->slice,
+							 m->slice.base + ch->inst_base + 0x2a0u,
+							 0x400u)) {
+					u32 blk;
+					for (blk = 0; blk < 16u; blk++) {
+						u32 sc_chunk[16];
+						u64 off = ch->inst_base + 0x2a0u + (u64)blk * 64ULL;
+						bool dirty = false;
+						u32 j;
+
+						if (vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+									 sc_chunk, sizeof(sc_chunk),
+									 false) != 0) {
+							mutex_unlock(&m->pt_lock);
+							return -EIO;
+						}
+						for (j = 0; j < 4u; j++) {
+							u32 idx = j * 4u;
+							if ((sc_chunk[idx] & 3u) != 1u &&
+							    (sc_chunk[idx] != new_pdb[0] ||
+							     sc_chunk[idx + 1u] != new_pdb[1])) {
+								sc_chunk[idx] = new_pdb[0];
+								sc_chunk[idx + 1u] = new_pdb[1];
+								dirty = true;
+							}
+						}
+						if (dirty &&
+						    vgpu_rs_phys_vram_rw(d, m->slice.base + off,
+									 sc_chunk, sizeof(sc_chunk),
+									 true) != 0) {
+							mutex_unlock(&m->pt_lock);
+							return -EIO;
+						}
+					}
+				}
 				ch->mirror_pd3_dma = mres.pd3_dma;
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (memcmp(ch->guest_pdb, snap_pdb, sizeof(snap_pdb)) == 0)
@@ -1591,6 +1681,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					atomic_set(&m->pt_vram_dirty, 1);
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
+				if (out_inst_updated)
+					*out_inst_updated = true;
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install)
@@ -1627,11 +1719,71 @@ int mdev_mirror_pd3_root(struct vgpu_rs_mdev *m, u64 gpa, bool pdb_sys,
 	return 0;
 }
 
+/* On Turing (TU10x), when a channel is allocated into an already-scheduled TSG
+ * without DELAY_CHANNEL_SCHEDULING, GSP-RM immediately binds its instance block
+ * and schedules it on HOST/CE while hw_inst still holds the non-shadowed h_pd3.
+ * Updating hw_inst+0x200 / +0x2a0 in RAM + flushing MMU does not make HOST/CE
+ * drop the cached instance-block bind; a synchronous TSG preempt (NVA06C_CTRL_CMD_PREEMPT)
+ * forces HOST/CE to reload hw_inst (with priv_pd3) on the next doorbell while
+ * leaving the TSG enabled and scheduled. */
+static void mdev_tu102_preempt_tsg_locked(struct vgpu_rs_mdev *m, u32 hc, u32 hp)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	bool is_tsg = false;
+	u32 ti, host_hc = 0u, host_cls = 0u;
+	u8 req[32];
+	u8 rsp[64];
+	u32 rpc_res = 0u;
+	size_t rsp_len = 0;
+	int prc;
+
+	lockdep_assert_held(&m->chan_lock);
+	if (!d || d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI || !hp)
+		return;
+	for (ti = 0; ti < ARRAY_SIZE(m->tsgs); ti++) {
+		if (m->tsgs[ti].active && m->tsgs[ti].hc == hc &&
+		    m->tsgs[ti].ho == hp) {
+			is_tsg = true;
+			break;
+		}
+	}
+	if (!is_tsg)
+		return;
+	mutex_lock(&m->map_lock);
+	if (m->hmap &&
+	    vgpu_handlemap_lookup(m->hmap, m->vm_id, m->generation,
+				  hc, &host_hc, &host_cls) != VGPU_OK)
+		host_hc = 0u;
+	mutex_unlock(&m->map_lock);
+	if (!host_hc)
+		return;
+
+	memset(req, 0, sizeof(req));
+	put_unaligned_le32(host_hc, req + 0);
+	put_unaligned_le32(hp, req + 4);
+	put_unaligned_le32(0xa06c0105u, req + 8); /* NVA06C_CTRL_CMD_PREEMPT */
+	put_unaligned_le32(0u, req + 12);
+	put_unaligned_le32(8u, req + 16);       /* sizeof(NVA06C_CTRL_PREEMPT_PARAMS) */
+	put_unaligned_le32(0u, req + 20);
+	req[24] = 1u;                           /* bWait = NV_TRUE */
+	req[25] = 1u;                           /* bManualTimeout = NV_TRUE */
+	put_unaligned_le32(500000u, req + 28);  /* timeoutUs = 500 ms */
+	prc = vgpu_rs_host_raw_rpc(d, RPC_FN_GSP_RM_CONTROL, req, sizeof(req),
+				   &rpc_res, rsp, sizeof(rsp), &rsp_len);
+	if (prc != VGPU_OK || rpc_res != 0u ||
+	    (rsp_len >= 16u && get_unaligned_le32(rsp + 12) != 0u)) {
+		pr_warn("vgpu_rs[vm%u]: TU10x TSG preempt hp=0x%x failed prc=%d rpc_res=0x%x status=0x%x\n",
+			m->vm_id, hp, prc, rpc_res,
+			rsp_len >= 16u ? get_unaligned_le32(rsp + 12) : 0u);
+	}
+}
+
 int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 {
 	u32 done_cnt = 0;
 	u32 drain_claims = 0u;
 	u32 i, j;
+	u32 preempt_cnt = 0u;
 	bool need_walk = false;
 	bool any_changed = false;
 	int ret = 0;
@@ -1746,8 +1898,29 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 				}
 			}
 		}
-		rc = mdev_sync_chan_vas(m, ch, pre_pa, pre_sys, pre_dma,
-					pre_mirror_gen, &done_mirror_gen, NULL);
+		{
+			bool inst_updated = false;
+			rc = mdev_sync_chan_vas(m, ch, pre_pa, pre_sys, pre_dma,
+						pre_mirror_gen, &done_mirror_gen, NULL,
+						&inst_updated);
+			if (rc == 0 && inst_updated && ch->hp &&
+			    m->parent && m->parent->chip.profile_id == VGPU_PROFILE_TU102_RTX2080TI) {
+				bool dup = false;
+				u32 pk;
+				for (pk = 0; pk < preempt_cnt; pk++) {
+					if (m->tu102_preempt_hc[pk] == ch->hc &&
+					    m->tu102_preempt_hp[pk] == ch->hp) {
+						dup = true;
+						break;
+					}
+				}
+				if (!dup && preempt_cnt < ARRAY_SIZE(m->tu102_preempt_hp)) {
+					m->tu102_preempt_hc[preempt_cnt] = ch->hc;
+					m->tu102_preempt_hp[preempt_cnt] = ch->hp;
+					preempt_cnt++;
+				}
+			}
+		}
 		if (rc != 0) {
 			ret = rc;
 		} else {
@@ -1853,6 +2026,12 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 			m->mirror_epoch++;
 		}
 	}
+	if (ret == 0 && preempt_cnt > 0u) {
+		u32 pk;
+		for (pk = 0; pk < preempt_cnt; pk++)
+			mdev_tu102_preempt_tsg_locked(m, m->tu102_preempt_hc[pk],
+						      m->tu102_preempt_hp[pk]);
+	}
 	if (drain_claims > 0u) {
 		if (ret == 0 &&
 		    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_RECONCILE_FAIL))
@@ -1942,7 +2121,7 @@ int mdev_sync_vas_for_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 
 	vas_t0 = ktime_get_ns();
 	m->pt_any_changed = false;
-	ret = mdev_sync_chan_vas(m, ch, 0ULL, false, 0ULL, 0ULL, &done_gen, &fast_hit);
+	ret = mdev_sync_chan_vas(m, ch, 0ULL, false, 0ULL, 0ULL, &done_gen, &fast_hit, NULL);
 	if (m->pt_any_changed)
 		m->mmu_flush_pending = true;
 	if (ret != 0)
@@ -2297,6 +2476,12 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 						ch->pdb_unset = false;
 						atomic_set(&m->pt_vram_dirty, 1);
 					}
+					/* Never allow raw guest bytes into NV_RAMIN_SC_PAGE_DIR_BASE(0..63)
+					 * at inst_base + 0x2a0..+0x69f via PRAMIN/BAR1 (Astra PR28 P0). */
+					if (pa < ch->inst_base + 0x6a0ULL &&
+					    pa + len > ch->inst_base + 0x2a0ULL) {
+						any_protected = true;
+					}
 				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
@@ -2315,7 +2500,9 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 							if (!ch->active || ch->inst_is_sys || !ch->inst_base)
 								continue;
 							ps = ch->inst_base + 0x200u;
-							if (cur >= ps && cur < ps + 8ULL) {
+							if ((cur >= ps && cur < ps + 8ULL) ||
+							    (cur >= ch->inst_base + 0x2a0ULL &&
+							     cur < ch->inst_base + 0x6a0ULL)) {
 								blocked = true;
 								break;
 							}
@@ -2351,17 +2538,27 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 							atomic_inc(&m->bar_tlb_gen);
 							mdev_bar1_mark_dirty(m);
 						}
-						if (m->slice.size > 0x200000ULL && pg == m->slice.size - 0x200000ULL) {
-							/* Legacy guest write to bar1PdeBase clears cached BAR1 root and
-							 * re-enables lazy discovery atomically under bar_root_lock (Astra R10 #3). */
+						if (m->slice.size > 0x200000ULL && pg == m->slice.size - 0x200000ULL &&
+						    pa < (m->slice.size - 0x200000ULL) + 8ULL) {
+							/* Legacy guest write to bar1PdeBase[0..7] clears cached BAR1 root
+							 * ONLY when bar1_pd3e was actually latched from bar1PdeBase (or
+							 * not yet latched). On Turing, guest RM places kernel-CE USERD at
+							 * slice.size - 2 MiB while BAR1 root lives elsewhere; never wipe
+							 * an unrelated BAR1 root during concurrent BAR1 accesses. */
 							unsigned long rflags;
+							bool cleared = false;
 							spin_lock_irqsave(&m->bar_root_lock, rflags);
-							m->bar1_pd3e = 0;
-							m->bar1_revoked = false;
-							m->bar_root_epoch++;
-							atomic_inc(&m->bar_tlb_gen);
+							if (m->bar1_pd3e_from_base || m->bar1_pd3e == 0ULL) {
+								m->bar1_pd3e = 0;
+								m->bar1_pd3e_from_base = false;
+								m->bar1_revoked = false;
+								m->bar_root_epoch++;
+								atomic_inc(&m->bar_tlb_gen);
+								cleared = true;
+							}
 							spin_unlock_irqrestore(&m->bar_root_lock, rflags);
-							mdev_bar1_mark_dirty(m);
+							if (cleared)
+								mdev_bar1_mark_dirty(m);
 						} else if (test_bit(bit, m->bar1_pt_bloom)) {
 							mdev_bar1_mark_dirty(m);
 						}
@@ -2385,16 +2582,23 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
 				for (ci = 0; ci < m->chan_hi_water; ci++) {
 					const struct vgpu_guest_chan *ch = &m->chans[ci];
-					u64 pdb_start;
-					if (!ch->active || ch->inst_is_sys ||
-					    !ch->inst_base || !ch->guest_pdb_valid)
+					u64 pdb_start, sc_start;
+					if (!ch->active || ch->inst_is_sys || !ch->inst_base)
 						continue;
 					pdb_start = ch->inst_base + 0x200u;
-					if (pa < pdb_start + 8ULL && pa + len > pdb_start) {
+					if (ch->guest_pdb_valid &&
+					    pa < pdb_start + 8ULL && pa + len > pdb_start) {
 						u64 ov_lo = max(pa, pdb_start);
 						u64 ov_hi = min(pa + len, pdb_start + 8ULL);
 						memcpy((u8 *)buf + (ov_lo - pa),
 						       ch->guest_pdb + (ov_lo - pdb_start),
+						       (size_t)(ov_hi - ov_lo));
+					}
+					sc_start = ch->inst_base + 0x2a0u;
+					if (pa < sc_start + 0x400ULL && pa + len > sc_start) {
+						u64 ov_lo = max(pa, sc_start);
+						u64 ov_hi = min(pa + len, sc_start + 0x400ULL);
+						memset((u8 *)buf + (ov_lo - pa), 0,
 						       (size_t)(ov_hi - ov_lo));
 					}
 				}
@@ -2577,7 +2781,7 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 	unsigned long rflags;
 	u64 pd3e, b2, cand = 0;
 	u32 snap_epoch;
-	bool revoked;
+	bool revoked, from_base = false;
 	u64 b2_pd2 = 0, b2_pd1 = 0, b2_pd0 = 0, b2_pt = 0;
 	u64 e = 0, dual[2] = { 0, 0 }, pa = 0;
 	u32 j;
@@ -2599,8 +2803,10 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 		if (!mdev_guest_mem_rw(m, b1_base, false, &tmp_cand, 8, false)) {
 			dtag = mdev_is_v3(m) ? vgpu_gmmu_decode_pde_v3(tmp_cand, 0u, &pa)
 					     : vgpu_gmmu_decode_pde_v1(tmp_cand, 0u, &pa);
-			if (dtag >= 2u)
+			if (dtag >= 2u) {
 				cand = tmp_cand;
+				from_base = true;
+			}
 		}
 	}
 	if (!cand && !mdev_is_v3(m) && b2 && vgpu_gmmu_decode_pde_v1(b2, 0u, &b2_pd2) == 2u &&
@@ -2644,6 +2850,7 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m)
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	if (m->bar_root_epoch == snap_epoch && !m->bar1_revoked && m->bar1_pd3e == 0ULL) {
 		m->bar1_pd3e = cand;
+		m->bar1_pd3e_from_base = from_base;
 		m->bar_root_epoch++;
 		atomic_inc(&m->bar_tlb_gen);
 		pd3e = cand;
@@ -3357,6 +3564,7 @@ int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry)
 	mutex_lock(&m->pt_lock);
 	spin_lock_irqsave(&m->bar_root_lock, rflags);
 	m->bar1_pd3e = entry;
+	m->bar1_pd3e_from_base = false;
 	m->bar1_revoked = (entry == 0ULL);
 	m->bar_root_epoch++;
 	atomic_inc(&m->bar_tlb_gen);

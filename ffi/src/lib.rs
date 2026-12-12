@@ -1116,16 +1116,29 @@ pub unsafe extern "C" fn vgpu_boot_wpr_layout(
     if !out_layout.is_null() && !out_layout.is_aligned() {
         return VGPU_ERR_INVAL;
     }
-    let Some(layout) = compute_wpr_layout(fb_bytes, bootloader_size, fwimage_size) else {
-        return VGPU_ERR_INVAL;
-    };
-    if !ctx.is_null() {
+    let mut fsm_opt = None;
+    let is_turing = if ctx.is_null() {
+        false
+    } else {
         #[allow(unsafe_code)]
         // SAFETY: `fsm_mut` validates nullity, alignment, and magic.
         let fsm = match unsafe { fsm_mut(ctx) } {
             Ok(f) => f,
             Err(rc) => return rc,
         };
+        let t = fsm.profile() == vgpu_core::arch::SupportedProfile::Tu102Rtx2080Ti;
+        fsm_opt = Some(fsm);
+        t
+    };
+    let layout_opt = if is_turing {
+        vgpu_hw::tu102::compute_tu102_wpr_layout(fb_bytes, bootloader_size, fwimage_size)
+    } else {
+        compute_wpr_layout(fb_bytes, bootloader_size, fwimage_size)
+    };
+    let Some(layout) = layout_opt else {
+        return VGPU_ERR_INVAL;
+    };
+    if let Some(fsm) = fsm_opt {
         fsm.set_wpr_layout(layout);
     }
     if !out_layout.is_null() {
@@ -1136,6 +1149,14 @@ pub unsafe extern "C" fn vgpu_boot_wpr_layout(
         }
     }
     VGPU_OK
+}
+
+/// Decodes usable framebuffer bytes from `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE`
+/// (`0x100ce0`), returning `0` on invalid or PRI-error register readings.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_decode_local_memory_range(reg_val: u32) -> u64 {
+    vgpu_hw::ga102::decode_local_memory_range(reg_val).unwrap_or(0)
 }
 
 /// **Stage 3c (FWSEC-FRTS):** Brings WPR2 up on the GSP falcon and verifies

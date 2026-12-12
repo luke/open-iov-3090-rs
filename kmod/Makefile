@@ -106,7 +106,11 @@ SYMS := \
 	vgpu_gb20b_encode_fmc_boot_params vgpu_gb20b_encode_libos_args \
 	vgpu_gb20b_encode_gsp_args vgpu_gb20b_encode_system_info \
 	vgpu_gb20b_encode_registry vgpu_boot_gb20b_sec2_cot \
-	vgpu_boot_teardown_gb20b
+	vgpu_boot_teardown_gb20b \
+	vgpu_decode_local_memory_range vgpu_fw_parse_elf_chip_v1 \
+	vgpu_fw_read_vbios_fwsec_v2 vgpu_fw_stage_fwsec_v2 \
+	vgpu_fw_stage_booter_tu102 vgpu_boot_fwsec_frts_tu102 \
+	vgpu_boot_booter_load_tu102 vgpu_boot_teardown_tu102
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \

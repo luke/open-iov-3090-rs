@@ -191,6 +191,12 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_profile(
             }
             GuestBar0Model::new_ad102(fb_bytes)
         }
+        Some(SupportedProfile::Tu102Rtx2080Ti) => {
+            if fb_bytes == 0 {
+                return VGPU_ERR_INVAL;
+            }
+            GuestBar0Model::new_tu102(fb_bytes)
+        }
         Some(SupportedProfile::Gb202Rtx5090) => {
             if fb_bytes == 0 {
                 return VGPU_ERR_INVAL;
@@ -274,6 +280,21 @@ pub unsafe extern "C" fn vgpu_guest_bar0_init_chip_v1(
                         | ChipId::Ad104
                         | ChipId::Ad106
                         | ChipId::Ad107
+                )
+            {
+                return VGPU_ERR_INVAL;
+            }
+            fb_bytes
+        }
+        SupportedProfile::Tu102Rtx2080Ti => {
+            if fb_bytes == 0
+                || !matches!(
+                    chip_id,
+                    ChipId::Tu102
+                        | ChipId::Tu104
+                        | ChipId::Tu106
+                        | ChipId::Tu116
+                        | ChipId::Tu117
                 )
             {
                 return VGPU_ERR_INVAL;

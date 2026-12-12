@@ -26,9 +26,10 @@ use vgpu_ffi::{
     VGPU_BOOT_STATE_FWSEC_FRTS_DONE, VGPU_BOOT_STATE_INVALID, VGPU_BOOT_STATE_PREBOOT_RPCS_QUEUED,
     VGPU_BOOT_STATE_RM_INIT_DONE, VGPU_BOOT_STATE_TORN_DOWN, VGPU_BOOT_STATE_UNCHECKED,
     VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_CHIP_PROFILE_AD102_RTX4090, VGPU_CHIP_PROFILE_GA102_RTX3090,
-    VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE,
+    VGPU_CHIP_PROFILE_GB202_RTX5090, VGPU_CHIP_PROFILE_NONE, VGPU_CHIP_PROFILE_TU102_RTX2080TI,
     VGPU_ERR_DENIED, VGPU_ERR_DIRTY_BOARD, VGPU_ERR_INVAL, VGPU_ERR_PRI, VGPU_ERR_UNSUPPORTED,
-    VGPU_FW_MANIFEST_AD102_570_144, VGPU_FW_MANIFEST_GA102_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
+    VGPU_FW_MANIFEST_AD102_570_144, VGPU_FW_MANIFEST_GA102_570_144,
+    VGPU_FW_MANIFEST_TU102_570_144, VGPU_FW_MANIFEST_TU116_570_144, VGPU_OK, VGPU_POLICY_ENFORCED,
     VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY, VGPU_REG_STATE_FAILED,
     VGPU_REG_STATE_UNREAD, VGPU_REG_STATE_VALID, VGPU_VOL_FORCE1, VgpuAllowlistDecision,
     VgpuGuestBar0, VgpuRpcMedOpsC, VgpuRpcVmCfgC, VgpuFbHeap, VgpuScrubTicket, VgpuSliceHandle,
@@ -808,7 +809,13 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2803), VGPU_OK); // RTX 4060 Ti (AD106)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2882), VGPU_OK); // RTX 4060 (AD107)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x28a3), VGPU_OK); // RTX 3050 A (AD107M)
-    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_ERR_UNSUPPORTED); // RTX 2080 Ti (TU102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1e04), VGPU_OK); // RTX 2080 Ti (TU102)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1ed3), VGPU_OK); // RTX 2080 SUPER Max-Q (TU104)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1eb8), VGPU_OK); // Tesla T4 (TU104GL)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1f06), VGPU_OK); // RTX 2060 SUPER (TU106)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x2182), VGPU_OK); // GTX 1660 Ti (TU116)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1f82), VGPU_OK); // GTX 1650 (TU117)
+    assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x1b06), VGPU_ERR_UNSUPPORTED); // GTX 1080 Ti (GP102)
     assert_eq!(vgpu_pci_candidate_v1(0x10de, 0x20b0), VGPU_ERR_UNSUPPORTED); // A100 (GA100)
 
     let mut info = VgpuChipInfoV1::default();
@@ -944,6 +951,55 @@ fn chip_detect_and_fw_paths_ffi_fail_closed_and_match_ga102() {
     assert_eq!(info_4090.guest_pci_device, 0x2684);
     assert_eq!(info_4090.guest_bar0_pmc_boot_0, 0x1920_00a1);
     assert_eq!(info_4090.guest_bar0_pmc_boot_42, 0x192a_1000);
+
+    // Turing TU10x & TU11x manifest paths & chip detection end-to-end.
+    unsafe {
+        assert_eq!(
+            vgpu_chip_fw_paths_v1(VGPU_FW_MANIFEST_TU102_570_144, &raw mut fw),
+            VGPU_OK
+        );
+    }
+    assert_eq!(fw.has_booter_load, 1);
+    assert_eq!(fw.has_booter_unload, 1);
+    assert_eq!(fw.has_fmc, 0);
+    assert!(fw.gsp.starts_with(b"nvidia/tu102/gsp/gsp-570.144.bin\0"));
+    assert!(fw.bootloader.starts_with(b"nvidia/tu102/gsp/bootloader-570.144.bin\0"));
+    assert!(fw.booter_load.starts_with(b"nvidia/tu102/gsp/booter_load-570.144.bin\0"));
+    assert!(fw.booter_unload.starts_with(b"nvidia/tu102/gsp/booter_unload-570.144.bin\0"));
+    unsafe {
+        assert_eq!(
+            vgpu_chip_fw_paths_v1(VGPU_FW_MANIFEST_TU116_570_144, &raw mut fw),
+            VGPU_OK
+        );
+    }
+    assert!(fw.booter_load.starts_with(b"nvidia/tu116/gsp/booter_load-570.144.bin\0"));
+    assert!(fw.booter_unload.starts_with(b"nvidia/tu116/gsp/booter_unload-570.144.bin\0"));
+
+    let probe_2080s = VgpuChipProbeV1 {
+        pci_vendor: 0x10de,
+        pci_device: 0x1ed3,
+        boot0_state: VGPU_REG_STATE_VALID,
+        boot0_raw: 0x1640_00a1,
+        boot42_state: VGPU_REG_STATE_VALID,
+        boot42_raw: 0x164a_1000,
+    };
+    let mut info_2080s = VgpuChipInfoV1::default();
+    unsafe {
+        assert_eq!(
+            vgpu_chip_detect_v1(&raw const probe_2080s, &raw mut info_2080s),
+            VGPU_OK
+        );
+    }
+    assert_eq!(info_2080s.profile_id, VGPU_CHIP_PROFILE_TU102_RTX2080TI);
+    assert_eq!(info_2080s.fw_manifest_id, VGPU_FW_MANIFEST_TU102_570_144);
+    assert_eq!(info_2080s.chip_id, 0x164);
+    assert_eq!(info_2080s.reg_fuse_gsp_debug_dis, 0x0002_174c);
+    assert_eq!(info_2080s.reg_gsp_riscv_cpuctl, 0x0011_1240);
+    assert_eq!(info_2080s.reg_usable_fb_size_mb, 0);
+    assert_eq!(info_2080s.supports_rebar_bar1, 0);
+    assert_eq!(info_2080s.guest_pci_device, 0x1ed3);
+    assert_eq!(info_2080s.guest_bar0_pmc_boot_0, 0x1640_00a1);
+    assert_eq!(info_2080s.guest_bar0_pmc_boot_42, 0x164a_1000);
 
     // Sibling SKU (RTX 5080 GB203) chip detection + vgpu_guest_bar0_init_chip_v1 end-to-end.
     let probe_5080 = VgpuChipProbeV1 {

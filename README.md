@@ -12,6 +12,30 @@ Built as part of the **[User & Agents](https://userandagents.org)** community �
 
 ---
 
+## Help Us Test Your GPU ([`v0.7.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.2))
+
+> [!TIP]
+> **Have an NVIDIA RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
+
+So far we have verified **3 GPUs** on real hardware (**RTX 3090**, **RTX 5090**, and **NVIDIA DGX Spark GB10**). In **[`v0.7.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.2)**, we enabled family-level experimental admission for **149 discrete NVIDIA `570.144` PCI IDs** across desktop, workstation, and mobile cards so you can test directly without waiting for per-SKU patches:
+
+- **Verified on real hardware:** GeForce RTX 3090 (`GA102`), GeForce RTX 5090 (`GB202`), NVIDIA DGX Spark GB10 (`GB20B`, `aarch64`)
+- **Needs community testing (experimental / untested):**
+  - **RTX 30-series / Ampere (`GA10x`, 85 PCI IDs):** RTX 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / 3050, RTX A6000–A400, A40/A10/A16, and 30xx Laptop GPUs
+  - **RTX 40-series / Ada Lovelace (`AD10x`, 51 PCI IDs):** RTX 4090 / 4080 / 4070 / 4060 / 4050, RTX 6000–2000 Ada, L40S/L4, and 40xx Laptop GPUs *(no physical 40-series GPU has been tested by the maintainers yet)*
+  - **RTX 50-series / Blackwell (`GB20x`, 13 PCI IDs):** RTX 5080 / 5070 Ti / 5070, RTX PRO 6000 Blackwell, and 50xx Laptop GPUs
+- **Not supported yet (fail-closed):** RTX 20xx / GTX 16xx (`TU10x`), RTX 5060 / 5050 (`GB206`/`GB207`, post-`570.144`), and datacenter compute (`A100`/`H100`/`B200`)
+
+**How to try it & report back:**
+1. Grab the prebuilt DKMS bundle from **[Release `v0.7.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.2)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
+2. Load, create a slice, boot a guest (`570.144` Linux or `572.83` Windows), and unload using `./scripts/vgpu-rs-ctl.sh`.
+3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
+   - `lspci -nn | grep -i nvidia` and `uname -r`
+   - `dmesg | grep vgpu_rs` output
+   - Guest OS + NVIDIA driver version and `nvidia-smi` / CUDA / Vulkan / OpenGL results
+
+---
+
 ## Support Matrix
 
 | GPU (Arch) | Firmware | BAR1 / Memory Model | Linux Guest | Windows Guest | Multi-VM Concurrent |

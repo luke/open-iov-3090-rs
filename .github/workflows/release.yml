@@ -171,6 +171,7 @@ jobs:
           EOF
 
           gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
             "dist/vgpu_rs-${VER}-x86_64-dkms.tar.gz" \
             "dist/vgpu_rs_rust-${VER}-x86_64.o_shipped" \
             "dist/vgpu_rs-${VER}-aarch64-dkms.tar.gz" \

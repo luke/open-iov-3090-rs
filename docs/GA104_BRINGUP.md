@@ -155,10 +155,40 @@ Armed 12:13:35 → desktop down 12:15:35 → guest booted 12:16:04 → guest pow
 
 ## Status of the four gaps
 
-1. **Rebind after a claim still needs a reboot.** Unchanged; the harness reboots
-   automatically rather than leaving a dead desktop.
+1. **Rebind after a claim** — solved for this harness. A bare `echo BDF > nvidia/bind`
+   fails with `Resources present before probing`, and a function reset does not help, but
+   full re-enumeration does: `echo 1 > .../remove` then `echo 1 > /sys/bus/pci/rescan`
+   restores the card in **~14 s with no reboot** (verified on consecutive runs).
 2. **`IO_PAGE_FAULT` at IOVA 0** — still ~20 per claim, unchanged by the flush-sysmem
    shadow, so it is host/firmware-side during GSP boot. It did **not** prevent a guest from
    binding the device and reading telemetry, which bounds its impact.
 3. **Guest validation** — now DONE for the Linux/570.144 reference path.
 4. `vgpu-rs-ctl` teardown grep race — still cosmetic.
+
+## Update — OpenGL and CUDA in the guest (2026-12-12 12:50)
+
+Installing the guest driver *with* OpenGL/EGL userspace (i.e. without `--no-opengl-files`)
+makes the guest render on the physical card through EGL, no X server required:
+
+```
+OpenGL core profile vendor: NVIDIA Corporation
+OpenGL core profile renderer: NVIDIA GeForce RTX 3070 Ti/PCIe/SSE2
+OpenGL core profile version: 4.6.0 NVIDIA 570.144
+OpenGL core profile shading language version: 4.60 NVIDIA
+```
+
+CUDA initialises and enumerates the slice:
+
+```
+cuInit rc = 0
+cuDeviceGetCount rc = 0  count = 1
+cuDriverGetVersion rc = 0  version = 12080      # CUDA 12.8
+```
+
+Two notes for anyone repeating this:
+
+- `--no-opengl-files` leaves only `50_mesa.json` in `/usr/share/glvnd/egl_vendor.d/`, so
+  `eglinfo` reports **llvmpipe**. Re-run the installer without that flag to get
+  `10_nvidia.json` + `libnvidia-eglcore`, after which EGL reports the real GPU.
+- `cuDeviceGet`'s name came back empty in this probe because of a ctypes `argtypes` mistake
+  in the test script — not a driver problem. `nvidia-smi` reports the name correctly.

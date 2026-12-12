@@ -32,7 +32,9 @@ use super::chip_ffi::{
 use super::mmu_ffi::vgpu_gmmu_decode_pde_v1;
 use super::tcb_ffi::{
     VGPU_BAR1_MODE_CAP_FULL, VGPU_BAR1_MODE_CAP_LEGACY, VGPU_FENCE_UNKNOWN,
-    VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_PREEMPT, VgpuBar1LayoutC, VgpuBar1SlotC,
+    VGPU_REL_OP_CLOSE_ADMISSION, VGPU_REL_OP_CONFIRM_INVALIDATE, VGPU_REL_OP_CONFIRM_PREEMPT,
+    VGPU_REL_OP_CONFIRM_SCRUB, VGPU_REL_OP_CONFIRM_VAS_FREED, VGPU_REL_OP_MARK_LEAVES_CLEARED,
+    VGPU_REL_OP_MARK_SYS_UNPINNED, VgpuBar1LayoutC, VgpuBar1SlotC,
     VgpuBar1SyncState, VgpuChanSubmitState, VgpuDoorbellTicket, VgpuFenceQueue, VgpuPendingFenceC,
     VgpuReleaseFsm, vgpu_bar1_layout_v1, vgpu_bar1_slot_v1, vgpu_bar1_sync_begin,
     vgpu_bar1_sync_finish, vgpu_bar1_sync_init, vgpu_bar1_sync_needs,
@@ -40,7 +42,8 @@ use super::tcb_ffi::{
     vgpu_chan_submit_note_flushed, vgpu_chan_submit_publish_active, vgpu_fence_eval_progress,
     vgpu_fence_queue_get, vgpu_fence_queue_init, vgpu_fence_queue_push,
     vgpu_policy_foreign_root_v1, vgpu_profile_engine_runlist_v1, vgpu_release_init,
-    vgpu_release_is_quarantined, vgpu_release_is_reusable, vgpu_release_step,
+    vgpu_release_init_zero_fb, vgpu_release_is_quarantined, vgpu_release_is_reusable,
+    vgpu_release_step,
 };
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
@@ -880,6 +883,32 @@ fn prove_bar1_sync_and_release_quarantine_fail_closed() {
         assert_eq!(vgpu_release_step(rp, VGPU_REL_OP_CONFIRM_PREEMPT, 0), VGPU_ERR_QUARANTINE);
         assert_eq!(vgpu_release_is_quarantined(rp), 1);
         assert_eq!(vgpu_release_is_reusable(rp), 0);
+    }
+
+    // Zero-FB Release FSM: null/misaligned refused, full 7-step release reaches Reusable,
+    // and any failed step permanently quarantines.
+    let mut zrel_storage = core::mem::MaybeUninit::<VgpuReleaseFsm>::uninit();
+    unsafe {
+        assert_eq!(vgpu_release_init_zero_fb(ptr::null_mut(), 1, 1), VGPU_ERR_INVAL);
+        let bad = 1usize as *mut VgpuReleaseFsm;
+        assert_eq!(vgpu_release_init_zero_fb(bad, 1, 1), VGPU_ERR_INVAL);
+        let zrp = zrel_storage.as_mut_ptr();
+        assert_eq!(vgpu_release_init_zero_fb(zrp, 2, 7), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CLOSE_ADMISSION, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CONFIRM_PREEMPT, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_MARK_LEAVES_CLEARED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CONFIRM_INVALIDATE, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CONFIRM_VAS_FREED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_MARK_SYS_UNPINNED, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CONFIRM_SCRUB, 1), VGPU_OK);
+        assert_eq!(vgpu_release_is_quarantined(zrp), 0);
+        assert_eq!(vgpu_release_is_reusable(zrp), 1);
+
+        assert_eq!(vgpu_release_init_zero_fb(zrp, 3, 9), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CLOSE_ADMISSION, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(zrp, VGPU_REL_OP_CONFIRM_PREEMPT, 0), VGPU_ERR_QUARANTINE);
+        assert_eq!(vgpu_release_is_quarantined(zrp), 1);
+        assert_eq!(vgpu_release_is_reusable(zrp), 0);
     }
 }
 

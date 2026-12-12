@@ -1617,6 +1617,14 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         let Some(idx_sml) = idx_big.checked_add(1) else {
             break;
         };
+        if i32::try_from(i).ok() == Some(node.reserved_slot) {
+            let prev_big = ops.pt_read_host(node.hdl, idx_big);
+            let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
+            if prev_big != 0 || prev_sml != 0 {
+                i = i.saturating_add(1);
+                continue;
+            }
+        }
         let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
         let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
         let mut h_big: u64 = 0;
@@ -2140,10 +2148,11 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
         }
         let e = scratch.g_pd1.get(i).copied().unwrap_or(0);
         let prev_h = ops.pt_read_host(node.hdl, i);
-        // Preserve GSP-RM server-reserved slot only when guest has no PDE or host entry is VID server PDE.
+        // Preserve GSP-RM server-reserved slot when host already holds a firmware-populated
+        // server PDE (VID_MEM=2 on discrete GPUs, SYS_COH=4 on 0FB GB10) or guest has no PDE.
         if i32::try_from(i).ok() == Some(node.reserved_slot)
             && prev_h != 0
-            && (e == 0 || (prev_h & 6u64) == 2u64)
+            && (e == 0 || (prev_h & 6u64) == 2u64 || (prev_h & 6u64) == 4u64)
         {
             i = i.saturating_add(1);
             continue;
@@ -3525,5 +3534,41 @@ mod tests {
         assert!(mirror_pd0(&mut ops, sl, 0, pd0_pa, false, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt).is_some());
         let host_k1 = (ops.pool[big_idx].host_entries[31] >> 56) & 0xffu64;
         assert_eq!(host_k1, 0x06u64, "bit-63 KIND change on final PT_BIG entry MUST NOT be dropped");
+    }
+
+    #[test]
+    fn v3_pd0_reserved_slot_preserves_gsp_sys_coh_pde() {
+        let sl = VramSlice { base: 0, size: 0 };
+        let pd0_pa = 0x20_0000u64;
+        let mut ops = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        ops.guest_pages.insert((pd0_pa, true), alloc::vec![0u64; 512]);
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        // Pre-seed node with GSP-RM server-reserved SYS_COH PDE in PD0 slot 0 (0x90f10106).
+        let acq = ops.pt_acquire(pd0_pa, true, 0, 0).unwrap();
+        let idx = ops.nodes[&(pd0_pa, true, 0)];
+        let reserved_pde = v3_encode_sys_pde4k(0x90f8_0000u64);
+        ops.pool[idx].reserved_slot = 0;
+        ops.pool[idx].host_entries[1] = reserved_pde;
+        assert_eq!(acq.hdl, (idx + 1) as u64);
+
+        let (mut vid_cnt, mut sys_cnt) = (0u32, 0u32);
+        assert!(mirror_pd0_v3(&mut ops, sl, 0, pd0_pa, true, &[], &mut scratch, &mut vid_cnt, &mut sys_cnt).is_some());
+        assert_eq!(
+            ops.pool[idx].host_entries[1],
+            reserved_pde,
+            "PD0 reserved_slot must preserve GSP-RM 0x90f10106 SYS_COH entry"
+        );
     }
 }

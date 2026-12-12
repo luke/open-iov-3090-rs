@@ -55,7 +55,7 @@ SYMS := \
 	vgpu_tokenmap_purge_owner \
 	vgpu_rm_raw_rpc vgpu_rpc_encode_reply \
 	vgpu_release_storage_size \
-	vgpu_release_init vgpu_release_step \
+	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
 	vgpu_release_can_restart_same_owner vgpu_release_state \
 	vgpu_chan_submit_begin_prepare \
@@ -113,7 +113,7 @@ TCB_SYMS := \
 	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
 	vgpu_release_storage_size \
-	vgpu_release_init vgpu_release_step \
+	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
 	vgpu_release_can_restart_same_owner vgpu_release_state \
 	vgpu_chan_submit_begin_prepare \
@@ -274,8 +274,16 @@ elf-audit:
 		exit 1; \
 	fi
 	@if [ "$(ARCH_HOST)" = "aarch64" ]; then \
-		if objdump -d vgpu_rs_rust.o_shipped | awk '/^[[:space:]]+[0-9a-f]+:/ {sub(/<.*>/, ""); print $$3, $$4, $$5, $$6}' | grep -Eq '\b([xw]18|q[0-9]+|v[0-9]+\.|fmov|fadd|fmul|fcmp)\b'; then \
-			echo "ELF AUDIT FAIL: forbidden ARM64 x18 (SCS) or FP/NEON instruction found in vgpu_rs_rust.o_shipped!" >&2; \
+		set -eu; \
+		tmp=$$(mktemp -d); \
+		trap 'rm -rf "$$tmp"' EXIT; \
+		objdump -d vgpu_rs_rust.o_shipped > "$$tmp/dis.s"; \
+		if awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ { \
+				sub(/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, ""); \
+				sub(/[0-9a-f]+[[:space:]]+<[^>]*>/, ""); \
+				sub(/<[^>]*>/, ""); sub(/\/\/.*/, ""); print \
+			}' "$$tmp/dis.s" | grep -Eq '\b([xw]18|[bhsdqvz]([0-9]|[12][0-9]|3[01])|p([0-9]|1[0-5])|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b'; then \
+			echo "ELF AUDIT FAIL: forbidden ARM64 x18 (SCS) or FP/SIMD instruction found in vgpu_rs_rust.o_shipped!" >&2; \
 			exit 1; \
 		fi; \
 	fi

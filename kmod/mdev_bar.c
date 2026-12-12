@@ -36,10 +36,18 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	cfg[0x0b] = 0x03;
 	cfg[0x0c] = 0x10; /* Cache line size */
 
-	/* BAR0: 16 MiB 32-bit; BAR1: 256 MiB 64-bit pref; BAR3: 32 MiB 64-bit pref */
-	cfg[0x10] = 0x00;
-	cfg[0x14] = 0x0c;
-	cfg[0x20] = 0x0c;
+	/* BAR0 / BAR1 / BAR3 setup:
+	 * - GB10B 0FB SoC: BAR0 = 64 MiB 64-bit prefetchable (0x0c); BAR1..5 absent.
+	 * - GA102 / GB202 discrete: BAR0 = 16/64 MiB 32-bit; BAR1 = 256 MiB 64-bit pref; BAR3 = 32 MiB 64-bit pref. */
+	if (mdev_is_zero_fb(m)) {
+		cfg[0x10] = 0x0c;
+		cfg[0x14] = 0x00;
+		cfg[0x20] = 0x00;
+	} else {
+		cfg[0x10] = 0x00;
+		cfg[0x14] = 0x0c;
+		cfg[0x20] = 0x0c;
+	}
 
 	/* Subsystem Vendor / Device from validated profile guest identity */
 	cfg[0x2c] = (u8)(sven & 0xffu);
@@ -56,7 +64,34 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	cfg[0x41] = 0x48;
 	cfg[0x42] = 0x03;
 
-	if (mdev_is_v3(m)) {
+	if (mdev_is_zero_fb(m)) {
+		/* GB20B (DGX Spark 000f:01:00.0) PCFG capability chain matching real silicon:
+		 * 0x40 PM v3 -> 0x48 MSI (64-bit) -> 0x60 PCIe v2 -> 0xb0 MSI-X (9 vecs, BAR0+0xb90000/0xba0000) */
+		cfg[0x44] = 0x08;
+
+		cfg[0x48] = 0x05;
+		cfg[0x49] = 0x60;
+		cfg[0x4a] = 0x80;
+
+		cfg[0x60] = 0x10;
+		cfg[0x61] = 0xb0;
+		cfg[0x62] = 0x02;
+		cfg[0x64] = 0x21;
+		cfg[0x65] = 0x80;
+		cfg[0x67] = 0x10;
+		cfg[0x68] = 0x3f;
+		cfg[0x69] = 0x29;
+		cfg[0x6c] = 0x03; /* LinkCap: Gen3 x16 */
+		cfg[0x6d] = 0x01;
+		cfg[0x72] = 0x03; /* LinkSta: Gen3 x16 */
+		cfg[0x73] = 0x11;
+
+		cfg[0xb0] = 0x11;
+		cfg[0xb1] = 0x00;
+		cfg[0xb2] = (u8)(VGPU_MDEV_MAX_IRQS_GB20B - 1u); /* 9 vectors */
+		cfg[0xb6] = 0xb9; /* Table BIR=0, off=0x00b90000 */
+		cfg[0xba] = 0xba; /* PBA BIR=0, off=0x00ba0000 */
+	} else if (mdev_is_v3(m)) {
 		/* GB202 hardware PCFG layout (gh100/dev_xtl_ep_pcfg_gpu.h):
 		 * 0x48: MSI Cap -> next 0x60
 		 * 0x60: PCIe Endpoint Cap v2 (LinkCap at 0x6c, LinkCtrl/Sta at 0x70/0x72) -> next 0xa0
@@ -105,7 +140,7 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	}
 }
 
-static u8 mdev_cfg_byte_wmask(bool is_v3, loff_t pos)
+static u8 mdev_cfg_byte_wmask(bool is_v3, bool is_zero_fb, loff_t pos)
 {
 	/* Standard PCI Type 0 header writable fields:
 	 * 0x04..0x05 Command, 0x0c..0x0d CacheLine/Latency, 0x3c IntLine.
@@ -119,15 +154,15 @@ static u8 mdev_cfg_byte_wmask(bool is_v3, loff_t pos)
 	if (pos >= 0x4a && pos <= 0x5b)
 		return 0xffu;
 	if (is_v3) {
-		/* GB202: 0x60 PCIe Cap v2 (DevCtl 0x68..0x69, LinkCtl 0x70..0x71,
+		/* GB202 / GB20B: 0x60 PCIe Cap v2 (DevCtl 0x68..0x69, LinkCtl 0x70..0x71,
 		 * DevCtl2 0x88..0x89, LinkCtl2 0x90..0x91); 0x6a..0x6f & 0x72..0x73 RO! */
 		if (pos == 0x68 || pos == 0x69 ||
 		    pos == 0x70 || pos == 0x71 ||
 		    pos == 0x88 || pos == 0x89 ||
 		    pos == 0x90 || pos == 0x91)
 			return 0xffu;
-		/* 0xa0 MSI-X Cap: 0xa2..0xa3 MsgCtl; bits [10:0] TableSize RO, [15:14] RW. */
-		if (pos == 0xa3)
+		/* MSI-X Cap: GB202 @ 0xa0 (MsgCtl high byte 0xa3), GB20B @ 0xb0 (0xb3). */
+		if (pos == (is_zero_fb ? 0xb3 : 0xa3))
 			return 0xc0u;
 	} else {
 		/* GA102: 0x68 MSI-X Cap: 0x6a..0x6b MsgCtl; bits [15:14] RW, TableSize RO. */
@@ -150,60 +185,79 @@ void mdev_cfg_write_bytes(struct vgpu_rs_mdev *m, loff_t off,
 	u32 val32;
 	size_t i;
 	bool is_v3 = mdev_is_v3(m);
+	bool is_zero_fb = mdev_is_zero_fb(m);
 
 	if (off < 0 || off + len > VGPU_MDEV_CFG_SIZE)
 		return;
 
-	/* BAR0 / BAR1 sizing probes */
+	/* BAR0 / BAR1 / BAR3 sizing probes */
 	if (off == 0x10 && len == 4) {
 		u64 bar0_sz = mdev_bar0_size(m);
 		val32 = get_unaligned_le32(src);
 		if (val32 == 0xffffffffu)
-			val32 = (u32)(~(bar0_sz - 1ULL));
+			val32 = (u32)(~(bar0_sz - 1ULL)) | (is_zero_fb ? 0x0cu : 0u);
 		else
-			val32 &= (u32)(~(bar0_sz - 1ULL));
+			val32 = (val32 & (u32)(~(bar0_sz - 1ULL))) | (is_zero_fb ? 0x0cu : 0u);
 		put_unaligned_le32(val32, m->pci_cfg + 0x10);
 		return;
 	}
-	if (off == 0x14 && len == 4) {
-		val32 = get_unaligned_le32(src);
-		if (val32 == 0xffffffffu)
-			val32 = (u32)(~(VGPU_MDEV_BAR1_SIZE - 1)) | 0x0cu;
-		else
-			val32 = (val32 & (u32)(~(VGPU_MDEV_BAR1_SIZE - 1))) | 0x0cu;
-		put_unaligned_le32(val32, m->pci_cfg + 0x14);
-		return;
-	}
-	if (off == 0x18 && len == 4) {
-		val32 = get_unaligned_le32(src);
-		if (val32 == 0xffffffffu)
-			val32 = 0xffffffffu;
-		put_unaligned_le32(val32, m->pci_cfg + 0x18);
-		return;
-	}
-	if (off == 0x20 && len == 4) {
-		val32 = get_unaligned_le32(src);
-		if (val32 == 0xffffffffu)
-			val32 = (u32)(~(VGPU_MDEV_BAR3_SIZE - 1)) | 0x0cu;
-		else
-			val32 = (val32 & (u32)(~(VGPU_MDEV_BAR3_SIZE - 1))) | 0x0cu;
-		put_unaligned_le32(val32, m->pci_cfg + 0x20);
-		return;
-	}
-	if (off == 0x24 && len == 4) {
-		val32 = get_unaligned_le32(src);
-		if (val32 == 0xffffffffu)
-			val32 = 0xffffffffu;
-		put_unaligned_le32(val32, m->pci_cfg + 0x24);
-		return;
+	if (is_zero_fb) {
+		/* 64-bit BAR0 upper 32 bits live at 0x14; BAR1..5 (0x18..0x27) are absent (RO 0). */
+		if (off == 0x14 && len == 4) {
+			val32 = get_unaligned_le32(src);
+			if (val32 == 0xffffffffu)
+				val32 = 0xffffffffu;
+			put_unaligned_le32(val32, m->pci_cfg + 0x14);
+			return;
+		}
+		if (off >= 0x18 && off < 0x28)
+			return;
+	} else {
+		if (off == 0x14 && len == 4) {
+			val32 = get_unaligned_le32(src);
+			if (val32 == 0xffffffffu)
+				val32 = (u32)(~(VGPU_MDEV_BAR1_SIZE - 1)) | 0x0cu;
+			else
+				val32 = (val32 & (u32)(~(VGPU_MDEV_BAR1_SIZE - 1))) | 0x0cu;
+			put_unaligned_le32(val32, m->pci_cfg + 0x14);
+			return;
+		}
+		if (off == 0x18 && len == 4) {
+			val32 = get_unaligned_le32(src);
+			if (val32 == 0xffffffffu)
+				val32 = 0xffffffffu;
+			put_unaligned_le32(val32, m->pci_cfg + 0x18);
+			return;
+		}
+		if (off == 0x20 && len == 4) {
+			val32 = get_unaligned_le32(src);
+			if (val32 == 0xffffffffu)
+				val32 = (u32)(~(VGPU_MDEV_BAR3_SIZE - 1)) | 0x0cu;
+			else
+				val32 = (val32 & (u32)(~(VGPU_MDEV_BAR3_SIZE - 1))) | 0x0cu;
+			put_unaligned_le32(val32, m->pci_cfg + 0x20);
+			return;
+		}
+		if (off == 0x24 && len == 4) {
+			val32 = get_unaligned_le32(src);
+			if (val32 == 0xffffffffu)
+				val32 = 0xffffffffu;
+			put_unaligned_le32(val32, m->pci_cfg + 0x24);
+			return;
+		}
 	}
 	/* Apply per-byte writable mask across every affected byte so multi-byte
 	 * writes (e.g. 4-byte write at 0x04 or 0x70) never overwrite RO fields. */
 	for (i = 0; i < len; i++) {
-		u8 wmask = mdev_cfg_byte_wmask(is_v3, off + (loff_t)i);
+		u8 wmask = mdev_cfg_byte_wmask(is_v3, is_zero_fb, off + (loff_t)i);
 		if (wmask)
 			m->pci_cfg[off + i] = (u8)((m->pci_cfg[off + i] & ~wmask) |
 						   (src[i] & wmask));
+	}
+	{
+		u32 msix_ctl_off = mdev_msix_cap_off(m) + 2u;
+		if (off < msix_ctl_off + 2u && off + (loff_t)len > msix_ctl_off)
+			mdev_msix_flush_pending(m);
 	}
 }
 
@@ -259,7 +313,7 @@ static void mdev_pramin_rw(struct vgpu_rs_mdev *m, u32 pramin_off,
 
 	target = (win >> 24) & 3u;
 	pa = ((u64)(win & 0x00ffffffu) << 16) + (u64)pramin_off;
-	if (target == 0u)
+	if (target == 0u && !mdev_is_zero_fb(m))
 		mdev_guest_mem_rw(m, pa, false, buf, count, write);
 	else if (target >= 2u)
 		mdev_guest_mem_rw(m, pa, true, buf, count, write);
@@ -274,18 +328,22 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 	memset(dst, 0, count);
 
 	/* 1. MSI-X table & PBA */
-	if (off >= VGPU_MDEV_MSIX_TBL_OFF &&
-	    off + count <= VGPU_MDEV_MSIX_TBL_OFF + VGPU_MDEV_MSIX_TBL_SIZE) {
-		memcpy(dst, (u8 *)m->msix_table + (off - VGPU_MDEV_MSIX_TBL_OFF), count);
-		return;
-	}
-	if (off >= VGPU_MDEV_MSIX_PBA_OFF &&
-	    off + count <= VGPU_MDEV_MSIX_PBA_OFF + VGPU_MDEV_MSIX_PBA_SIZE) {
-		memcpy(dst, (u8 *)&m->msix_pba + (off - VGPU_MDEV_MSIX_PBA_OFF), count);
-		return;
+	{
+		u32 msix_tbl_off = mdev_is_zero_fb(m) ? VGPU_MDEV_MSIX_TBL_OFF_GB20B : VGPU_MDEV_MSIX_TBL_OFF;
+		u32 msix_pba_off = mdev_is_zero_fb(m) ? VGPU_MDEV_MSIX_PBA_OFF_GB20B : VGPU_MDEV_MSIX_PBA_OFF;
+		u32 msix_tbl_sz = mdev_max_irqs(m) * 16u;
+
+		if (off >= msix_tbl_off && off + count <= msix_tbl_off + msix_tbl_sz) {
+			memcpy(dst, (u8 *)m->msix_table + (off - msix_tbl_off), count);
+			return;
+		}
+		if (off >= msix_pba_off && off + count <= msix_pba_off + VGPU_MDEV_MSIX_PBA_SIZE) {
+			memcpy(dst, (u8 *)&m->msix_pba + (off - msix_pba_off), count);
+			return;
+		}
 	}
 
-	/* 2. NV_PCFG mirror (BAR0+0x88000 on GA102, BAR0+0x92000 on GB202 -> PCI config space) */
+	/* 2. NV_PCFG mirror (BAR0+0x88000 on GA102, BAR0+0x92000 on GB202/GB20B -> PCI config space) */
 	{
 		u32 pcfg_off = mdev_pcfg_off(m);
 		if (off >= pcfg_off &&
@@ -295,8 +353,8 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 		}
 	}
 
-	/* 3. VBIOS PROM (BAR0+0x300000..0x400000 -> real RTX 3090 VBIOS) */
-	if (off >= VGPU_MDEV_PROM_OFF &&
+	/* 3. VBIOS PROM (BAR0+0x300000..0x400000 -> real discrete VBIOS; absent on 0FB SoC) */
+	if (!mdev_is_zero_fb(m) && off >= VGPU_MDEV_PROM_OFF &&
 	    off + count <= VGPU_MDEV_PROM_OFF + VGPU_MDEV_PROM_SIZE) {
 		u32 rom_off = off - VGPU_MDEV_PROM_OFF;
 		if (d->vbios_rom && rom_off + count <= d->vbios_len)
@@ -1074,7 +1132,52 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 	if (tlk_rc == VGPU_OK && mdev_is_shadow_token(m, host_tok)) {
 		mdev_handle_shadow_ce_doorbell(m, host_tok, false, 0u, 0ULL, 0ULL);
 	} else if (tlk_rc == VGPU_OK) {
+		u32 sib_toks[8];
+		u32 sib_cnt = 0u;
+
 		mdev_handle_legacy_doorbell(m, host_tok);
+		/* Multi-subcontext TSGs on Blackwell (e.g., Vulkan 3D + Compute sibling
+		 * channels sharing a TSG) may ring a single sibling's work submit token;
+		 * forward any active, mirrored, non-shadow sibling in the same TSG
+		 * whose guest GP_PUT advanced through the same Verus-gated legacy path. */
+		if (mdev_is_v3(m)) {
+			u32 ci, hp_match = 0u, hc_match = 0u;
+
+			mutex_lock(&m->chan_lock);
+			for (ci = 0; ci < m->chan_hi_water; ci++) {
+				struct vgpu_guest_chan *c = &m->chans[ci];
+				if (c->active && c->token_bound && c->work_token == host_tok &&
+				    c->hp != c->h_dev) {
+					hp_match = c->hp;
+					hc_match = c->hc;
+					break;
+				}
+			}
+			if (hp_match != 0u) {
+				for (ci = 0; ci < m->chan_hi_water && sib_cnt < ARRAY_SIZE(sib_toks); ci++) {
+					struct vgpu_guest_chan *s = &m->chans[ci];
+					u64 uaddr;
+					u32 cur_put = 0u;
+
+					if (!s->active || !s->token_bound || s->shadow ||
+					    s->is_phys_ce || !s->mirror_installed ||
+					    s->hp != hp_match || s->hc != hc_match ||
+					    s->work_token == host_tok)
+						continue;
+					uaddr = s->userd_active ? s->userd_active : s->userd_base;
+					if (!uaddr)
+						continue;
+					if (mdev_guest_mem_rw(m, uaddr + 0x8cu,
+							      s->userd_is_sys, &cur_put, 4, false) == 0 &&
+					    cur_put != s->last_gp_put) {
+						sib_toks[sib_cnt++] = s->work_token;
+					}
+				}
+			}
+			mutex_unlock(&m->chan_lock);
+			for (ci = 0; ci < sib_cnt; ci++)
+				mdev_handle_legacy_doorbell(m, sib_toks[ci]);
+		}
 	} else {
 		static u32 unmap_dump = 0;
 		pr_info_ratelimited("vgpu_rs[vm%u]: DOORBELL off=0x%x tok=0x%x (unmapped — blocked)\n",
@@ -1095,10 +1198,18 @@ doorbell_out:
 void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t count)
 {
 	/* 1. MSI-X table */
-	if (off >= VGPU_MDEV_MSIX_TBL_OFF &&
-	    off + count <= VGPU_MDEV_MSIX_TBL_OFF + VGPU_MDEV_MSIX_TBL_SIZE) {
-		memcpy((u8 *)m->msix_table + (off - VGPU_MDEV_MSIX_TBL_OFF), src, count);
-		return;
+	{
+		u32 msix_tbl_off = mdev_is_zero_fb(m) ? VGPU_MDEV_MSIX_TBL_OFF_GB20B : VGPU_MDEV_MSIX_TBL_OFF;
+		u32 msix_tbl_sz = mdev_max_irqs(m) * 16u;
+
+		if (off >= msix_tbl_off && off + count <= msix_tbl_off + msix_tbl_sz) {
+			unsigned long irq_flags;
+			spin_lock_irqsave(&m->irq_lock, irq_flags);
+			memcpy((u8 *)m->msix_table + (off - msix_tbl_off), src, count);
+			spin_unlock_irqrestore(&m->irq_lock, irq_flags);
+			mdev_msix_flush_pending(m);
+			return;
+		}
 	}
 
 	/* 2. NV_PCFG mirror writes */

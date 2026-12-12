@@ -83,11 +83,14 @@
 #define VGPU_FBHEAP_MAX_SLICES          16u
 #define VGPU_MDEV_CFG_SIZE         4096u
 #define VGPU_MDEV_MAX_IRQS         32u
+#define VGPU_MDEV_MAX_IRQS_GB20B   9u
 
 #define VGPU_MDEV_MSIX_TBL_OFF     0x002000u
 #define VGPU_MDEV_MSIX_TBL_SIZE    (VGPU_MDEV_MAX_IRQS * 16u)
 #define VGPU_MDEV_MSIX_PBA_OFF     0x003000u
 #define VGPU_MDEV_MSIX_PBA_SIZE    8u
+#define VGPU_MDEV_MSIX_TBL_OFF_GB20B 0x00b90000u
+#define VGPU_MDEV_MSIX_PBA_OFF_GB20B 0x00ba0000u
 #define VGPU_MDEV_PCFG_OFF         0x088000u
 #define VGPU_MDEV_PCFG_OFF_GB202   0x092000u
 #define VGPU_MDEV_PCFG_SIZE        0x001000u
@@ -245,7 +248,9 @@ struct vgpu_rs_mdev {
 	u32 pin_count;
 	struct hlist_head run_ht[256];
 	struct list_head run_list;
+	struct list_head var_run_list;
 	u32 run_count;
+	u32 var_run_count;
 	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
 	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
 	struct hlist_head meta_pin_ht[256];
@@ -280,6 +285,10 @@ struct vgpu_rs_mdev {
 	u64 rpc_alloc_pin_hi[16];
 	u32 rpc_alloc_pin_cnt;
 	bool rpc_alloc_pin_ovf;
+	u64 rpc_alloc_min_gpa;     /* pin_lock-protected: conservative span for RPC_FN_ALLOC_MEMORY */
+	u64 rpc_alloc_max_gpa;
+	bool rpc_alloc_is_mem;     /* pin_lock-protected: active tx is RPC_FN_ALLOC_MEMORY (0x81) */
+	bool rpc_free_inflight;    /* pin_lock-protected: active RPC_FN_FREE (wakes alloc_wq) */
 	u64 unmap_inval_lo;        /* pin_lock-protected: active VFIO unmap invalidation window (Astra R8 #10) */
 	u64 unmap_inval_hi;
 	bool unmap_inval_active;
@@ -321,8 +330,10 @@ struct vgpu_rs_mdev {
 	size_t split_rem;
 	size_t split_first_len;
 	size_t split_exp_rem;
-	u8 split_hdr[32];
+	u8 split_hdr[48];
 
+	/* Serializes concurrent VFIO/iommufd dma_unmap callbacks per mdev (outer to chan_lock) */
+	struct mutex unmap_lock;
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
 	spinlock_t pdb_lock; /* leaf spinlock for inst+0x200 PDB & inst-overlap checks */
@@ -414,11 +425,16 @@ struct vgpu_rs_mdev {
 		u64 ce_dirty_pages[32];
 		bool guest_pdb_valid;
 		bool mirror_installed;
+		bool pdb_unset;
 		bool inst_protected;
 		bool is_golden_emul;
 		bool is_shadowed;
 		bool shadow_sem_restore_pending; /* emit 5-dw sticky host_sem prefix on next shadow batch (Astra PR4 R5 #1) */
 		struct vgpu_ce_shadow_chan *shadow;
+		void *hw_inst_cpu;     /* 0FB host-owned coherent instance block (never guest-mapped) */
+		dma_addr_t hw_inst_dma;
+		size_t hw_inst_sz;
+		dma_addr_t hw_ramfc_dma; /* optional distinct 0FB coherent RAMFC buffer owned by this channel */
 		struct vgpu_chan_submit_state submit;
 		struct {
 			u64 lo;
@@ -438,6 +454,8 @@ struct vgpu_rs_mdev {
 		u64 pd3_cache[4];
 		u32 pd3_cache_gen;
 		u32 pd3_cache_pdb_epoch;
+		u32 work_tok_notif_idx;
+		bool has_work_tok_notif_idx;
 	} chans[VGPU_MDEV_MAX_CHANS];
 	u32 chan_hi_water;                  /* pdb_lock & chan_lock monotonic high-water slot bound (<= ARRAY_SIZE(chans)) */
 	DECLARE_BITMAP(inst_pdb_bloom, 4096); /* pdb_lock monotonic bloom of 4K VRAM pages containing channel inst+0x200 */
@@ -463,6 +481,10 @@ struct vgpu_rs_mdev {
 		bool is_sys;
 		u64 mirror_dma;
 	} set_pd3[64];
+
+	/* Tracked RPC_FN_ALLOC_MEMORY (0x81 SYSMEM) objects for VFIO dma_unmap retirement */
+	struct list_head alloc_mem_list; /* protected by chan_lock */
+	u32 alloc_mem_count;
 
 	/* Verus-verified host GMMU v2 mirror page table pool (stable heap nodes, O(1) hash) */
 	struct mutex pt_lock;
@@ -513,6 +535,9 @@ struct vgpu_rs_mdev {
 	struct list_head shadow_confirmed_free;  /* protected by chan_lock: confirmed destroyed in FW */
 	struct list_head shadow_unresolved_free; /* protected by chan_lock: ambiguous FW ownership */
 	u32 rpc_alloc_guest_hc;                  /* protected by pin_lock: guest root of active ALLOC */
+	u64 rpc_alloc_host_inst_dma[2];          /* protected by pin_lock: 0FB coherent inst/ramfc buffers of active ALLOC */
+	u32 rpc_alloc_host_inst_cnt;
+	u64 rpc_free_host_dmas[VGPU_MDEV_MAX_CHANS * 2]; /* protected by chan_lock: scratch for channel FREE reclaim */
 	struct vgpu_db_lat_hist prof_db_lat;
 	u64 prof_shadow_copied_bytes;
 	u64 prof_shadow_stalls;
@@ -541,9 +566,27 @@ struct vgpu_rs_mdev {
 	atomic64_t prof_large_sys_fallback;
 };
 
+#define VGPU_MDEV_MAX_ALLOC_MEMS 16384u
+
+struct vgpu_alloc_mem_entry {
+	struct list_head lnode;
+	u32 hc;
+	u32 hp;
+	u32 ho;
+	u32 host_hc;
+	u64 lo;
+	u64 hi;
+	u64 pin_lo[16];
+	u64 pin_hi[16];
+	u32 pin_cnt;
+	bool pin_ovf;
+};
+
 struct vgpu_run_entry {
 	struct hlist_node hnode;
 	struct list_head lnode;
+	struct list_head vnode;
+	bool is_var_run;
 	u64 iova;
 	u32 npages;
 	struct page **pages;
@@ -651,6 +694,10 @@ int mdev_pin_gpa(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma);
 int mdev_pin_gpa_alloc(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma);
 int mdev_pin_contig_or_dma(struct vgpu_rs_mdev *m, u64 gpa, u64 size,
 				  const char *tag, bool record_alloc, u64 *out_dma);
+int mdev_alloc_host_inst(struct vgpu_rs_mdev *m, u64 gpa, u64 size, u64 *out_dma);
+void *mdev_find_contig_cpu_by_dma(struct vgpu_rs_mdev *m, u64 dma, size_t *out_sz);
+void mdev_free_contig_by_dma(struct vgpu_rs_mdev *m, u64 dma);
+void mdev_msix_flush_pending(struct vgpu_rs_mdev *m);
 bool mdev_quiesce_and_unpin(struct vgpu_rs_mdev *m, bool restart_session);
 bool mdev_restart_admission_after_reset(struct vgpu_rs_mdev *m);
 
@@ -731,6 +778,7 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 						      struct vgpu_guest_chan *ch,
 						      bool extra_unapplied_pt);
 bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims);
+void mdev_drain_idle_shadow_phys_sys(struct vgpu_rs_mdev *m);
 bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m);
 void mdev_free_staged_pres(struct list_head *pres);
 void mdev_detach_ce_pre_overlays(struct vgpu_rs_mdev *m, u64 owner_seq);
@@ -856,9 +904,38 @@ static inline bool mdev_bar1_slot_info(const struct vgpu_rs_dev *d, u32 slot,
 				 d->bar1_vram_pt_pool, out) == VGPU_OK;
 }
 
+static inline bool dev_is_zero_fb(const struct vgpu_rs_dev *d)
+{
+	return d && d->chip_detected && d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB;
+}
+
+static inline bool mdev_is_zero_fb(const struct vgpu_rs_mdev *m)
+{
+	return m && dev_is_zero_fb(m->parent);
+}
+
+static inline u32 mdev_max_irqs(const struct vgpu_rs_mdev *m)
+{
+	return mdev_is_zero_fb(m) ? VGPU_MDEV_MAX_IRQS_GB20B : VGPU_MDEV_MAX_IRQS;
+}
+
+static inline int32_t mdev_release_init_vm(struct vgpu_rs_mdev *m)
+{
+	if (!m || !m->rel_fsm)
+		return VGPU_ERR_INVAL;
+	if (mdev_is_zero_fb(m))
+		return vgpu_release_init_zero_fb(m->rel_fsm, m->vm_id, m->generation);
+	return vgpu_release_init(m->rel_fsm, m->vm_id, m->generation,
+				 m->slice.base, m->slice.size);
+}
+
 static inline bool mdev_slice_lease_valid(struct vgpu_rs_mdev *m)
 {
-	if (!m || !m->parent || !m->slice.size)
+	if (!m || !m->parent)
+		return false;
+	if (mdev_is_zero_fb(m))
+		return true;
+	if (!m->slice.size)
 		return false;
 	return mdev_fbheap_in_slice(m->parent, &m->slice, m->slice.base, m->slice.size);
 }
@@ -883,6 +960,17 @@ static inline u64 mdev_bar0_size(const struct vgpu_rs_mdev *m)
 static inline u32 mdev_pcfg_off(const struct vgpu_rs_mdev *m)
 {
 	return mdev_is_v3(m) ? VGPU_MDEV_PCFG_OFF_GB202 : VGPU_MDEV_PCFG_OFF;
+}
+
+#define VGPU_MDEV_MAX_CONTIG_BUFS 512u
+
+static inline u32 mdev_msix_cap_off(const struct vgpu_rs_mdev *m)
+{
+	if (mdev_is_zero_fb(m))
+		return 0xb0u;
+	if (mdev_is_v3(m))
+		return 0xa0u;
+	return 0x68u;
 }
 
 extern bool vgpu_gb202_bar1_ept;

@@ -201,15 +201,20 @@ struct vgpu_ce_shadow_chan *vgpu_ce_shadow_alloc_slot(struct pci_dev *pdev,
 	sc->total_dma_bytes += PAGE_SIZE;
 
 	if (alloc_hw_inst) {
+		u32 sci;
+
+		(void)init_inst_4k;
 		sc->hw_inst_cpu = dma_alloc_coherent(dev, PAGE_SIZE, &sc->hw_inst_dma, GFP_KERNEL);
 		if (!sc->hw_inst_cpu)
 			goto err_free;
-		if (init_inst_4k)
-			memcpy(sc->hw_inst_cpu, init_inst_4k, PAGE_SIZE);
-		else
-			memset(sc->hw_inst_cpu, 0, PAGE_SIZE);
-		/* Never leave raw guest PDB in host hardware instance block. */
-		memset((u8 *)sc->hw_inst_cpu + 0x200u, 0, 8u);
+		/* Build hardware RAMIN strictly from zero (never copy untrusted guest
+		 * instance-block bytes that could smuggle subcontext PDBs or SC_PDB_VALID).
+		 * Mark all 64 subcontext PDB targets INVALID (0x1 at 0x2a0 + i*16). */
+		memset(sc->hw_inst_cpu, 0, PAGE_SIZE);
+		for (sci = 0; sci < 64u; sci++) {
+			u32 inv = 0x00000001u;
+			memcpy((u8 *)sc->hw_inst_cpu + 0x2a0u + sci * 16u, &inv, 4u);
+		}
 		sc->total_dma_bytes += PAGE_SIZE;
 	}
 

@@ -792,13 +792,19 @@ pub unsafe extern "C" fn vgpu_rm_probe_static_info(
         return VGPU_ERR_GSP_STATUS;
     }
 
-    // Step 2: GET_GSP_STATIC_INFO (fn 65) — 1656-byte zeroed request budget
-    let fn65_req = [0u8; GSP_STATIC_INFO_MIN_SIZE];
+    // Step 2: GET_GSP_STATIC_INFO (fn 65) — 1792B budget for R580 GB20B, 1656B for R570.
+    let is_r580 = fsm.profile() == vgpu_core::arch::SupportedProfile::Gb10DgxSpark;
+    let fn65_req_r580 = [0u8; vgpu_hw::rm_client::GSP_STATIC_INFO_R580_SIZE];
+    let fn65_req_slice: &[u8] = if is_r580 {
+        &fn65_req_r580
+    } else {
+        &fn65_req_r580[..GSP_STATIC_INFO_MIN_SIZE]
+    };
     if let Err(e) = fsm.submit_rpc_with_buf(
         &mut c_mmio,
         &mut c_queue,
         FN_GET_GSP_STATIC_INFO,
-        &fn65_req,
+        fn65_req_slice,
         tx_slice,
     ) {
         return map_hw_error(e);
@@ -822,7 +828,11 @@ pub unsafe extern "C" fn vgpu_rm_probe_static_info(
     let Some(payload) = rx_slice.get(RECORD_PAYLOAD_OFF..end) else {
         return VGPU_ERR_BUF_TOO_SMALL;
     };
-    let summary = match decode_gsp_static_info(payload) {
+    let summary = match if is_r580 {
+        vgpu_hw::rm_client::decode_gsp_static_info_r580(payload)
+    } else {
+        decode_gsp_static_info(payload)
+    } {
         Ok(s) => s,
         Err(e) => return map_hw_error(e),
     };

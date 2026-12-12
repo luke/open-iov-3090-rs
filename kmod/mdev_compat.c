@@ -99,6 +99,7 @@ static ssize_t remove_store(struct device *dev, struct device_attribute *attr,
 			    const char *buf, size_t count)
 {
 	struct mdev_device *mdev = to_mdev_device(dev);
+	struct mdev_parent *parent;
 	unsigned long val;
 
 	if (kstrtoul(buf, 0, &val) < 0)
@@ -106,18 +107,28 @@ static ssize_t remove_store(struct device *dev, struct device_attribute *attr,
 	if (!val)
 		return count;
 
-	if (device_remove_file_self(dev, attr)) {
-		mutex_lock(&vgpu_mdev_list_lock);
-		if (!mdev->active) {
-			mutex_unlock(&vgpu_mdev_list_lock);
-			return -EAGAIN;
-		}
-		mdev->active = false;
-		list_del(&mdev->next);
+	mutex_lock(&vgpu_mdev_list_lock);
+	if (!mdev->active) {
 		mutex_unlock(&vgpu_mdev_list_lock);
-
-		vgpu_mdev_device_remove_common(mdev);
+		return -EAGAIN;
 	}
+	parent = mdev->type ? mdev->type->parent : NULL;
+	if (!parent || !down_read_trylock(&parent->unreg_sem)) {
+		mutex_unlock(&vgpu_mdev_list_lock);
+		return -EBUSY;
+	}
+	if (!parent->dev) {
+		up_read(&parent->unreg_sem);
+		mutex_unlock(&vgpu_mdev_list_lock);
+		return -ENODEV;
+	}
+	mdev->active = false;
+	list_del(&mdev->next);
+	mutex_unlock(&vgpu_mdev_list_lock);
+
+	device_remove_file_self(dev, attr);
+	vgpu_mdev_device_remove_common(mdev);
+	up_read(&parent->unreg_sem);
 
 	return count;
 }
@@ -202,7 +213,7 @@ static ssize_t create_store(struct mdev_type *mtype, const char *buf,
 	char uuid_str[UUID_STRING_LEN + 1];
 	int ret;
 
-	if (!parent || !parent->dev)
+	if (!parent)
 		return -ENODEV;
 
 	if (count < UUID_STRING_LEN)
@@ -212,7 +223,14 @@ static ssize_t create_store(struct mdev_type *mtype, const char *buf,
 	if (guid_parse(uuid_str, &uuid))
 		return -EINVAL;
 
-	down_read(&parent->unreg_sem);
+	/* Use trylock to avoid AB-BA deadlock with mdev_unregister_parent()
+	 * removing the type kobject while holding down_write(&unreg_sem). */
+	if (!down_read_trylock(&parent->unreg_sem))
+		return -ENODEV;
+	if (!parent->dev) {
+		up_read(&parent->unreg_sem);
+		return -ENODEV;
+	}
 
 	mutex_lock(&vgpu_mdev_list_lock);
 	if (parent->mdev_driver && parent->mdev_driver->get_available &&
@@ -238,12 +256,15 @@ static ssize_t create_store(struct mdev_type *mtype, const char *buf,
 
 	guid_copy(&mdev->uuid, &uuid);
 	mdev->type = mtype;
-	mdev->active = true;
+	/* Keep active=false until device_add + driver bind + symlinks complete
+	 * so concurrent remove_store() cannot tear down a half-created mdev. */
+	mdev->active = false;
 	device_initialize(&mdev->dev);
 	mdev->dev.parent = parent->dev;
 	mdev->dev.bus = &vgpu_mdev_bus_type;
 	mdev->dev.release = vgpu_mdev_device_release;
 	dev_set_name(&mdev->dev, "%pUl", &mdev->uuid);
+	get_device(&mdev->dev);
 	list_add(&mdev->next, &vgpu_mdev_list);
 	mutex_unlock(&vgpu_mdev_list_lock);
 
@@ -253,6 +274,7 @@ static ssize_t create_store(struct mdev_type *mtype, const char *buf,
 		list_del(&mdev->next);
 		mutex_unlock(&vgpu_mdev_list_lock);
 		put_device(&mdev->dev);
+		put_device(&mdev->dev);
 		up_read(&parent->unreg_sem);
 		return ret;
 	}
@@ -261,6 +283,7 @@ static ssize_t create_store(struct mdev_type *mtype, const char *buf,
 		mutex_lock(&vgpu_mdev_list_lock);
 		list_del(&mdev->next);
 		mutex_unlock(&vgpu_mdev_list_lock);
+		put_device(&mdev->dev);
 		put_device(&mdev->dev);
 		up_read(&parent->unreg_sem);
 		return -ENOSPC;
@@ -277,6 +300,11 @@ static ssize_t create_store(struct mdev_type *mtype, const char *buf,
 	if (ret)
 		pr_warn("vgpu_rs-mdev: symlink mdev_type failed: %d\n", ret);
 
+	mutex_lock(&vgpu_mdev_list_lock);
+	mdev->active = true;
+	mutex_unlock(&vgpu_mdev_list_lock);
+
+	put_device(&mdev->dev);
 	up_read(&parent->unreg_sem);
 	return count;
 }
@@ -359,7 +387,9 @@ int mdev_register_parent(struct mdev_parent *parent, struct device *dev,
 	if (!parent || !dev || !mdev_driver)
 		return -EINVAL;
 
-	parent->dev = dev;
+	/* Keep parent->dev = NULL until every type and its devices dir is registered
+	 * so create_store() fails closed during partial registration / unwind. */
+	parent->dev = NULL;
 	parent->mdev_driver = mdev_driver;
 	parent->types = types;
 	parent->nr_types = nr_types;
@@ -396,6 +426,9 @@ int mdev_register_parent(struct mdev_parent *parent, struct device *dev,
 		}
 	}
 
+	down_write(&parent->unreg_sem);
+	parent->dev = dev;
+	up_write(&parent->unreg_sem);
 	return 0;
 
 err_unwind:
@@ -426,6 +459,9 @@ void mdev_unregister_parent(struct mdev_parent *parent)
 		return;
 
 	down_write(&parent->unreg_sem);
+	/* Mark parent unregistered under write lock so any subsequent create/remove
+	 * trylock fails closed even after unreg_sem is released for kobject removal. */
+	parent->dev = NULL;
 
 	mutex_lock(&vgpu_mdev_list_lock);
 	list_for_each_entry_safe(mdev, tmp, &vgpu_mdev_list, next) {
@@ -440,6 +476,10 @@ void mdev_unregister_parent(struct mdev_parent *parent)
 		list_del(&mdev->next);
 		vgpu_mdev_device_remove_common(mdev);
 	}
+
+	/* Drop unreg_sem BEFORE removing sysfs kobjects so any concurrent sysfs
+	 * callback holding kernfs kn->active drains cleanly without AB-BA deadlock. */
+	up_write(&parent->unreg_sem);
 
 	for (i = 0; i < parent->nr_types; i++) {
 		struct mdev_type *t = parent->types ? parent->types[i] : NULL;
@@ -458,8 +498,6 @@ void mdev_unregister_parent(struct mdev_parent *parent)
 		kset_unregister(parent->mdev_types_kset);
 		parent->mdev_types_kset = NULL;
 	}
-
-	up_write(&parent->unreg_sem);
 }
 
 int vgpu_rs_mdev_compat_init(void)

@@ -241,6 +241,13 @@ pub open spec fn spec_apply_seq(m: ReleaseMachine, ops: Seq<ReleaseOp>) -> Relea
     }
 }
 
+/// Spec: slice allowed inside [`ReleaseMachine`]: either a validated non-empty
+/// 2 MiB-aligned discrete VRAM slice (`spec_slice_ok`) OR the empty sentinel
+/// `(0, 0)` used by `0FB` unified-sysmem GPUs (e.g. GB10 DGX Spark).
+pub open spec fn spec_release_slice_ok(sl: VramSlice) -> bool {
+    spec_slice_ok(sl) || (sl.base == 0u64 && sl.size == 0u64)
+}
+
 impl ReleaseMachine {
     /// Well-formedness invariant linking `state` to the exact monotonic prefix
     /// of completed witness bits.
@@ -251,7 +258,7 @@ impl ReleaseMachine {
     /// && self.unpinned && self.scrubbed`.
     pub open spec fn wf(&self) -> bool {
         self.owner.vm.0 != 0
-            && spec_slice_ok(self.slice)
+            && spec_release_slice_ok(self.slice)
             && match self.state {
                 ReleaseState::Active => !self.closed && !self.preempted && !self.leaves_cleared
                     && !self.invalidated && !self.vas_freed && !self.unpinned && !self.scrubbed,
@@ -299,6 +306,41 @@ impl ReleaseMachine {
             state: ReleaseState::Active,
             owner,
             slice,
+            closed: false,
+            preempted: false,
+            leaves_cleared: false,
+            invalidated: false,
+            vas_freed: false,
+            unpinned: false,
+            scrubbed: false,
+        })
+    }
+
+    /// Create a new [`ReleaseMachine`] in [`ReleaseState::Active`] for a `0FB`
+    /// unified-sysmem GPU (no discrete VRAM slice; sentinel `(0, 0)`),
+    /// preserving the exact 7-step release-order state machine and quarantine
+    /// guarantees.
+    pub fn new_zero_fb(owner: OwnerKey) -> (r: Option<Self>)
+        ensures
+            match r {
+                Some(m) => m.wf()
+                    && m.state == ReleaseState::Active
+                    && m.owner == owner
+                    && m.slice.base == 0u64
+                    && m.slice.size == 0u64,
+                None => owner.vm.0 == 0,
+            },
+    {
+        if owner.vm.0 == 0 {
+            return None;
+        }
+        Some(Self {
+            state: ReleaseState::Active,
+            owner,
+            slice: VramSlice {
+                base: 0u64,
+                size: 0u64,
+            },
             closed: false,
             preempted: false,
             leaves_cleared: false,

@@ -734,6 +734,7 @@ struct vgpu_release_fsm;
 
 size_t   vgpu_release_storage_size(void);
 int32_t  vgpu_release_init(struct vgpu_release_fsm *storage, uint32_t vm_id, uint64_t generation, uint64_t slice_base, uint64_t slice_size);
+int32_t  vgpu_release_init_zero_fb(struct vgpu_release_fsm *storage, uint32_t vm_id, uint64_t generation);
 int32_t  vgpu_release_step(struct vgpu_release_fsm *rel, uint32_t op, uint32_t ok);
 #define VGPU_REL_STATE_ACTIVE            0u
 #define VGPU_REL_STATE_ADMISSION_CLOSED  1u
@@ -1165,6 +1166,7 @@ struct vgpu_chan_alloc_commit {
     uint32_t is_shadowed;
     uint32_t pad2;
     uint64_t shadow_hdl;
+    uint64_t host_inst_dma;
 };
 
 struct vgpu_vas_reserve_level {
@@ -1220,6 +1222,7 @@ struct vgpu_rpc_med_ops {
     uint32_t (*is_shadowed_chan)(void *ctx, uint32_t hc, uint32_t chan_ho);
     uint32_t (*lookup_tsg_eng_type)(void *ctx, uint32_t hc, uint32_t hp);
     uint32_t (*alloc_tsg_has_slot)(void *ctx);
+    int32_t  (*alloc_host_inst)(void *ctx, uint64_t gpa, uint64_t sz, uint64_t *out_hdma);
 };
 
 typedef uint32_t (*vgpu_rpc_update_bar_pde_checked_fn)(void *ctx, uint32_t bar_type, uint64_t entry, uint64_t shift);

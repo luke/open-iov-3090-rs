@@ -121,10 +121,46 @@ pub unsafe extern "C" fn vgpu_release_init(
     VGPU_OK
 }
 
+/// Initializes a caller-allocated [`VgpuReleaseFsm`] in `Active` state for a
+/// `0FB` unified-sysmem GPU (sentinel empty slice `(0, 0)`, preserving the
+/// exact Verus 7-step release state machine).
+///
+/// # Safety
+/// `storage` must point to at least [`vgpu_release_storage_size`] aligned writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_release_init_zero_fb(
+    storage: *mut VgpuReleaseFsm,
+    vm_id: u32,
+    generation: u64,
+) -> i32 {
+    if storage.is_null() || !storage.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let owner = OwnerKey {
+        vm: VmId(vm_id),
+        generation: Generation(generation),
+    };
+    let Some(fsm) = ReleaseMachine::new_zero_fb(owner) else {
+        return VGPU_ERR_INVAL;
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `storage` checked non-null and aligned.
+    unsafe {
+        ptr::write(
+            storage,
+            VgpuReleaseFsm {
+                magic: VGPU_RELEASE_MAGIC,
+                fsm,
+            },
+        );
+    }
+    VGPU_OK
+}
+
 /// Advances the verified teardown FSM by one step (`VGPU_REL_OP_*`).
 ///
 /// # Safety
-/// `rel` must be initialized by [`vgpu_release_init`].
+/// `rel` must be initialized by [`vgpu_release_init`] or [`vgpu_release_init_zero_fb`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_release_step(rel: *mut VgpuReleaseFsm, op: u32, ok: u32) -> i32 {
     #[allow(unsafe_code)]

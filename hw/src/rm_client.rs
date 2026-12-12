@@ -17,8 +17,11 @@ use crate::traits::HwError;
 /// `SET_GUEST_SYSTEM_INFO` (`fn 1`) payload size (`792` bytes).
 pub const SET_GUEST_SYS_INFO_SIZE: usize = 792;
 
-/// Minimum `GET_GSP_STATIC_INFO` (`fn 65`) payload/budget size (`1656` bytes).
+/// Minimum `GET_GSP_STATIC_INFO` (`fn 65`) payload/budget size for R570 (`1656` bytes).
 pub const GSP_STATIC_INFO_MIN_SIZE: usize = 1656;
+
+/// Minimum `GET_GSP_STATIC_INFO` (`fn 65`) payload/budget size for R580 (`1792` bytes, GB20B `580.178.04`).
+pub const GSP_STATIC_INFO_R580_SIZE: usize = 1792;
 
 /// `NV01_ROOT` class ID (`0x0000_0000`).
 pub const CLASS_NV01_ROOT: u32 = 0x0000_0000;
@@ -160,6 +163,33 @@ pub fn decode_gsp_static_info(payload: &[u8]) -> Result<GspStaticInfoSummary, Hw
         h_internal_subdevice: read_le_u32(payload, 1608).ok_or(HwError::BadProtocol)?,
         fw_wpr_nonwpr_start: rd_u64(payload, 1640).ok_or(HwError::BadProtocol)?,
         fw_wpr_frts_offset: rd_u64(payload, 1648).ok_or(HwError::BadProtocol)?,
+        gpu_name,
+    })
+}
+
+/// Decodes key fields of an R580 (`580.178.04`, GB20B) `GspStaticConfigInfo`
+/// reply payload (`>= 1792` bytes, +128-byte shift after `fbRegionInfoParams`).
+pub fn decode_gsp_static_info_r580(payload: &[u8]) -> Result<GspStaticInfoSummary, HwError> {
+    if payload.len() < GSP_STATIC_INFO_R580_SIZE {
+        return Err(HwError::BadProtocol);
+    }
+    let mut gpu_name = [0u8; 64];
+    if let Some(src) = payload.get(1388..1452) {
+        gpu_name.copy_from_slice(src);
+        gpu_name[63] = 0;
+    }
+    Ok(GspStaticInfoSummary {
+        fb_length: rd_u64(payload, 1352).ok_or(HwError::BadProtocol)?,
+        fb_bus_width: read_le_u32(payload, 1368).ok_or(HwError::BadProtocol)?,
+        fb_ram_type: read_le_u32(payload, 1372).ok_or(HwError::BadProtocol)?,
+        l2_cache_size: read_le_u32(payload, 1384).ok_or(HwError::BadProtocol)?,
+        bar1_pde_base: rd_u64(payload, 1664).ok_or(HwError::BadProtocol)?,
+        bar2_pde_base: rd_u64(payload, 1672).ok_or(HwError::BadProtocol)?,
+        h_internal_client: read_le_u32(payload, 1728).ok_or(HwError::BadProtocol)?,
+        h_internal_device: read_le_u32(payload, 1732).ok_or(HwError::BadProtocol)?,
+        h_internal_subdevice: read_le_u32(payload, 1736).ok_or(HwError::BadProtocol)?,
+        fw_wpr_nonwpr_start: rd_u64(payload, 1768).ok_or(HwError::BadProtocol)?,
+        fw_wpr_frts_offset: rd_u64(payload, 1776).ok_or(HwError::BadProtocol)?,
         gpu_name,
     })
 }
@@ -373,4 +403,31 @@ pub fn decode_fb_region_info(params: &[u8]) -> Result<FbRegionInfo, HwError> {
         num_regions: u32::try_from(count).unwrap_or(0),
         regions,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_r580_static_info_extracts_gb20b_offsets() {
+        let short = [0u8; GSP_STATIC_INFO_MIN_SIZE];
+        assert!(decode_gsp_static_info_r580(&short).is_err());
+
+        let mut buf = [0u8; GSP_STATIC_INFO_R580_SIZE];
+        buf[1388..1399].copy_from_slice(b"NVIDIA GB10");
+        buf[1672..1680].copy_from_slice(&0xc121_c000u64.to_le_bytes());
+        buf[1728..1732].copy_from_slice(&0xc200_0005u32.to_le_bytes());
+        buf[1732..1736].copy_from_slice(&0xabcd_0080u32.to_le_bytes());
+        buf[1736..1740].copy_from_slice(&0xabcd_2080u32.to_le_bytes());
+
+        let info = decode_gsp_static_info_r580(&buf).unwrap();
+        assert_eq!(info.fb_length, 0);
+        assert_eq!(info.bar2_pde_base, 0xc121_c000);
+        assert_eq!(info.h_internal_client, 0xc200_0005);
+        assert_eq!(info.h_internal_device, 0xabcd_0080);
+        assert_eq!(info.h_internal_subdevice, 0xabcd_2080);
+        assert!(info.gpu_name.starts_with(b"NVIDIA GB10\0"));
+    }
 }

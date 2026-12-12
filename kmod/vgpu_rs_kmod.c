@@ -875,9 +875,9 @@ static int gb10_sysheap_alloc(struct vgpu_rs_dev *d, u64 total_bytes)
 		d->gb10_sysheap_blocks[nblocks] = pg;
 		d->gb10_sysheap_orders[nblocks] = (u8)order;
 		nblocks++;
+		d->gb10_sysheap_nblocks = nblocks;
 		remaining -= (u64)PAGE_SIZE << order;
 	}
-	d->gb10_sysheap_nblocks = nblocks;
 
 	if (sg_alloc_table(&d->gb10_sysheap_sgt, nblocks, GFP_KERNEL))
 		goto err_nomem;
@@ -1187,7 +1187,7 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		/* Fail fast & quarantine if GPU FBHUB/PRI is wedged instead of spinning 65k slow chunks.
 		 * Measure hardware elapsed time strictly inside pramin_lock so host scheduling/lock
 		 * contention never causes spurious slice quarantine (Astra H6). */
-		if (rb != 0u || hw_ns > 50000000ULL) {
+		if (rb != 0u || hw_ns > 2000000000ULL) {
 			pr_err("vgpu_rs: phys_vram_zero abort at +0x%llx rb=0x%08x chunk_ms=%llu\n",
 			       done, rb, hw_ns / 1000000ULL);
 			return -EIO;
@@ -1428,7 +1428,9 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		}
 		kvfree(tmp_rx);
 		rv = kmod_mmio_read32(d, d->chip.reg_gsp_riscv_cpuctl);
-		if (rc != VGPU_OK || ((rv & BIT(7)) && !(rv & BIT(4)))) {
+		if (rc != VGPU_OK || rv == 0xffffffffu ||
+		    (rv & 0xffff0000u) == 0xbadf0000u ||
+		    !(rv & BIT(4)) || (rv & BIT(7))) {
 			pr_err("vgpu_rs: M3.1 GB20B teardown FAILED rc=%d RISCV_CPUCTL=0x%08x; clearing master & leaking DMA\n",
 			       rc, rv);
 			pci_clear_master(d->pdev);
@@ -1539,7 +1541,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 		u8 *zreq = kvzalloc(4096, GFP_KERNEL);
 
 		if (zreq) {
-			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, 1656u, &rres,
+			size_t sci_req_len = (d->chip.profile_id == VGPU_PROFILE_GB10_DGX_SPARK) ? 1792u : 1656u;
+
+			if (vgpu_rs_host_raw_rpc(d, 65u, zreq, sci_req_len, &rres,
 						 d->static_info_raw, VGPU_RX_BUF_SIZE - 0x100u,
 						 &rlen) == VGPU_OK && rres == 0) {
 				d->static_info_raw_len = rlen;
@@ -1581,6 +1585,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 		memset(d->rusd_va, 0, 4096);
 		pr_info("vgpu_rs: M4 GB20B 0FB host GSP-RM + Verus HandleMap/TokenMap READY on %s\n",
 			pci_name(d->pdev));
+		rc = vgpu_rs_mdev_init(d);
+		if (rc)
+			return rc;
 		return 0;
 	}
 
@@ -2041,10 +2048,10 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 	return 0;
 
 err_hw:
-	kfree(sys_info_buf);
-	kfree(reg_buf);
 	run_teardown_if_needed(d);
 out_tmp:
+	kfree(sys_info_buf);
+	kfree(reg_buf);
 	free_boot_staging(d);
 	return rc;
 }
@@ -2264,10 +2271,10 @@ static int run_m3_1_gb20b_boot(struct vgpu_rs_dev *d,
 	return 0;
 
 err_hw:
-	kfree(sys_info_buf);
-	kfree(reg_buf);
 	run_teardown_if_needed(d);
 out_tmp:
+	kfree(sys_info_buf);
+	kfree(reg_buf);
 	free_boot_staging(d);
 	return rc;
 }
@@ -2540,10 +2547,12 @@ out_tmp:
  * PCI claim / probe / release
  * ------------------------------------------------------------------------- */
 
-static void power_lock_dev(struct pci_dev *p)
+static void power_lock_dev(struct pci_dev *p, bool *was_auto_out)
 {
 	if (!p)
 		return;
+	if (was_auto_out)
+		*was_auto_out = !p->dev.power.runtime_auto ? false : true;
 	pm_runtime_forbid(&p->dev);
 	pci_d3cold_disable(p);
 	pm_runtime_get_sync(&p->dev);
@@ -2551,14 +2560,15 @@ static void power_lock_dev(struct pci_dev *p)
 		pci_set_power_state(p, PCI_D0);
 }
 
-static void power_unlock_dev(struct pci_dev *p)
+static void power_unlock_dev(struct pci_dev *p, bool restore_auto)
 {
 	if (!p)
 		return;
 	pm_runtime_put_sync(&p->dev);
 	if (p->device != 0x2e12) {
 		pci_d3cold_enable(p);
-		pm_runtime_allow(&p->dev);
+		if (restore_auto)
+			pm_runtime_allow(&p->dev);
 	}
 }
 
@@ -2904,9 +2914,9 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	if (d->dev_enabled && !d->boot_leaked)
 		pci_disable_device(d->pdev);
 	if (d->pm_locked && !d->boot_leaked) {
-		power_unlock_dev(d->pdev);
-		power_unlock_dev(d->sibling);
-		power_unlock_dev(d->bridge);
+		power_unlock_dev(d->pdev, d->pdev_rpm_was_auto);
+		power_unlock_dev(d->sibling, d->sibling_rpm_was_auto);
+		power_unlock_dev(d->bridge, d->bridge_rpm_was_auto);
 	}
 	pci_dev_put(d->sibling);
 	pci_dev_put(d->bridge);
@@ -2919,6 +2929,12 @@ static int __init vgpu_rs_init(void)
 	struct vgpu_rs_dev *d;
 	int dom = 0, rc;
 	unsigned int bus = 0, dev = 0, fn = 0;
+
+	if (PAGE_SIZE != 4096) {
+		pr_err("vgpu_rs: host PAGE_SIZE=%lu is unsupported (requires 4096-byte pages)\n",
+		       (unsigned long)PAGE_SIZE);
+		return -EOPNOTSUPP;
+	}
 
 	if (!hazard_ack) {
 		pr_err("vgpu_rs: refusing load without hazard_ack=1\n");
@@ -2970,9 +2986,12 @@ static int __init vgpu_rs_init(void)
 	if (d->pdev->bus && d->pdev->bus->self)
 		d->bridge = pci_dev_get(d->pdev->bus->self);
 
-	if (d->pdev->dev.power.runtime_status == RPM_SUSPENDED ||
-	    (d->bridge && d->bridge->dev.power.runtime_status == RPM_SUSPENDED)) {
-		pr_err("vgpu_rs: refusing claim of %s: GPU or root port is already RPM_SUSPENDED (set power/control=on while active first)\n",
+	/* On GB20B (DGX Spark 0x2e12), resuming an already RPM_SUSPENDED Tegra
+	 * PCIe root port or GPU hangs MMIO. Discrete GPUs resume cleanly below. */
+	if (d->pdev->device == 0x2e12 &&
+	    (d->pdev->dev.power.runtime_status == RPM_SUSPENDED ||
+	     (d->bridge && d->bridge->dev.power.runtime_status == RPM_SUSPENDED))) {
+		pr_err("vgpu_rs: refusing claim of %s: GB20B GPU or root port is already RPM_SUSPENDED (set power/control=on while active first)\n",
 		       pci_name(d->pdev));
 		pci_dev_put(d->sibling);
 		pci_dev_put(d->bridge);
@@ -2983,9 +3002,9 @@ static int __init vgpu_rs_init(void)
 	}
 
 	/* Rule #1: power-lock root port + sibling + GPU BEFORE unbinding driver. */
-	power_lock_dev(d->bridge);
-	power_lock_dev(d->sibling);
-	power_lock_dev(d->pdev);
+	power_lock_dev(d->bridge, &d->bridge_rpm_was_auto);
+	power_lock_dev(d->sibling, &d->sibling_rpm_was_auto);
+	power_lock_dev(d->pdev, &d->pdev_rpm_was_auto);
 	d->pm_locked = true;
 	msleep(50);
 

@@ -24,7 +24,7 @@
 )]
 
 use vgpu_core::arch::{
-    VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090, profile_from_id, profile_is_ce_class,
+    VGPU_PROFILE_GA102_RTX3090, profile_from_id, profile_is_ce_class,
     profile_shadow_launch_dma_valid,
 };
 use vgpu_core::ce_precopy::{
@@ -836,14 +836,22 @@ fn remap_comp_multipliers(val: u32, remap_comp: u32) -> (u64, u64) {
     (csz.saturating_mul(src_comp), csz.saturating_mul(dst_comp))
 }
 
+/// True on Blackwell profiles (GB202 and GB10/GB20B) that support
+/// `NVC8B5_SET_MEMORY_SCRUB_PARAMETERS` (`0x06fc`) and `LAUNCH_DMA` bit 23.
+#[inline]
+fn supports_blackwell_scrub(profile_id: u32) -> bool {
+    profile_id == vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090
+        || profile_id == vgpu_core::arch::VGPU_PROFILE_GB10_DGX_SPARK
+}
+
 /// True when `LAUNCH_DMA` invokes Hopper/Blackwell fast memory scrub
 /// (`NVC8B5_LAUNCH_DMA_MEMORY_SCRUB_ENABLE_TRUE`, bit 23) with `REMAP_ENABLE == 0`
-/// on GB202. Hardware zero-fills `OFFSET_OUT` without reading `OFFSET_IN`
-/// (OpenRM `mem_utils_gm107.c` still sets `SRC_TYPE_PHYSICAL` without pushing
-/// `OFFSET_IN`).
+/// on GB202 or GB10 (GB20B). Hardware zero-fills `OFFSET_OUT` without reading
+/// `OFFSET_IN` (OpenRM `mem_utils_gm107.c` still sets `SRC_TYPE_PHYSICAL`
+/// without pushing `OFFSET_IN`).
 #[inline]
 fn is_gb202_mem_scrub_launch(profile_id: u32, val: u32) -> bool {
-    profile_id == vgpu_core::arch::VGPU_PROFILE_GB202_RTX5090
+    supports_blackwell_scrub(profile_id)
         && (val & (1u32 << 23)) != 0
         && (val & (1u32 << 10)) == 0
 }
@@ -1133,6 +1141,8 @@ fn ce_handle_one_method<O: CeScanOps>(
                 match mop {
                     // Safe unprivileged MEMBAR & L2 cache maintenance operations.
                     0x05 | 0x0d | 0x0e | 0x0f | 0x10 | 0x15 => return true,
+                    // Blackwell NVC96F_MEM_OP_D_OPERATION_L2_SYSMEM_NCOH_INVALIDATE (0x11).
+                    0x11 if supports_blackwell_scrub(st.profile_id) => return true,
                     // Privileged MMU_TLB_INVALIDATE (0x09) & TARGETED (0x0a):
                     // require Run-encoded MEM_OP_C & MEM_OP_D in the same PB,
                     // force PDB_ALL=1 and canonicalize TARGETED -> INVALIDATE.
@@ -1232,10 +1242,10 @@ fn ce_handle_one_method<O: CeScanOps>(
         0x0414 => st.regs.pitch_out = val,
         0x0418 => st.regs.line_len = val,
         0x041c => st.regs.line_cnt = if val != 0 { val } else { 1 },
-        // Hopper/Blackwell NVC8B5_SET_MEMORY_SCRUB_PARAMETERS (0x06fc): bit 0 DISCARDABLE only, GB202 only.
+        // Hopper/Blackwell NVC8B5_SET_MEMORY_SCRUB_PARAMETERS (0x06fc): bit 0 DISCARDABLE only, Blackwell only.
         0x06fc => {
             if st.is_shadowed
-                && (st.profile_id != VGPU_PROFILE_GB202_RTX5090 || (val & !1u32) != 0u32)
+                && (!supports_blackwell_scrub(st.profile_id) || (val & !1u32) != 0u32)
             {
                 return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
             }
@@ -1256,6 +1266,15 @@ fn ce_handle_one_method<O: CeScanOps>(
         0x0734 => st.regs.src_depth = val,
         0x0738 => st.regs.src_layer = val,
         0x073c => st.regs.src_origin = val,
+        // Alternate 32-bit block-linear origin registers (clc7b5.h): Vulkan R580
+        // transfer queues explicitly zero these (val == 0) during copy setup;
+        // non-zero values stay rejected on shadowed channels because only the
+        // packed 16-bit origins (0x0720 / 0x073c) are modeled in bounds checks.
+        0x0744 | 0x0748 | 0x074c | 0x0750 => {
+            if val != 0 && st.is_shadowed {
+                return st.fail(CeFailReason::IllegalMethod, u64::from(mcur), u64::from(val));
+            }
+        }
         0x0300 => {
             if pos_opt.is_none() && (val & ((1u32 << 12) | (1u32 << 13))) != 0 {
                 return st.fail(CeFailReason::ImmdPhysLaunchBlocked, u64::from(val), 0);
@@ -2164,6 +2183,20 @@ mod tests {
         let mut pb9 = [inc_hdr(0, 0x0034, 1), 0x09u32 << 27]; // TLB_INVALIDATE without MEM_OP_C
         assert!(!ce_scan_pb_v1(&mut st9, &mut ops, &mut pb9).ok);
         assert_eq!(st9.fail_reason, CeFailReason::IllegalMethod);
+
+        // Blackwell NVC96F_MEM_OP_D_OPERATION_L2_SYSMEM_NCOH_INVALIDATE (0x11):
+        // allowed on GB10/GB202, rejected on GA102.
+        let mut st10 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st10.is_shadowed = true;
+        let mut pb10 = [inc_hdr(0, 0x0034, 1), 0x11u32 << 27];
+        assert!(!ce_scan_pb_v1(&mut st10, &mut ops, &mut pb10).ok);
+        assert_eq!(st10.fail_reason, CeFailReason::IllegalMethod);
+
+        let mut st11 = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+        st11.is_shadowed = true;
+        st11.profile_id = vgpu_core::arch::VGPU_PROFILE_GB10_DGX_SPARK;
+        let mut pb11 = [inc_hdr(0, 0x0034, 1), 0x11u32 << 27];
+        assert!(ce_scan_pb_v1(&mut st11, &mut ops, &mut pb11).ok);
     }
 
     #[test]
@@ -2412,6 +2445,14 @@ mod tests {
             let mut pb_bad = [inc_hdr(4, bad_meth, 1), bad_val];
             assert!(!ce_scan_pb_v1(&mut st_bad, &mut ops, &mut pb_bad).ok, "method 0x{bad_meth:x} val=0x{bad_val:x} must reject");
             assert_eq!(st_bad.fail_reason, CeFailReason::IllegalMethod);
+        }
+        // Zeroing alternate 32-bit origin registers (0x0744..0x0750, val == 0) is a no-op
+        // used by Vulkan R580 transfer setup and must be accepted.
+        for &alt_meth in &[0x0744u32, 0x0748u32, 0x074cu32, 0x0750u32] {
+            let mut st_zero = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_zero.is_shadowed = true;
+            let mut pb_zero = [inc_hdr(4, alt_meth, 1), 0u32];
+            assert!(ce_scan_pb_v1(&mut st_zero, &mut ops, &mut pb_zero).ok, "method 0x{alt_meth:x} val=0 must pass");
         }
 
         // 11. REMAP 3-bit selector bit-3 spoof (0x8888): bit 3 set with low 3 bits = 0 (SRC_X)

@@ -763,17 +763,27 @@ void mdev_rpc_note_alloc_sys_range_locked(struct vgpu_rs_mdev *m, u64 gpa, u64 l
 	u32 k;
 
 	lockdep_assert_held(&m->pin_lock);
-	if (!m || !m->rpc_alloc_inflight || !len || m->rpc_alloc_pin_ovf)
+	if (!m || !m->rpc_alloc_inflight || !len)
 		return;
 	if (gpa + len < gpa) {
 		m->rpc_alloc_pin_ovf = true;
+		m->rpc_alloc_min_gpa = 0ULL;
+		m->rpc_alloc_max_gpa = U64_MAX;
 		return;
 	}
 	hi = PAGE_ALIGN(gpa + len);
 	if (hi <= lo) {
 		m->rpc_alloc_pin_ovf = true;
+		m->rpc_alloc_min_gpa = 0ULL;
+		m->rpc_alloc_max_gpa = U64_MAX;
 		return;
 	}
+	if (lo < m->rpc_alloc_min_gpa)
+		m->rpc_alloc_min_gpa = lo;
+	if (hi > m->rpc_alloc_max_gpa)
+		m->rpc_alloc_max_gpa = hi;
+	if (m->rpc_alloc_pin_ovf)
+		return;
 	for (k = 0; k < m->rpc_alloc_pin_cnt; k++) {
 		if (lo <= m->rpc_alloc_pin_hi[k] && hi >= m->rpc_alloc_pin_lo[k]) {
 			if (lo < m->rpc_alloc_pin_lo[k])
@@ -848,9 +858,10 @@ bool mdev_chan_overlaps_unmap(const struct vgpu_guest_chan *ch, u64 u_lo, u64 u_
 					   ch->ctrl_sys_ranges[k].hi, u_lo, u_hi))
 			return true;
 	}
-	if (ch->inst_is_sys && mdev_page_range_overlaps(ch->inst_base, 0x1000ULL, u_lo, u_hi))
+	if (ch->inst_is_sys && !ch->is_shadowed && !ch->hw_inst_dma &&
+	    mdev_page_range_overlaps(ch->inst_base, 0x1000ULL, u_lo, u_hi))
 		return true;
-	if (ch->userd_is_sys) {
+	if (ch->userd_is_sys && !ch->is_shadowed) {
 		if (mdev_page_range_overlaps(ch->userd_base, 0x1000ULL, u_lo, u_hi))
 			return true;
 		if (ch->userd_alt && mdev_page_range_overlaps(ch->userd_alt, 0x1000ULL, u_lo, u_hi))
@@ -1557,6 +1568,45 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
  *   - Trusted retirement exclusively via host-owned completion_page
  * ------------------------------------------------------------------------- */
 
+static bool mdev_chan_has_pending_fence_locked(struct vgpu_rs_mdev *m, u32 chan_idx)
+{
+	u32 fi, cap;
+
+	if (!m || !m->fence_q || !vgpu_fence_queue_has_pending(m->fence_q))
+		return false;
+	cap = vgpu_fence_queue_capacity();
+	for (fi = 0; fi < cap; fi++) {
+		struct vgpu_pending_fence pf;
+		if (vgpu_fence_queue_get(m->fence_q, fi, &pf) == 1 &&
+		    pf.chan_idx == chan_idx)
+			return true;
+	}
+	return false;
+}
+
+static void mdev_maybe_clear_idle_shadow_phys_sys_locked(struct vgpu_rs_mdev *m,
+							 struct vgpu_guest_chan *ch)
+{
+	struct vgpu_ce_shadow_stats st;
+	u32 ci;
+
+	lockdep_assert_held(&m->chan_lock);
+	if (!ch || !ch->active || !ch->shadow || !ch->shadow->ring)
+		return;
+	if (ch->phys_sys_cnt == 0u && !ch->phys_sys_overflow)
+		return;
+	if (ch->pending_submit_seq != 0ULL || ch->ce_dirty_state != 0u)
+		return;
+	ci = (u32)(ch - m->chans);
+	if (ci >= ARRAY_SIZE(m->chans) || mdev_chan_has_pending_fence_locked(m, ci))
+		return;
+	if (vgpu_ce_shadow_stats_v1(ch->shadow->ring, &st) == VGPU_OK &&
+	    st.lease_count == 0u) {
+		ch->phys_sys_cnt = 0u;
+		ch->phys_sys_overflow = false;
+	}
+}
+
 static u32 mdev_reap_shadow_chan_locked(struct vgpu_rs_mdev *m,
 					struct vgpu_guest_chan *ch)
 {
@@ -1576,7 +1626,43 @@ static u32 mdev_reap_shadow_chan_locked(struct vgpu_rs_mdev *m,
 			(void)mdev_guest_mem_rw(m, uaddr + 0x88u, ch->userd_is_sys,
 						&ret.new_guest_gp_get, 4, true);
 	}
+	mdev_maybe_clear_idle_shadow_phys_sys_locked(m, ch);
 	return ret.retired_count;
+}
+
+void mdev_drain_idle_shadow_phys_sys(struct vgpu_rs_mdev *m)
+{
+	u32 ci;
+
+	lockdep_assert_held(&m->chan_lock);
+	if (!m)
+		return;
+	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
+		struct vgpu_guest_chan *ch = &m->chans[ci];
+		struct vgpu_ce_shadow_stats st;
+		u32 tries;
+
+		if (!ch->active || !ch->shadow || !ch->shadow->ring)
+			continue;
+		if (ch->phys_sys_cnt == 0u && !ch->phys_sys_overflow)
+			continue;
+		(void)mdev_reap_shadow_chan_locked(m, ch);
+		if (ch->phys_sys_cnt == 0u && !ch->phys_sys_overflow)
+			continue;
+		for (tries = 0; tries < 1000u; tries++) {
+			(void)mdev_reap_shadow_chan_locked(m, ch);
+			if (ch->phys_sys_cnt == 0u && !ch->phys_sys_overflow)
+				break;
+			if (vgpu_ce_shadow_stats_v1(ch->shadow->ring, &st) != VGPU_OK ||
+			    st.lease_count == 0u)
+				break;
+			if (tries < 200u)
+				udelay(2);
+			else
+				usleep_range(50, 100);
+		}
+		mdev_maybe_clear_idle_shadow_phys_sys_locked(m, ch);
+	}
 }
 
 void mdev_reap_all_shadows(struct vgpu_rs_mdev *m)

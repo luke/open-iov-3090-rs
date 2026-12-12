@@ -82,6 +82,7 @@ pub struct VgpuChanAllocCommitC {
     pub is_shadowed: u32,
     pub pad2: u32,
     pub shadow_hdl: u64,
+    pub host_inst_dma: u64,
 }
 
 #[repr(C)]
@@ -252,6 +253,7 @@ pub struct VgpuRpcMedOpsC {
     pub is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
     pub lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
     pub alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
+    pub alloc_host_inst: Option<VgpuRpcPinContigFn>,
 }
 
 struct CRpcOps {
@@ -293,6 +295,7 @@ struct CRpcOps {
     is_shadowed_chan: Option<VgpuRpcPairBoolFn>,
     lookup_tsg_eng_type: Option<VgpuRpcPairBoolFn>,
     alloc_tsg_has_slot: Option<VgpuRpcSimpleBoolFn>,
+    alloc_host_inst: Option<VgpuRpcPinContigFn>,
 }
 
 impl RpcMedOps for CRpcOps {
@@ -476,6 +479,13 @@ impl RpcMedOps for CRpcOps {
             true
         }
     }
+    fn alloc_host_inst(&mut self, gpa: u64, sz: u64) -> Option<u64> {
+        let f = self.alloc_host_inst?;
+        let mut hdma: u64 = 0;
+        // SAFETY: Valid C callback; `hdma` is writable.
+        let rc = unsafe { f(self.ctx, gpa, sz, &raw mut hdma) };
+        if rc == 0 && hdma != 0 { Some(hdma) } else { None }
+    }
     fn alloc_chan_commit(&mut self, info: &ChanAllocCommit) {
         let c = VgpuChanAllocCommitC {
             hc: info.hc,
@@ -497,6 +507,7 @@ impl RpcMedOps for CRpcOps {
             is_shadowed: u32::from(info.is_shadowed),
             pad2: 0,
             shadow_hdl: info.shadow_hdl,
+            host_inst_dma: info.host_inst_dma,
         };
         // SAFETY: `&raw const c` is valid for the duration of the callback.
         unsafe { (self.alloc_chan_commit)(self.ctx, &raw const c) };
@@ -882,6 +893,7 @@ pub unsafe extern "C" fn vgpu_mdev_handle_rpc_v2(
         is_shadowed_chan: c_ops.is_shadowed_chan,
         lookup_tsg_eng_type: c_ops.lookup_tsg_eng_type,
         alloc_tsg_has_slot: c_ops.alloc_tsg_has_slot,
+        alloc_host_inst: c_ops.alloc_host_inst,
     };
 
     // SAFETY: Caller guarantees `inst_snap` points to `RPC_MAX_CHAN_INSTS` (256) writable `u64`s.

@@ -81,6 +81,9 @@ struct vgpu_rs_dev {
 	bool region_req;
 	bool dev_enabled;
 	bool pm_locked;
+	bool bridge_rpm_was_auto;
+	bool sibling_rpm_was_auto;
+	bool pdev_rpm_was_auto;
 	bool gsp_booted;
 	bool boot_in_progress;
 	bool boot_leaked;

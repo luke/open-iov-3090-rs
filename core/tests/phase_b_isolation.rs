@@ -839,3 +839,28 @@ fn ce_shadow_ring_and_channel_priv_policy() {
     assert!(ring.reset_after_confirmed_isolation(true));
     assert_eq!(ring.in_flight_count(), 0);
 }
+
+#[test]
+fn release_zero_fb_happy_path_and_quarantine() {
+    assert!(ReleaseMachine::new_zero_fb(owner(0, 1)).is_none());
+    let mut m = ReleaseMachine::new_zero_fb(owner(3, 1)).unwrap();
+    assert_eq!(m.slice.base, 0);
+    assert_eq!(m.slice.size, 0);
+    assert_ne!(m.state, ReleaseState::Scrubbed);
+    m.close_admission().unwrap();
+    m.confirm_preempt(true).unwrap();
+    m.mark_leaves_cleared().unwrap();
+    m.confirm_invalidate(true).unwrap();
+    m.confirm_vas_freed(true).unwrap();
+    m.mark_sys_unpinned().unwrap();
+    assert!(m.can_restart_same_owner());
+    m.confirm_scrub(true).unwrap();
+    assert_eq!(m.state, ReleaseState::Scrubbed);
+
+    // Failure during preempt permanently quarantines 0FB release too.
+    let mut bad = ReleaseMachine::new_zero_fb(owner(4, 1)).unwrap();
+    bad.close_admission().unwrap();
+    assert_eq!(bad.confirm_preempt(false), Err(ReleaseError::StepUnconfirmed));
+    assert_eq!(bad.state, ReleaseState::Quarantined);
+    assert_ne!(bad.state, ReleaseState::Scrubbed);
+}

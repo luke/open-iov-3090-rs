@@ -198,6 +198,10 @@ pub const REG_VF_BAR2_BLOCK_LO: u32 = 0x00b8_0f70;
 /// Hopper/Blackwell `NV_VIRTUAL_FUNCTION_PRIV_BUS_BAR2_BLOCK_HIGH_ADDR`.
 pub const REG_VF_BAR2_BLOCK_HI: u32 = 0x00b8_0f74;
 
+/// `NV_VIRTUAL_FUNCTION_TIME_0` (low 32 bits of PTIMER, low 5 bits zero per `tmrGetTimeEx_GH100`).
+pub const REG_VF_TIME_0: u32 = 0x00bb_0080;
+/// `NV_VIRTUAL_FUNCTION_TIME_1` (high 32 bits of PTIMER).
+pub const REG_VF_TIME_1: u32 = 0x00bb_0084;
 /// GA10x VF channel doorbell (`0xBB0090`).
 pub const REG_VF_DOORBELL: u32 = 0x00bb_0090;
 
@@ -541,8 +545,15 @@ impl GuestBar0Model {
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
 
-            REG_PTIMER_TIME_0 | REG_PGC6_SCI_SEC_TIMER_TIME_0 => Some(lo32(now_ns)),
-            REG_PTIMER_TIME_1 | REG_PGC6_SCI_SEC_TIMER_TIME_1 => Some(hi32(now_ns)),
+            REG_PTIMER_TIME_0 | REG_VF_TIME_0 | REG_PGC6_SCI_SEC_TIMER_TIME_0 => {
+                if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device {
+                    // `tmrGetTimeEx_GH100` requires TIME_0 low 5 bits == 0 (`NSEC_SHIFT_MASK`).
+                    Some(lo32(now_ns) & !0x1fu32)
+                } else {
+                    Some(lo32(now_ns))
+                }
+            }
+            REG_PTIMER_TIME_1 | REG_VF_TIME_1 | REG_PGC6_SCI_SEC_TIMER_TIME_1 => Some(hi32(now_ns)),
             REG_PTIMER_PLM => Some(0x10),
             REG_PGC6_SCI_SYS_TIMER_OFFSET_0 => Some(self.sci_timer_off_0),
             REG_PGC6_SCI_SYS_TIMER_OFFSET_1 => Some(self.sci_timer_off_1),
@@ -832,12 +843,19 @@ impl GuestBar0Model {
         if req_nvdm == NVDM_TYPE_COT {
             // NVDM_PAYLOAD_COT starts at byte 8 (emem[2]); boot_args_gpa is at +0x354 -> emem[215..216].
             let fmc_boot_params_gpa = join_u64(self.fsp_emem_tx[216], self.fsp_emem_tx[215]);
-            let (lo, hi) = compute_wpr2_bounds(self.fb_bytes);
-            self.wpr2_lo = lo;
-            self.wpr2_hi = hi;
+            if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device {
+                // GB20B 0FB SoC has no discrete VRAM WPR2 region.
+                self.wpr2_lo = 0;
+                self.wpr2_hi = 0;
+                self.gsp_riscv_cpuctl = GA10X_RISCV_ACTIVE_BIT | 0x0000_0100;
+            } else {
+                let (lo, hi) = compute_wpr2_bounds(self.fb_bytes);
+                self.wpr2_lo = lo;
+                self.wpr2_hi = hi;
+                self.gsp_riscv_cpuctl = GA10X_RISCV_ACTIVE_BIT;
+            }
             self.gsp_mailbox0 = 0;
             self.gsp_mailbox1 = 0;
-            self.gsp_riscv_cpuctl = GA10X_RISCV_ACTIVE_BIT;
             self.state = GuestBootState::BooterDone;
             return GuestTrapAction::Gb202CotBoot {
                 fmc_boot_params_gpa,
@@ -1149,5 +1167,55 @@ mod tests {
         );
         let ga102 = GuestBar0Model::new(4u64 << 30);
         assert_eq!(ga102.mmio_read32(REG_GSP_RESET_PLM, 0), 0);
+    }
+
+    #[test]
+    fn gb20b_virtual_sec2_emem_handles_0fb_cot_boot_ptimer_and_teardown() {
+        use crate::gb10::{
+            GB20B_COT_HASH_SIZE, GB20B_COT_PKEY_SIZE, GB20B_COT_SIG_SIZE, sec2_boot_gsp_fmc,
+        };
+
+        let mut mmio = Bar0MockMmio {
+            model: GuestBar0Model::new_gb20b(),
+            cot_gpa: None,
+        };
+        let mut clk = DummyClk(0);
+        let boot_args_gpa = 0x0000_0001_4567_8000u64;
+        let hash = [0x44u8; GB20B_COT_HASH_SIZE];
+        let pubkey = [0x55u8; GB20B_COT_PKEY_SIZE];
+        let sig = [0x66u8; GB20B_COT_SIG_SIZE];
+
+        // PTIMER low 5 bits must be zero on GB20B (tmrGetTimeEx_GH100 NSEC_SHIFT_MASK).
+        let t0 = mmio.model.mmio_read32(REG_PTIMER_TIME_0, 0x1234_567f);
+        let vf_t0 = mmio.model.mmio_read32(REG_VF_TIME_0, 0x1234_567f);
+        assert_eq!(t0, 0x1234_5660);
+        assert_eq!(vf_t0, 0x1234_5660);
+        assert_eq!(mmio.model.mmio_read32(REG_PMC_BOOT_0, 0), 0x1bb0_00a1);
+        assert_eq!(mmio.model.mmio_read32(REG_LOCAL_MEMORY_RANGE, 0), 0);
+
+        assert!(sec2_boot_gsp_fmc(
+            &mut mmio,
+            &mut clk,
+            0x0000_0001_0000_0000,
+            boot_args_gpa,
+            0,
+            &hash,
+            &pubkey,
+            &sig,
+        )
+        .is_ok());
+
+        assert_eq!(mmio.cot_gpa, Some(boot_args_gpa));
+        assert_eq!(mmio.model.state(), GuestBootState::BooterDone);
+        assert_eq!(mmio.model.mmio_read32(REG_WPR2_ADDR_LO, 0), 0);
+        assert_eq!(mmio.model.mmio_read32(REG_WPR2_ADDR_HI, 0), 0);
+        assert_eq!(mmio.model.mmio_read32(REG_GSP_RISCV_CPUCTL, 0), 0x0000_0180);
+
+        mmio.model.mark_gb202_halted();
+        assert_eq!(mmio.model.state(), GuestBootState::Idle);
+        assert_ne!(
+            mmio.model.mmio_read32(REG_GSP_RISCV_CPUCTL, 0) & RISCV_CPUCTL_HALTED_BIT,
+            0
+        );
     }
 }

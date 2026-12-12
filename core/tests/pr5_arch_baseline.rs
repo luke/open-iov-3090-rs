@@ -14,12 +14,12 @@
 
 use vgpu_core::allowlist::{Action, classify_alloc_class, engine_runlist_allowed};
 use vgpu_core::arch::{
-    BootProtocol, GA102_VA_DOMAIN_LIMIT, GB202_VA_DOMAIN_LIMIT, GpuSeries, MmuFormat,
-    RpcAbiVersion, SupportedProfile, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB202_RTX5090,
-    VGPU_PROFILE_NONE, profile_allowlist_alloc_class, profile_caps, profile_classify_alloc_kind,
-    profile_engine_runlist_allowed, profile_from_id, profile_is_ce_class,
-    profile_shadow_chan_child_allowed, profile_shadow_launch_dma_valid, profile_to_id,
-    profile_va_range_in_domain,
+    BootProtocol, GA102_VA_DOMAIN_LIMIT, GB202_VA_DOMAIN_LIMIT, GpuSeries, MemoryModel, MmuFormat,
+    RpcAbiVersion, SupportedProfile, VGPU_PROFILE_GA102_RTX3090, VGPU_PROFILE_GB10_DGX_SPARK,
+    VGPU_PROFILE_GB202_RTX5090, VGPU_PROFILE_NONE, profile_allowlist_alloc_class, profile_caps,
+    profile_classify_alloc_kind, profile_engine_runlist_allowed, profile_from_id,
+    profile_is_ce_class, profile_shadow_chan_child_allowed, profile_shadow_launch_dma_valid,
+    profile_to_id, profile_va_range_in_domain,
 };
 use vgpu_core::ce_precopy::{is_ce_class, shadow_launch_dma_valid};
 use vgpu_core::gmmu_ga102::{SHADOW_VA_HOLE_BASE, SHADOW_VA_HOLE_END};
@@ -35,16 +35,38 @@ fn ga102_profile_matches_baseline_exhaustively_and_none_fails_closed() {
 
     // Wire ID roundtrip & fail-closed decoding for all unknown IDs.
     let p_blackwell = Some(SupportedProfile::Gb202Rtx5090);
+    let p_spark = Some(SupportedProfile::Gb10DgxSpark);
     assert_eq!(profile_from_id(VGPU_PROFILE_NONE), None);
     assert_eq!(profile_from_id(VGPU_PROFILE_GA102_RTX3090), p_ampere);
     assert_eq!(profile_from_id(VGPU_PROFILE_GB202_RTX5090), p_blackwell);
+    assert_eq!(profile_from_id(VGPU_PROFILE_GB10_DGX_SPARK), p_spark);
     assert_eq!(profile_to_id(None), VGPU_PROFILE_NONE);
     assert_eq!(profile_to_id(p_ampere), VGPU_PROFILE_GA102_RTX3090);
     assert_eq!(profile_to_id(p_blackwell), VGPU_PROFILE_GB202_RTX5090);
+    assert_eq!(profile_to_id(p_spark), VGPU_PROFILE_GB10_DGX_SPARK);
     let ga102 = p_ampere;
-    for id in [3u32, 20, 30, 40, 50, 60, u32::MAX] {
+    for id in [4u32, 20, 30, 40, 50, 60, u32::MAX] {
         assert_eq!(profile_from_id(id), None);
     }
+
+    // Blackwell GB10/GB20B DGX Spark caps (0FB unified memory, R580, SEC2 COT).
+    let spark_caps = profile_caps(SupportedProfile::Gb10DgxSpark);
+    assert_eq!(spark_caps.series, GpuSeries::BlackwellSoc);
+    assert_eq!(spark_caps.mmu_format, MmuFormat::GmmuV3);
+    assert_eq!(spark_caps.boot_protocol, BootProtocol::BlackwellSec2Cot0Fb);
+    assert_eq!(spark_caps.rpc_abi, RpcAbiVersion::R580);
+    assert_eq!(spark_caps.memory_model, MemoryModel::UnifiedZeroFb);
+    assert_eq!(spark_caps.gpu_va_bits, 57);
+    assert_eq!(spark_caps.dma_mask_bits, 40);
+    assert_eq!(spark_caps.bar0_min_size, 0x0400_0000);
+    assert!(!spark_caps.supports_rebar_bar1);
+    assert!(profile_va_range_in_domain(p_spark, 0, GB202_VA_DOMAIN_LIMIT - 1));
+    assert!(!profile_va_range_in_domain(p_spark, 0, GB202_VA_DOMAIN_LIMIT));
+    assert!(profile_is_ce_class(p_spark, 0xcab5));
+    assert_eq!(profile_classify_alloc_kind(p_spark, 0xca6f), Some(AllocClassKind::Channel));
+    assert_eq!(profile_classify_alloc_kind(p_spark, 0xcab5), Some(AllocClassKind::EngineCe));
+    assert_eq!(profile_classify_alloc_kind(p_spark, 0xcd97), Some(AllocClassKind::EngineGr));
+    assert_eq!(profile_classify_alloc_kind(p_spark, 0xcdc0), Some(AllocClassKind::EngineGr));
 
     // Blackwell GB202 caps & 57-bit VA domain bounds.
     let gb_caps = profile_caps(SupportedProfile::Gb202Rtx5090);

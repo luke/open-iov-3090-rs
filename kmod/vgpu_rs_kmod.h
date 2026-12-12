@@ -11,10 +11,16 @@
 #include <linux/mdev.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/scatterlist.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
 #include "vgpu_rs.h"
+
+struct clk;
+struct icc_path;
+
+#define VGPU_GB10_MAX_CLKS 6u
 
 #define VGPU_PAGE_SIZE          0x1000u
 #define VGPU_QUEUE_PTE_COUNT    129u
@@ -96,10 +102,25 @@ struct vgpu_rs_dev {
 	struct dma_chunk logintr;
 	struct dma_chunk logrm;
 	struct dma_chunk logmnoc;
+	struct dma_chunk logdbg;
+	struct dma_chunk logroot;
 	struct dma_chunk logkrnl;
 	struct dma_chunk notify_op_surf;
 	struct dma_chunk queue;
 	struct radix3_buf radix3;
+
+	/* GB20B (0FB) 512 MiB SMMUv3 IOVA-contiguous sysmem heap + SoC clocks */
+	struct page **gb10_sysheap_blocks;
+	u8 *gb10_sysheap_orders;
+	u32 gb10_sysheap_nblocks;
+	struct sg_table gb10_sysheap_sgt;
+	bool gb10_sysheap_mapped;
+	dma_addr_t gb10_sysheap_dma;
+	u64 gb10_sysheap_size;
+	struct clk *gb10_clks[VGPU_GB10_MAX_CLKS];
+	unsigned long gb10_clk_orig[VGPU_GB10_MAX_CLKS];
+	struct icc_path *gb10_icc_gpu;
+	struct icc_path *gb10_icc_nvd;
 
 	/* Staged HS ucode buffers (kept for clean teardown) */
 	void *fwsec_frts_va;

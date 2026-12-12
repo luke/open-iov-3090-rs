@@ -20,7 +20,13 @@ use core::cell::Cell;
 
 use vgpu_core::types::WIN_2M;
 
-use crate::chip::{GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GuestIdentityProfile};
+use crate::chip::{
+    GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GB20B_GUEST_IDENTITY, GuestIdentityProfile,
+};
+use crate::gb10::{
+    REG_PSEC_EMEMC_0, REG_PSEC_EMEMD_0, REG_PSEC_MSGQ_HEAD_0, REG_PSEC_MSGQ_TAIL_0,
+    REG_PSEC_QUEUE_HEAD_0, REG_PSEC_QUEUE_TAIL_0,
+};
 use crate::gb202::{
     FALCON_RESET_PLM_ALL_ENABLED, GB202_FSP_BOOT_COMPLETE_OK, MCTP_HDR_SINGLE_PACKET,
     MCTP_MSG_TYPE_VENDOR_PCI, MCTP_VENDOR_ID_NV, NVDM_TYPE_COT, NVDM_TYPE_FSP_RESPONSE,
@@ -360,6 +366,12 @@ impl GuestBar0Model {
         Self::new_with_identity(fb_bytes, GB202_GUEST_IDENTITY)
     }
 
+    /// Create a new GB20B DGX Spark (`0FB` unified sysmem) BAR0 model.
+    #[must_use]
+    pub fn new_gb20b() -> Self {
+        Self::new_with_identity(0, GB20B_GUEST_IDENTITY)
+    }
+
     /// Create a new BAR0 model with an explicit guest-visible identity profile
     /// (decoupling host silicon identity from guest-visible BAR0 registers).
     #[must_use]
@@ -507,6 +519,7 @@ impl GuestBar0Model {
 
     /// Read a 32-bit BAR0 register at byte offset `off`, returning `Some(val)`
     /// if the register is modeled by [`GuestBar0Model`] or `None` if unmodeled.
+    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn mmio_read32_opt(&self, off: u32, now_ns: u64) -> Option<u32> {
         if let Some(v) = self.read_fuse_or_intr(off) {
@@ -515,6 +528,15 @@ impl GuestBar0Model {
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
+            0x0000_05e0 if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
+                Some(0x0000_00ff)
+            }
+            0x0009_206c if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
+                Some(0x0000_0103)
+            }
+            0x0009_2070 if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device => {
+                Some(0x0103_0000)
+            }
             REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
@@ -530,7 +552,7 @@ impl GuestBar0Model {
             REG_PBUS_FRTS_INSECURE_CFG => Some(self.frts_insecure_cfg),
             REG_GB202_THERM_I2CS_SCRATCH => Some(GB202_FSP_BOOT_COMPLETE_OK),
 
-            REG_PFSP_EMEMC_0 => {
+            REG_PFSP_EMEMC_0 | REG_PSEC_EMEMC_0 => {
                 let off = self.fsp_emem_off.get();
                 let mut reg = ((off & 0x3f) << 2) | (((off >> 6) & 0xff) << 8);
                 if self.fsp_emem_aincw {
@@ -541,7 +563,7 @@ impl GuestBar0Model {
                 }
                 Some(reg)
             }
-            REG_PFSP_EMEMD_0 => {
+            REG_PFSP_EMEMD_0 | REG_PSEC_EMEMD_0 => {
                 let off = self.fsp_emem_off.get();
                 let idx = usize::try_from(off).unwrap_or(self.fsp_emem_rx.len());
                 let val = self.fsp_emem_rx.get(idx).copied().unwrap_or(0);
@@ -550,10 +572,10 @@ impl GuestBar0Model {
                 }
                 Some(val)
             }
-            REG_PFSP_QUEUE_HEAD_0 => Some(self.fsp_queue_head),
-            REG_PFSP_QUEUE_TAIL_0 => Some(self.fsp_queue_tail),
-            REG_PFSP_MSGQ_HEAD_0 => Some(self.fsp_msgq_head),
-            REG_PFSP_MSGQ_TAIL_0 => Some(self.fsp_msgq_tail),
+            REG_PFSP_QUEUE_HEAD_0 | REG_PSEC_QUEUE_HEAD_0 => Some(self.fsp_queue_head),
+            REG_PFSP_QUEUE_TAIL_0 | REG_PSEC_QUEUE_TAIL_0 => Some(self.fsp_queue_tail),
+            REG_PFSP_MSGQ_HEAD_0 | REG_PSEC_MSGQ_HEAD_0 => Some(self.fsp_msgq_head),
+            REG_PFSP_MSGQ_TAIL_0 | REG_PSEC_MSGQ_TAIL_0 => Some(self.fsp_msgq_tail),
 
             REG_VF_BAR1_BLOCK_LO => Some(self.vf_bar1_block_lo),
             REG_VF_BAR1_BLOCK_HI => Some(self.vf_bar1_block_hi),
@@ -575,8 +597,21 @@ impl GuestBar0Model {
             REG_GSP_MAILBOX0 => Some(self.gsp_mailbox0),
             REG_GSP_MAILBOX1 => Some(self.gsp_mailbox1),
             REG_GSP_FALCON_OS => Some(self.gsp_falcon_os),
-            REG_GSP_HWCFG2 | REG_SEC2_HWCFG2 => Some(GA102_HWCFG2_SEED),
-            REG_GSP_RESET_PLM if self.guest_id.pci_device == GB202_GUEST_IDENTITY.pci_device => {
+            REG_GSP_HWCFG2 | REG_SEC2_HWCFG2 => {
+                if self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device {
+                    Some(if self.state == GuestBootState::Idle {
+                        0x8187_a7f7
+                    } else {
+                        0x8187_87f7
+                    })
+                } else {
+                    Some(GA102_HWCFG2_SEED)
+                }
+            }
+            REG_GSP_RESET_PLM
+                if self.guest_id.pci_device == GB202_GUEST_IDENTITY.pci_device
+                    || self.guest_id.pci_device == GB20B_GUEST_IDENTITY.pci_device =>
+            {
                 Some(FALCON_RESET_PLM_ALL_ENABLED)
             }
             REG_GSP_CPUCTL | REG_GSP_CPUCTL_ALIAS => Some(self.gsp_cpuctl),
@@ -661,14 +696,14 @@ impl GuestBar0Model {
                 self.vf_bar2_block_hi = val;
                 GuestTrapAction::None
             }
-            REG_PFSP_EMEMC_0 => {
+            REG_PFSP_EMEMC_0 | REG_PSEC_EMEMC_0 => {
                 let off = ((val >> 2) & 0x3f) | (((val >> 8) & 0xff) << 6);
                 self.fsp_emem_off.set(off);
                 self.fsp_emem_aincw = (val & (1u32 << 24)) != 0;
                 self.fsp_emem_aincr = (val & (1u32 << 25)) != 0;
                 GuestTrapAction::None
             }
-            REG_PFSP_EMEMD_0 => {
+            REG_PFSP_EMEMD_0 | REG_PSEC_EMEMD_0 => {
                 let off = self.fsp_emem_off.get();
                 if let Ok(idx) = usize::try_from(off)
                     && let Some(slot) = self.fsp_emem_tx.get_mut(idx)
@@ -680,16 +715,16 @@ impl GuestBar0Model {
                 }
                 GuestTrapAction::None
             }
-            REG_PFSP_QUEUE_TAIL_0 => {
+            REG_PFSP_QUEUE_TAIL_0 | REG_PSEC_QUEUE_TAIL_0 => {
                 self.fsp_queue_tail = val;
                 GuestTrapAction::None
             }
-            REG_PFSP_QUEUE_HEAD_0 => self.handle_fsp_queue_head_write(val),
-            REG_PFSP_MSGQ_HEAD_0 => {
+            REG_PFSP_QUEUE_HEAD_0 | REG_PSEC_QUEUE_HEAD_0 => self.handle_fsp_queue_head_write(val),
+            REG_PFSP_MSGQ_HEAD_0 | REG_PSEC_MSGQ_HEAD_0 => {
                 self.fsp_msgq_head = val;
                 GuestTrapAction::None
             }
-            REG_PFSP_MSGQ_TAIL_0 => {
+            REG_PFSP_MSGQ_TAIL_0 | REG_PSEC_MSGQ_TAIL_0 => {
                 self.fsp_msgq_tail = val;
                 GuestTrapAction::None
             }

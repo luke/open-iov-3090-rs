@@ -21,7 +21,8 @@
 #![allow(missing_docs, clippy::as_conversions, clippy::cast_possible_truncation)]
 
 use vgpu_core::arch::{
-    BootProtocol, GpuSeries, MmuFormat, ProfileCaps, RpcAbiVersion, SupportedProfile, profile_caps,
+    BootProtocol, GpuSeries, MemoryModel, MmuFormat, ProfileCaps, RpcAbiVersion, SupportedProfile,
+    profile_caps,
 };
 
 use crate::ga102::{
@@ -33,6 +34,10 @@ use crate::ga102::{
     REG_MMU_INV_HI, REG_MMU_INV_LO, REG_MMU_INV_TRIGGER, REG_PBUS_BAR0_WINDOW, REG_PMC_BOOT_0,
     REG_PMC_BOOT_42, REG_PRAMIN_BASE, REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI,
     REG_WPR2_ADDR_LO, is_pri_error,
+};
+use crate::gb10::{
+    FW_GB20B_BUNDLE_PATH, FW_GB20B_GSP_PATH, GB20B_ARCH_IMPL, GB20B_BAR0_SIZE, GB20B_PMC_BOOT_0,
+    GB20B_PMC_BOOT_42, PCI_DEVICE_GB20B,
 };
 use crate::gb202::{
     FW_GB202_BOOTLOADER_PATH, FW_GB202_FMC_PATH, FW_GB202_GSP_PATH, GB202_ARCH_IMPL,
@@ -172,6 +177,8 @@ pub enum ChipId {
     Gb205 = 0x1b5,
     Gb206 = 0x1b6,
     Gb207 = 0x1b7,
+    // Grace-Blackwell SoC (GB10 / GB20B, arch 0x1b impl 0xb)
+    Gb20b = 0x1bb,
 }
 
 /// Map a 10-bit `(arch_6b << 4) | impl_4b` silicon code to a diagnostic [`ChipId`].
@@ -197,6 +204,7 @@ pub const fn chip_from_arch_impl(code: u16) -> ChipId {
         0x1b5 => ChipId::Gb205,
         0x1b6 => ChipId::Gb206,
         0x1b7 => ChipId::Gb207,
+        0x1bb => ChipId::Gb20b,
         _ => ChipId::Unknown,
     }
 }
@@ -216,6 +224,7 @@ pub const fn chip_series(chip: ChipId) -> GpuSeries {
         ChipId::Gb202 | ChipId::Gb203 | ChipId::Gb205 | ChipId::Gb206 | ChipId::Gb207 => {
             GpuSeries::Blackwell50
         }
+        ChipId::Gb20b => GpuSeries::BlackwellSoc,
     }
 }
 
@@ -296,6 +305,29 @@ pub const GB202_REG_MAP: RegMap = RegMap {
     mmu_inv_trigger_val: MMU_INV_TRIGGER_ALL,
 };
 
+/// Validated GB20B DGX Spark (`580.178.04`, `0FB`) register map.
+pub const GB20B_REG_MAP: RegMap = RegMap {
+    pmc_boot_0: REG_PMC_BOOT_0,
+    pmc_boot_42: REG_PMC_BOOT_42,
+    pbus_bar0_window: 0,
+    pramin_base: 0,
+    pramin_size: 0,
+    local_memory_range: 0,
+    usable_fb_size_mb: 0,
+    wpr2_addr_lo: REG_WPR2_ADDR_LO,
+    wpr2_addr_hi: REG_WPR2_ADDR_HI,
+    gfw_boot_progress: 0,
+    fuse_gsp_debug_dis: 0,
+    gsp_ucode_fuse0: 0,
+    sec2_ucode_fuse0: 0,
+    gsp_riscv_cpuctl: REG_GSP_RISCV_CPUCTL,
+    vf_doorbell: REG_VF_DOORBELL,
+    mmu_inv_lo: REG_MMU_INV_LO,
+    mmu_inv_hi: REG_MMU_INV_HI,
+    mmu_inv_trigger: REG_MMU_INV_TRIGGER,
+    mmu_inv_trigger_val: MMU_INV_TRIGGER_ALL,
+};
+
 /// Fixed firmware manifest identifier passed across the FFI boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
@@ -305,6 +337,8 @@ pub enum FirmwareManifestId {
     Ga102R570_144 = 1,
     /// GB202 `570.144` (GSP ELF + RISC-V bootloader + FSP-COT GSP-FMC ELF32).
     Gb202R570_144 = 2,
+    /// GB20B `580.178.04` (GSP ELF + `"FGB1"` SEC2-COT FMC/bootloader bundle).
+    Gb20bR580 = 3,
 }
 
 /// Fixed firmware blob filenames for a validated [`FirmwareManifestId`].
@@ -341,6 +375,16 @@ pub const GB202_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
     fmc: Some(FW_GB202_FMC_PATH),
 };
 
+/// Validated GB20B `580.178.04` firmware manifest (`fmc` carries `"FGB1"` bundle).
+pub const GB20B_FW_MANIFEST: FirmwareManifest = FirmwareManifest {
+    id: FirmwareManifestId::Gb20bR580,
+    gsp: FW_GB20B_GSP_PATH,
+    bootloader: FW_GB20B_BUNDLE_PATH,
+    booter_load: None,
+    booter_unload: None,
+    fmc: Some(FW_GB20B_BUNDLE_PATH),
+};
+
 /// Look up the fixed firmware manifest for a wire `fw_manifest_id`.
 #[must_use]
 pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
@@ -348,6 +392,8 @@ pub const fn firmware_manifest_for_id(id: u32) -> Option<FirmwareManifest> {
         Some(GA102_FW_MANIFEST)
     } else if id == FirmwareManifestId::Gb202R570_144 as u32 {
         Some(GB202_FW_MANIFEST)
+    } else if id == FirmwareManifestId::Gb20bR580 as u32 {
+        Some(GB20B_FW_MANIFEST)
     } else {
         None
     }
@@ -390,6 +436,17 @@ pub const GB202_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     bar0_pmc_boot_42: GB202_PMC_BOOT_42,
 };
 
+/// Validated GB20B DGX Spark guest-visible identity (`10de:2e12`, subsys `10de:21ec`).
+pub const GB20B_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_GB20B,
+    pci_subsys_vendor: 0x10de,
+    pci_subsys_device: 0x21ec,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: GB20B_PMC_BOOT_0,
+    bar0_pmc_boot_42: GB20B_PMC_BOOT_42,
+};
+
 /// Static compile-time descriptor for a GPU chip.
 ///
 /// Unsupported chips carry diagnostic identity (`chip_id`, `series`) with
@@ -416,6 +473,7 @@ pub const GA102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
         mmu_format: MmuFormat::GmmuV2,
         boot_protocol: BootProtocol::AmpereBooterHs,
         rpc_abi: RpcAbiVersion::R570_144,
+        memory_model: MemoryModel::DiscreteFb,
         gpu_va_bits: 49,
         gpfifo_va_bits: 40,
         dma_mask_bits: 40,
@@ -437,6 +495,7 @@ pub const GB202_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
         mmu_format: MmuFormat::GmmuV3,
         boot_protocol: BootProtocol::BlackwellFmc,
         rpc_abi: RpcAbiVersion::R570_144,
+        memory_model: MemoryModel::DiscreteFb,
         gpu_va_bits: 57,
         gpfifo_va_bits: 40,
         dma_mask_bits: 52,
@@ -446,6 +505,28 @@ pub const GB202_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
     fw_manifest: FirmwareManifestId::Gb202R570_144,
     regs: Some(GB202_REG_MAP),
     guest_id: Some(GB202_GUEST_IDENTITY),
+};
+
+/// Validated static descriptor for GB20B DGX Spark (`10de:2e12`, `580.178.04`, `0FB`).
+pub const GB20B_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Gb20b,
+    series: GpuSeries::BlackwellSoc,
+    profile: Some(SupportedProfile::Gb10DgxSpark),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::BlackwellSoc,
+        mmu_format: MmuFormat::GmmuV3,
+        boot_protocol: BootProtocol::BlackwellSec2Cot0Fb,
+        rpc_abi: RpcAbiVersion::R580,
+        memory_model: MemoryModel::UnifiedZeroFb,
+        gpu_va_bits: 57,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 40,
+        bar0_min_size: GB20B_BAR0_SIZE,
+        supports_rebar_bar1: false,
+    }),
+    fw_manifest: FirmwareManifestId::Gb20bR580,
+    regs: Some(GB20B_REG_MAP),
+    guest_id: Some(GB20B_GUEST_IDENTITY),
 };
 
 /// Construct a diagnostic-only (non-executable) descriptor for an unsupported chip.
@@ -478,12 +559,14 @@ pub struct MeasuredPfResources {
 /// Pure early PCI prefilter called immediately after BDF lookup and BEFORE
 /// power management, driver unbind, BAR1 resize, or MMIO mapping.
 ///
-/// Enables ONLY validated PCI IDs: `10de:2204` (GA102 RTX 3090) and
-/// `10de:2b85` (GB202 RTX 5090).
+/// Enables ONLY validated PCI IDs: `10de:2204` (GA102 RTX 3090),
+/// `10de:2b85` (GB202 RTX 5090), and `10de:2e12` (GB20B DGX Spark).
 #[must_use]
 pub const fn pci_is_supported_candidate(pci_vendor: u16, pci_device: u16) -> bool {
     pci_vendor == PCI_VENDOR_NVIDIA
-        && (pci_device == PCI_DEVICE_GA102 || pci_device == PCI_DEVICE_GB202)
+        && (pci_device == PCI_DEVICE_GA102
+            || pci_device == PCI_DEVICE_GB202
+            || pci_device == PCI_DEVICE_GB20B)
 }
 
 /// Inputs to silicon identity detection after BAR0 is legally mapped for read.
@@ -591,6 +674,19 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
                 caps,
                 regs: GB202_REG_MAP,
                 guest_id: GB202_GUEST_IDENTITY,
+                boot0: b0,
+                boot42: b42,
+            })
+        }
+        (PCI_DEVICE_GB20B, ChipId::Gb20b) if arch_impl == GB20B_ARCH_IMPL => {
+            let profile = SupportedProfile::Gb10DgxSpark;
+            let caps = profile_caps(profile);
+            Ok(DetectedChip {
+                descriptor: GB20B_DESCRIPTOR,
+                profile,
+                caps,
+                regs: GB20B_REG_MAP,
+                guest_id: GB20B_GUEST_IDENTITY,
                 boot0: b0,
                 boot42: b42,
             })
@@ -1025,8 +1121,35 @@ mod tests {
             run_probe_admission(&mut cross_p),
             Err(ChipDetectError::UnsupportedSilicon(ChipId::Ga102))
         );
-        assert_eq!(cross_p.resizes, 0);
-        assert_eq!(cross_p.bus_master_enables, 0);
-        assert_eq!(cross_p.fw_requests, 0);
+        // 6. Valid GB20B DGX Spark (10de:2e12 + 0x1bb): NO ReBAR, NO PRAMIN, 3 manifest entries (gsp + bundle).
+        let mut ok_spark = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            PCI_DEVICE_GB20B,
+            RegReadState::Valid(GB20B_PMC_BOOT_0),
+            RegReadState::Valid(GB20B_PMC_BOOT_42),
+        );
+        let det_spark = run_probe_admission(&mut ok_spark).unwrap();
+        assert_eq!(det_spark.profile, SupportedProfile::Gb10DgxSpark);
+        assert_eq!(det_spark.regs, GB20B_REG_MAP);
+        assert_eq!(det_spark.guest_id, GB20B_GUEST_IDENTITY);
+        assert_eq!(ok_spark.resizes, 0);
+        assert_eq!(ok_spark.mapped_pramin_base, 0);
+        assert_eq!(ok_spark.mapped_pramin_size, 0);
+        assert_eq!(ok_spark.fw_requests, 3);
+
+        // Cross-pair (10de:2e12 with GB202 silicon) MUST fail closed!
+        let mut cross_spark = FakeProbe::new(
+            PCI_VENDOR_NVIDIA,
+            PCI_DEVICE_GB20B,
+            RegReadState::Valid(GB202_PMC_BOOT_0),
+            RegReadState::Valid(GB202_PMC_BOOT_42),
+        );
+        assert_eq!(
+            run_probe_admission(&mut cross_spark),
+            Err(ChipDetectError::UnsupportedSilicon(ChipId::Gb202))
+        );
+        assert_eq!(cross_spark.resizes, 0);
+        assert_eq!(cross_spark.bus_master_enables, 0);
+        assert_eq!(cross_spark.fw_requests, 0);
     }
 }

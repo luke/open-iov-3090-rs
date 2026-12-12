@@ -1,11 +1,24 @@
-# Out-of-tree Linux kernel module build for open-iov-lab-rs (Proxmox 7.0 x86_64).
+# Out-of-tree Linux kernel module build for open-iov-rs (x86_64 & aarch64).
 KDIR ?= /lib/modules/$(shell uname -r)/build
+ARCH_HOST ?= $(shell uname -m)
+
+ifeq ($(ARCH_HOST),aarch64)
+RUST_TARGET := aarch64-unknown-none-softfloat
+RUSTFLAGS_KMOD := -Crelocation-model=static -Ccode-model=small \
+	-Zfixed-x18 \
+	-Cforce-frame-pointers=yes -Cpanic=abort -Cdebuginfo=0 \
+	-Cdebug-assertions=no -Coverflow-checks=yes
+ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__ashlti3|__lshrti3|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk|__aarch64_[a-z0-9_]+)$$
+else
+RUST_TARGET := x86_64-unknown-none
 RUSTFLAGS_KMOD := -Crelocation-model=static -Ccode-model=kernel \
 	-Zretpoline-external-thunk -Zfunction-return=thunk-extern \
 	-Cforce-frame-pointers=yes -Cpanic=abort -Cdebuginfo=0 -Zplt=yes \
 	-Cdebug-assertions=no -Coverflow-checks=yes
+ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk|__x86_indirect_thunk_[a-z0-9]+|__x86_return_thunk)$$
+endif
 
-A := ../target/x86_64-unknown-none/release/libvgpu_staticlib.a
+A := ../target/$(RUST_TARGET)/release/libvgpu_staticlib.a
 
 SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -87,7 +100,12 @@ SYMS := \
 	vgpu_gb202_encode_wpr_meta vgpu_gb202_encode_fmc_boot_params \
 	vgpu_wpr_encode_libos_args_v3 \
 	vgpu_wpr_encode_gb202_system_info vgpu_wpr_encode_gb202_registry \
-	vgpu_boot_gb202_fsp_cot vgpu_boot_teardown_gb202
+	vgpu_boot_gb202_fsp_cot vgpu_boot_teardown_gb202 \
+	vgpu_gb20b_parse_bundle vgpu_gb20b_encode_wpr_meta \
+	vgpu_gb20b_encode_fmc_boot_params vgpu_gb20b_encode_libos_args \
+	vgpu_gb20b_encode_gsp_args vgpu_gb20b_encode_system_info \
+	vgpu_gb20b_encode_registry vgpu_boot_gb20b_sec2_cot \
+	vgpu_boot_teardown_gb20b
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
@@ -140,17 +158,12 @@ TCB_SYMS := \
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
 		-p vgpu-staticlib --no-default-features --features panic-handler \
-		--target x86_64-unknown-none -Zbuild-std=core
+		--target $(RUST_TARGET) -Zbuild-std=core
 	ld -r --gc-sections $(addprefix -u ,$(SYMS)) --whole-archive $(A) -o vgpu_rs_rust.o_shipped
 	objcopy --remove-section=.llvmbc --remove-section=.llvmcmd \
 		$(addprefix --keep-global-symbol=,$(SYMS)) vgpu_rs_rust.o_shipped
-	@echo "=== undefined symbols required by Rust staticlib ==="
+	@echo "=== undefined symbols required by Rust staticlib ($(RUST_TARGET)) ==="
 	nm -u vgpu_rs_rust.o_shipped
-
-# Explicitly allowed kernel/compiler extern symbols for panic-never link gate
-# (Astra Review Finding #13: reject any unexpected undefined symbol, including
-# panic markers, formatting/alloc stubs, or missing TCB_SYMS roots).
-ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__divti3|__modti3|__muloti4|__stack_chk_fail|_printk|__x86_indirect_thunk_[a-z0-9]+|__x86_return_thunk)$$
 
 # Check retained symbols & relocations via relocatable link (`ld -r --gc-sections`)
 # BEFORE final executable resolution so BOTH strong (`U`) and weak (`w`) undefined
@@ -158,7 +171,7 @@ ALLOWED_EXTERNS := ^(memcpy|memmove|memset|memcmp|bcmp|__udivti3|__umodti3|__div
 rust-obj-check:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
 		-p vgpu-staticlib --no-default-features --features panic-never \
-		--target x86_64-unknown-none -Zbuild-std=core
+		--target $(RUST_TARGET) -Zbuild-std=core
 	ld -r --gc-sections $(addprefix -u ,$(TCB_SYMS)) $(A) -o vgpu_rs_rust.check.o
 	@set -eu; \
 	tmp=$$(mktemp -d); \
@@ -192,7 +205,7 @@ rust-obj-check:
 	printf '%s\n' "$$active_undefs"
 	@$(MAKE) --no-print-directory rust-obj-check-negatives
 
-# Three isolated x86-64 ELF negative controls verifying the gate catches:
+# Three isolated ELF negative controls (x86_64 or aarch64) verifying the gate catches:
 # (1) a missing root definition, (2) a strong panic marker, and (3) a referenced
 # weak undefined symbol that final executable linking would silently resolve to 0
 # (Astra Round-2 #13).
@@ -200,12 +213,21 @@ rust-obj-check-negatives:
 	@set -eu; \
 	tmp=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp"' EXIT; \
-	printf '.globl root_ok\n.type root_ok,@function\nroot_ok:\n  ret\n' > "$$tmp/ok.s"; \
-	printf '.globl root_panic\n.type root_panic,@function\nroot_panic:\n  call vgpu_core_panic_is_reachable\n  ret\n' > "$$tmp/panic.s"; \
-	printf '.weak weak_escape_sym\n.globl root_weak\n.type root_weak,@function\nroot_weak:\n  movabsq $$weak_escape_sym, %%rax\n  ret\n' > "$$tmp/weak.s"; \
-	as --64 "$$tmp/ok.s" -o "$$tmp/ok.o"; \
-	as --64 "$$tmp/panic.s" -o "$$tmp/panic.o"; \
-	as --64 "$$tmp/weak.s" -o "$$tmp/weak.o"; \
+	if [ "$(ARCH_HOST)" = "aarch64" ]; then \
+		printf '.globl root_ok\n.type root_ok,%%function\nroot_ok:\n  ret\n' > "$$tmp/ok.s"; \
+		printf '.globl root_panic\n.type root_panic,%%function\nroot_panic:\n  bl vgpu_core_panic_is_reachable\n  ret\n' > "$$tmp/panic.s"; \
+		printf '.weak weak_escape_sym\n.globl root_weak\n.type root_weak,%%function\nroot_weak:\n  adrp x0, weak_escape_sym\n  add x0, x0, :lo12:weak_escape_sym\n  ret\n' > "$$tmp/weak.s"; \
+		as "$$tmp/ok.s" -o "$$tmp/ok.o"; \
+		as "$$tmp/panic.s" -o "$$tmp/panic.o"; \
+		as "$$tmp/weak.s" -o "$$tmp/weak.o"; \
+	else \
+		printf '.globl root_ok\n.type root_ok,@function\nroot_ok:\n  ret\n' > "$$tmp/ok.s"; \
+		printf '.globl root_panic\n.type root_panic,@function\nroot_panic:\n  call vgpu_core_panic_is_reachable\n  ret\n' > "$$tmp/panic.s"; \
+		printf '.weak weak_escape_sym\n.globl root_weak\n.type root_weak,@function\nroot_weak:\n  movabsq $$weak_escape_sym, %%rax\n  ret\n' > "$$tmp/weak.s"; \
+		as --64 "$$tmp/ok.s" -o "$$tmp/ok.o"; \
+		as --64 "$$tmp/panic.s" -o "$$tmp/panic.o"; \
+		as --64 "$$tmp/weak.s" -o "$$tmp/weak.o"; \
+	fi; \
 	ar rcs "$$tmp/libneg.a" "$$tmp/ok.o" "$$tmp/panic.o" "$$tmp/weak.o"; \
 	ld -r --gc-sections -u root_ok -u missing_root "$$tmp/libneg.a" -o "$$tmp/c1.o"; \
 	if nm --defined-only -g "$$tmp/c1.o" | awk '{print $$3}' | grep -qx "missing_root"; then \
@@ -225,7 +247,7 @@ rust-obj-check-negatives:
 	fi; \
 	echo "=== panic-never negative controls PASS (3/3: missing root, strong panic, weak undef) ==="
 
-MDEV_OBJS := mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o
+MDEV_OBJS := mdev_compat.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o
 
 modules: rust-obj
 	rm -f vgpu_rs_kmod.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
@@ -250,6 +272,12 @@ elf-audit:
 	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees'; then \
 		echo "ELF AUDIT FAIL: fault-injection string found in production vgpu_rs.ko .rodata!" >&2; \
 		exit 1; \
+	fi
+	@if [ "$(ARCH_HOST)" = "aarch64" ]; then \
+		if objdump -d vgpu_rs_rust.o_shipped | awk '/^[[:space:]]+[0-9a-f]+:/ {sub(/<.*>/, ""); print $$3, $$4, $$5, $$6}' | grep -Eq '\b([xw]18|q[0-9]+|v[0-9]+\.|fmov|fadd|fmul|fcmp)\b'; then \
+			echo "ELF AUDIT FAIL: forbidden ARM64 x18 (SCS) or FP/NEON instruction found in vgpu_rs_rust.o_shipped!" >&2; \
+			exit 1; \
+		fi; \
 	fi
 	@echo "=== ELF AUDIT PASS: production vgpu_rs.ko has 0 fault symbols, 0 fault params, 0 fault .rodata strings ==="
 	@if [ -f vgpu_rs_fault_test.ko ]; then \

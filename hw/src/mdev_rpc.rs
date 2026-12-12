@@ -1366,7 +1366,10 @@ fn handle_rm_control<O: RpcMedOps>(
     // 1. COPY_SERVER_RESERVED_PDES (0x90f10106)
     if cmd == 0x90f1_0106 {
         const HOST_PT_ALLOC_BYTES: u64 = 4096u64;
-        let is_v3 = cfg.profile == SupportedProfile::Gb202Rtx5090;
+        let is_v3 = matches!(
+            cfg.profile,
+            SupportedProfile::Gb202Rtx5090 | SupportedProfile::Gb10DgxSpark
+        );
         let max_lvls: usize = if is_v3 { 5 } else { 4 };
         let (Some(page_size), Some(va_lo), Some(va_hi), Some(num)) = (
             rd_u64(tx_slice, 24 + 8),

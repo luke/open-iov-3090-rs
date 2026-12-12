@@ -192,3 +192,34 @@ Two notes for anyone repeating this:
   `10_nvidia.json` + `libnvidia-eglcore`, after which EGL reports the real GPU.
 - `cuDeviceGet`'s name came back empty in this probe because of a ctypes `argtypes` mistake
   in the test script — not a driver problem. `nvidia-smi` reports the name correctly.
+
+## Update — torch on the vGPU (2026-12-12 13:19)
+
+`torch 2.5.1+cu121` in the guest reports the slice as a usable CUDA device:
+
+```
+$ python3 -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+2.5.1+cu121 True
+```
+
+Full renderer stack in the same guest, same boot, no X server:
+
+```
+OpenGL core profile vendor: NVIDIA Corporation
+OpenGL core profile renderer: NVIDIA GeForce RTX 3070 Ti/PCIe/SSE2
+OpenGL core profile version: 4.6.0 NVIDIA 570.144
+OpenGL compatibility profile renderer: NVIDIA GeForce RTX 3070 Ti/PCIe/SSE2
+OpenGL ES profile version: OpenGL ES 3.2 NVIDIA 570.144
+
+cuInit rc = 0
+cuDeviceGetCount rc = 0  count = 1
+cuDriverGetVersion rc = 0  version = 12080
+```
+
+That run also restored the host with **no reboot**: `remove ok → rescan ok → gpu healthy` in 8 s,
+desktop back 11 s after the guest powered off.
+
+One emulation gap worth recording: `cuDeviceGet` returns an **empty name string** (rc=0) even
+though NVML reports `NVIDIA GeForce RTX 3070 Ti`. The guest's NVML path is fine; the CUDA
+device-name control is not answered by the emulated GSP-RM. It does not affect
+`cuda.is_available()` or device enumeration.

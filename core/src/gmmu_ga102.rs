@@ -334,6 +334,8 @@ pub fn encode_vram_pde4k(guest_pde: u64, preserve_guest: bool, vram_pa: u64) -> 
     ensures
         (r & 1u64) == 0u64,
         ((r >> 1u64) & 3u64) == 1u64,
+        ((vram_pa & 0xfffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_f000u64)
+            ==> ((((r >> 8u64) & 0x0000_0fff_ffff_ffffu64) << 12u64) == vram_pa),
 {
     let base_bits = if preserve_guest {
         guest_pde & 0xfff0_0000_0000_00f8u64
@@ -345,7 +347,10 @@ pub fn encode_vram_pde4k(guest_pde: u64, preserve_guest: bool, vram_pa: u64) -> 
         assert(
             ({
                 let o: u64 = base_bits | 0x02u64 | ((vram_pa >> 4u64) & 0x000f_ffff_ffff_ff00u64);
-                (o & 1u64) == 0u64 && ((o >> 1u64) & 3u64) == 1u64
+                (o & 1u64) == 0u64
+                    && ((o >> 1u64) & 3u64) == 1u64
+                    && (((vram_pa & 0xfffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_f000u64)
+                        ==> ((((o >> 8u64) & 0x0000_0fff_ffff_ffffu64) << 12u64) == vram_pa))
             })
         ) by (bit_vector)
             requires
@@ -359,6 +364,8 @@ pub fn encode_vram_pde_big(guest_pde: u64, vram_pa: u64) -> (r: u64)
     ensures
         (r & 1u64) == 0u64,
         ((r >> 1u64) & 3u64) == 1u64,
+        ((vram_pa & 0xffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_ff00u64)
+            ==> ((((r >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == vram_pa),
 {
     let out = (guest_pde & 0xfff0_0000_0000_0008u64)
         | 0x02u64
@@ -369,7 +376,10 @@ pub fn encode_vram_pde_big(guest_pde: u64, vram_pa: u64) -> (r: u64)
                 let o: u64 = (guest_pde & 0xfff0_0000_0000_0008u64)
                     | 0x02u64
                     | ((vram_pa >> 4u64) & 0x000f_ffff_ffff_fff0u64);
-                (o & 1u64) == 0u64 && ((o >> 1u64) & 3u64) == 1u64
+                (o & 1u64) == 0u64
+                    && ((o >> 1u64) & 3u64) == 1u64
+                    && (((vram_pa & 0xffu64) == 0u64 && vram_pa <= 0x00ff_ffff_ffff_ff00u64)
+                        ==> ((((o >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) == vram_pa))
             })
         ) by (bit_vector);
     }
@@ -546,15 +556,43 @@ pub struct DirtyPropResult {
     pub need_broadcast_all_pds: bool,
 }
 
+/// Spec: node index reached after `depth` parent hops from `start_idx`, if every
+/// hop along `0..depth` has `has_parent == true` and an in-bounds `parent_idx`.
+pub open spec fn spec_ancestor_at(
+    nodes: Seq<PtParentLink>,
+    start_idx: int,
+    depth: nat,
+) -> Option<int>
+    decreases depth,
+{
+    if !(0 <= start_idx < nodes.len()) {
+        None
+    } else if depth == 0 {
+        Some(start_idx)
+    } else {
+        match spec_ancestor_at(nodes, start_idx, (depth - 1) as nat) {
+            Some(prev) => {
+                if nodes[prev].has_parent && (nodes[prev].parent_idx as int) < nodes.len() {
+                    Some(nodes[prev].parent_idx as int)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+}
+
 /// Propagate `child_dirty` up the primary ancestor chain starting at `start_idx`.
 ///
-/// Proves **shared-ancestor completeness**:
+/// Proves **shared-ancestor completeness** across the entire chain:
 /// - If `start_idx` itself or any visited ancestor has `multi_parent == true`,
 ///   `res.need_broadcast_all_pds` is GUARANTEED `true` (so no alternate shared
 ///   parent PD can ever be skipped as clean!).
 /// - If `res.need_broadcast_all_pds == false`, the entire chain terminated at a
-///   root (`!has_parent`) within `MAX_PT_DEPTH` steps, every node on the chain
-///   was single-parent, and every ancestor along the chain now has `child_dirty == true`.
+///   root (`!has_parent`) in `res.marked_ancestors < MAX_PT_DEPTH` steps, every
+///   node along `0..=res.marked_ancestors` was single-parent, and every ancestor
+///   along `1..=res.marked_ancestors` now has `child_dirty == true`.
 pub fn propagate_child_dirty_chain(
     nodes: &mut [PtParentLink],
     start_idx: usize,
@@ -563,7 +601,7 @@ pub fn propagate_child_dirty_chain(
         start_idx < old(nodes)@.len(),
     ensures
         final(nodes)@.len() == old(nodes)@.len(),
-        old(nodes)@[start_idx as int].multi_parent ==> res.need_broadcast_all_pds,
+        res.marked_ancestors <= MAX_PT_DEPTH,
         forall|k: int| 0 <= k < old(nodes)@.len() ==> (
             old(nodes)@[k].child_dirty ==> final(nodes)@[k].child_dirty
         ),
@@ -572,10 +610,23 @@ pub fn propagate_child_dirty_chain(
                 && final(nodes)@[k].parent_idx == old(nodes)@[k].parent_idx
                 && final(nodes)@[k].multi_parent == old(nodes)@[k].multi_parent
         ),
-        (!res.need_broadcast_all_pds
-            && old(nodes)@[start_idx as int].has_parent
-            && old(nodes)@[start_idx as int].parent_idx < old(nodes)@.len())
-            ==> final(nodes)@[old(nodes)@[start_idx as int].parent_idx as int].child_dirty,
+        // Every visited ancestor along 1..=marked_ancestors exists and is marked child_dirty:
+        forall|d: nat| 1 <= d <= res.marked_ancestors as nat ==> (
+            #[trigger] spec_ancestor_at(old(nodes)@, start_idx as int, d) matches Some(idx)
+                && 0 <= idx < final(nodes)@.len()
+                && final(nodes)@[idx].child_dirty
+        ),
+        // Any multi_parent node on the visited chain forces broadcast:
+        forall|d: nat| 0 <= d <= res.marked_ancestors as nat ==> (
+            #[trigger] spec_ancestor_at(old(nodes)@, start_idx as int, d) matches Some(idx)
+                && (old(nodes)@[idx].multi_parent ==> res.need_broadcast_all_pds)
+        ),
+        // If broadcast is not requested, the chain terminated cleanly at a root < MAX_PT_DEPTH:
+        !res.need_broadcast_all_pds ==> (
+            res.marked_ancestors < MAX_PT_DEPTH
+                && (spec_ancestor_at(old(nodes)@, start_idx as int, res.marked_ancestors as nat)
+                    matches Some(root_idx) && !old(nodes)@[root_idx].has_parent)
+        ),
 {
     let n = nodes.len();
     let mut cur = start_idx;
@@ -589,10 +640,9 @@ pub fn propagate_child_dirty_chain(
             start_idx < n,
             nodes@.len() == n,
             cur < n,
-            steps == 0 ==> cur == start_idx,
             steps <= MAX_PT_DEPTH,
-            marked <= steps,
-            old(nodes)@[start_idx as int].multi_parent ==> need_broadcast,
+            marked == steps,
+            spec_ancestor_at(old(nodes)@, start_idx as int, steps as nat) == Some(cur as int),
             forall|k: int| 0 <= k < n ==> (
                 old(nodes)@[k].child_dirty ==> nodes@[k].child_dirty
             ),
@@ -601,10 +651,15 @@ pub fn propagate_child_dirty_chain(
                     && nodes@[k].parent_idx == old(nodes)@[k].parent_idx
                     && nodes@[k].multi_parent == old(nodes)@[k].multi_parent
             ),
-            (steps > 0
-                && old(nodes)@[start_idx as int].has_parent
-                && old(nodes)@[start_idx as int].parent_idx < n)
-                ==> nodes@[old(nodes)@[start_idx as int].parent_idx as int].child_dirty,
+            forall|d: nat| 1 <= d <= steps as nat ==> (
+                #[trigger] spec_ancestor_at(old(nodes)@, start_idx as int, d) matches Some(idx)
+                    && 0 <= idx < n
+                    && nodes@[idx].child_dirty
+            ),
+            forall|d: nat| 0 <= d <= steps as nat ==> (
+                #[trigger] spec_ancestor_at(old(nodes)@, start_idx as int, d) matches Some(idx)
+                    && (old(nodes)@[idx].multi_parent ==> need_broadcast)
+            ),
         decreases MAX_PT_DEPTH - steps,
     {
         if !nodes[cur].has_parent {
@@ -627,6 +682,9 @@ pub fn propagate_child_dirty_chain(
         };
         if prev.multi_parent {
             need_broadcast = true;
+        }
+        proof {
+            assert(spec_ancestor_at(old(nodes)@, start_idx as int, (steps + 1) as nat) == Some(p as int));
         }
         cur = p;
         marked += 1;

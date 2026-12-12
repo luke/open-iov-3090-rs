@@ -275,8 +275,16 @@ impl PendingFence {
 /// Pure spec: GP_GET ring distance check (`ahead < entries / 2`).
 pub open spec fn spec_gp_reached(gp_get: u32, put_target: u32, gp_entries: u32) -> bool {
     gp_entries >= 2
-        && (((gp_get as int) + (gp_entries as int) - ((put_target as int) % (gp_entries as int)))
-            % (gp_entries as int)) < ((gp_entries as int) / 2)
+        && ({
+            let pt_mod = (put_target as int) % (gp_entries as int);
+            let gp_mod = (gp_get as int) % (gp_entries as int);
+            let ahead = if gp_mod >= pt_mod {
+                gp_mod - pt_mod
+            } else {
+                (gp_entries as int) - (pt_mod - gp_mod)
+            };
+            ahead < ((gp_entries as int) / 2)
+        })
 }
 
 /// Pure spec: signed 32-bit wrapping semaphore comparison (`(i32)(cur - target) >= 0`).
@@ -303,10 +311,19 @@ pub fn evaluate_fence_progress(
         (!has_uaddr && !sem_valid) ==> r == FenceProgress::Unknown,
         (has_uaddr && (!gp_read_ok || gp_entries < 2)) ==> r == FenceProgress::Unknown,
         (sem_valid && !sem_read_ok) ==> r == FenceProgress::Unknown,
-        (r == FenceProgress::Completed) ==> (
+        (r == FenceProgress::Completed) <==> (
+            (has_uaddr || sem_valid)
+            && (!has_uaddr || (gp_read_ok && gp_entries >= 2 && spec_gp_reached(gp_get, put_target, gp_entries)))
+            && (!sem_valid || (sem_read_ok && spec_sem_reached(sem_cur, sem_target)))
+        ),
+        (r == FenceProgress::Pending) <==> (
             (has_uaddr || sem_valid)
             && (!has_uaddr || (gp_read_ok && gp_entries >= 2))
-            && (!sem_valid || (sem_read_ok && spec_sem_reached(sem_cur, sem_target)))
+            && (!sem_valid || sem_read_ok)
+            && !(
+                (!has_uaddr || spec_gp_reached(gp_get, put_target, gp_entries))
+                && (!sem_valid || spec_sem_reached(sem_cur, sem_target))
+            )
         ),
 {
     if !has_uaddr && !sem_valid {
@@ -675,19 +692,64 @@ pub proof fn lemma_stale_or_failed_ticket_cannot_commit(
 {
 }
 
+/// Pure spec of [`Bar1SyncState::needs_sync`].
+pub open spec fn spec_bar1_needs_sync(st: Bar1SyncState) -> bool {
+    st.quarantined || !st.synced || st.synced_gen < st.dirty_gen
+}
+
+/// Pure spec transition of [`Bar1SyncState::finish_sync`].
+pub open spec fn spec_bar1_finish_sync(
+    st: Bar1SyncState,
+    target_gen: u64,
+    alloc_ok: bool,
+    pd0_read_ok: bool,
+    flush_ok: bool,
+) -> (Bar1SyncState, bool) {
+    if !flush_ok {
+        (Bar1SyncState { quarantined: true, ..st }, false)
+    } else if st.quarantined || !alloc_ok || !pd0_read_ok {
+        (st, false)
+    } else {
+        let new_synced_gen = if target_gen > st.synced_gen {
+            target_gen
+        } else {
+            st.synced_gen
+        };
+        (
+            Bar1SyncState {
+                synced_gen: new_synced_gen,
+                synced: true,
+                ..st
+            },
+            true,
+        )
+    }
+}
+
 /// Theorem: A failed BAR1 allocation or PD0 read never disarms pending dirty work,
 /// and a failed flush permanently quarantines without advancing `synced_gen`.
 pub proof fn lemma_bar1_failed_sync_never_drops_work(
     st: Bar1SyncState,
     target_gen: u64,
+    alloc_ok: bool,
+    pd0_read_ok: bool,
+    flush_ok: bool,
 )
     requires
         st.wf(),
-        !st.quarantined,
-        target_gen == st.dirty_gen,
-        !st.synced || st.synced_gen < st.dirty_gen,
+        target_gen <= st.dirty_gen,
+        spec_bar1_needs_sync(st),
+        !alloc_ok || !pd0_read_ok || !flush_ok,
     ensures
-        !st.quarantined && (!st.synced || st.synced_gen < st.dirty_gen),
+        ({
+            let (next, ok) = spec_bar1_finish_sync(st, target_gen, alloc_ok, pd0_read_ok, flush_ok);
+            !ok
+                && next.wf()
+                && spec_bar1_needs_sync(next)
+                && next.synced_gen == st.synced_gen
+                && next.synced == st.synced
+                && (!flush_ok ==> next.quarantined)
+        }),
 {
 }
 

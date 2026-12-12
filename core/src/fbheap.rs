@@ -1501,6 +1501,8 @@ impl FbHeap {
                     && self.slices[handle.slot as int].owner == handle.owner
                     && self.slices[handle.slot as int].first <= MAX_BLOCKS
                     && self.slices[handle.slot as int].n <= MAX_BLOCKS - self.slices[handle.slot as int].first
+                    && handle.slice.base as int == (self.slices[handle.slot as int].first as int) * (BLOCK_SIZE as int)
+                    && handle.slice.size as int == (self.slices[handle.slot as int].n as int) * (BLOCK_SIZE as int)
                     && handle.slice.base <= addr
                     && (addr as int) + (len as int) <= (handle.slice.base as int) + (handle.slice.size as int)
             ),
@@ -1568,6 +1570,8 @@ impl FbHeap {
                     && self.slices[handle.slot as int].owner == handle.owner
                     && self.slices[handle.slot as int].first <= MAX_BLOCKS
                     && self.slices[handle.slot as int].n <= MAX_BLOCKS - self.slices[handle.slot as int].first
+                    && handle.slice.base as int == (self.slices[handle.slot as int].first as int) * (BLOCK_SIZE as int)
+                    && handle.slice.size as int == (self.slices[handle.slot as int].n as int) * (BLOCK_SIZE as int)
                     && handle.slice.base <= addr
                     && (addr as int) + (len as int) <= (handle.slice.base as int) + (handle.slice.size as int)
                     && self.slices[handle.slot as int].first as int + self.slices[handle.slot as int].n as int <= bstate@.len()
@@ -1647,6 +1651,109 @@ impl FbHeap {
                             self.slices[j].first,
                             self.slices[j].n,
                         ));
+            }
+        }
+        true
+    }
+
+    /// O(1) defense-in-depth slice membership check for hot-path PTE mirroring:
+    /// verifies `in_slice(handle, addr, len)` AND inspects `bstate`/`bowner` across
+    /// the exact 2 MiB blocks covered by `[addr, addr + len)` (rather than all blocks
+    /// of an 8 GiB slice), proving every accessed block is `BlockState::Assigned` to
+    /// `handle.slot + 1` (and `rm_clear` under `self.wf`).
+    #[verifier::loop_isolation(false)]
+    pub fn in_slice_range_with_blocks(
+        &self,
+        bstate: &[BlockState],
+        bowner: &[u8],
+        handle: SliceHandle,
+        addr: u64,
+        len: u64,
+    ) -> (r: bool)
+        ensures
+            r ==> (
+                self.built
+                    && !self.poisoned
+                    && handle.epoch == self.epoch
+                    && handle.slot < MAX_SLICES
+                    && self.slices[handle.slot as int].live
+                    && !self.slices[handle.slot as int].releasing
+                    && self.slices[handle.slot as int].owner == handle.owner
+                    && handle.slice.base <= addr
+                    && (addr as int) + (len as int) <= (handle.slice.base as int) + (handle.slice.size as int)
+                    && (len > 0 ==> (
+                        ((addr as int) / (BLOCK_SIZE as int)) <= (((addr as int) + (len as int) - 1) / (BLOCK_SIZE as int))
+                        && (((addr as int) + (len as int) - 1) / (BLOCK_SIZE as int)) < bstate@.len()
+                        && (((addr as int) + (len as int) - 1) / (BLOCK_SIZE as int)) < bowner@.len()
+                        && (forall|b: int|
+                            ((addr as int) / (BLOCK_SIZE as int)) <= b
+                                && b <= (((addr as int) + (len as int) - 1) / (BLOCK_SIZE as int))
+                                ==> (
+                                    #[trigger] bstate@[b] == BlockState::Assigned
+                                        && bowner@[b] == (handle.slot + 1) as u8
+                                ))
+                    ))
+            ),
+            (r && len > 0 && self.wf(bstate@, bowner@)) ==> (
+                forall|b: int|
+                    ((addr as int) / (BLOCK_SIZE as int)) <= b
+                        && b <= (((addr as int) + (len as int) - 1) / (BLOCK_SIZE as int))
+                        ==> rm_clear(self.rm@, self.n_rm as int, b)
+            ),
+    {
+        if !self.in_slice(handle, addr, len) {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        let end = match addr.checked_add(len) {
+            Some(e) => e,
+            None => return false,
+        };
+        let last_byte = end - 1u64;
+        let b_first_u64 = addr / BLOCK_SIZE;
+        let b_last_u64 = last_byte / BLOCK_SIZE;
+        if b_last_u64 >= bstate.len() as u64 || b_last_u64 >= bowner.len() as u64 {
+            return false;
+        }
+        let b_first = b_first_u64 as usize;
+        let b_last = b_last_u64 as usize;
+        let tag = (handle.slot + 1) as u8;
+        let mut b: usize = b_first;
+        while b <= b_last
+            invariant
+                b_first <= b,
+                b <= b_last + 1,
+                b_first as int == (addr as int) / (BLOCK_SIZE as int),
+                b_last as int == ((addr as int) + (len as int) - 1) / (BLOCK_SIZE as int),
+                b_last < bstate@.len(),
+                b_last < bowner@.len(),
+                tag == (handle.slot + 1) as u8,
+                forall|k: int|
+                    b_first as int <= k < b as int
+                        ==> (#[trigger] bstate@[k] == BlockState::Assigned && bowner@[k] == tag),
+            decreases (b_last + 1) - b,
+        {
+            if !state_eq(bstate[b], BlockState::Assigned) || bowner[b] != tag {
+                return false;
+            }
+            b += 1;
+        }
+        proof {
+            if self.wf(bstate@, bowner@) {
+                let s = self.slices[handle.slot as int];
+                assert(s.first as int + s.n as int <= self.nblocks as int);
+                assert(handle.slice.base as int == (s.first as int) * (BLOCK_SIZE as int));
+                assert(handle.slice.size as int == (s.n as int) * (BLOCK_SIZE as int));
+                assert((addr as int) + (len as int) <= ((s.first as int) + (s.n as int)) * (BLOCK_SIZE as int));
+                assert(b_last < self.nblocks as usize);
+                assert forall|k: int|
+                    b_first as int <= k && k <= b_last as int
+                    implies rm_clear(self.rm@, self.n_rm as int, k) by {
+                    assert(0 <= k < self.nblocks as int);
+                    assert(bstate@[k] == BlockState::Assigned);
+                };
             }
         }
         true

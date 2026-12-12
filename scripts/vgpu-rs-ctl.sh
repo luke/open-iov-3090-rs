@@ -158,11 +158,13 @@ check_firmware_files() {
     if [[ "${vendor}" == "0x10de" && "${device}" == "0x2b85" ]]; then
         chip="GB202"
         fw_list=("${REQUIRED_FW_GB202[@]}")
-    elif [[ "${vendor}" == "0x10de" && "${device}" == "0x2204" ]]; then
-        chip="GA102"
+    elif [[ "${vendor}" == "0x10de" && ( "${device}" == "0x2204" || "${device}" == "0x2482" ) ]]; then
+        # 0x2482 = GA104 RTX 3070 Ti: shares the GA102 GSP bundle
+        # (linux-firmware nvidia/ga104/gsp -> nvidia/ga102/gsp).
+        if [[ "${device}" == "0x2482" ]]; then chip="GA104"; else chip="GA102"; fi
         fw_list=("${REQUIRED_FW_GA102[@]}")
     elif [[ -n "${vendor}" && -n "${device}" ]]; then
-        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204) or GB202 (0x10de:0x2b85)."
+        die "Unsupported PCI device ${bdf} (${vendor}:${device}); expected GA102 (0x10de:0x2204), GA104 3070 Ti (0x10de:0x2482) or GB202 (0x10de:0x2b85)."
     fi
 
     local missing=()

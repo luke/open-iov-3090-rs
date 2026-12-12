@@ -1305,6 +1305,8 @@ int32_t  vgpu_ce_shadow_build_restore_pb_v1(uint32_t *out_pb, uint32_t out_cap_d
 #define VGPU_PROFILE_NONE             0u
 #define VGPU_PROFILE_GA102_RTX3090    1u
 #define VGPU_PROFILE_GB202_RTX5090    2u
+/* GA104 (RTX 3070 Ti, 10de:2482). Shares the GA102 HAL/firmware bundle. */
+#define VGPU_PROFILE_GA104_RTX3070TI  4u
 
 #define VGPU_MMU_FORMAT_NONE          0u
 #define VGPU_MMU_FORMAT_GMMU_V2       2u

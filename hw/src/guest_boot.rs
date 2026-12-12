@@ -20,7 +20,9 @@ use core::cell::Cell;
 
 use vgpu_core::types::WIN_2M;
 
-use crate::chip::{GA102_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GuestIdentityProfile};
+use crate::chip::{
+    GA102_GUEST_IDENTITY, GA104_GUEST_IDENTITY, GB202_GUEST_IDENTITY, GuestIdentityProfile,
+};
 use crate::gb202::{
     FALCON_RESET_PLM_ALL_ENABLED, GB202_FSP_BOOT_COMPLETE_OK, MCTP_HDR_SINGLE_PACKET,
     MCTP_MSG_TYPE_VENDOR_PCI, MCTP_VENDOR_ID_NV, NVDM_TYPE_COT, NVDM_TYPE_FSP_RESPONSE,
@@ -123,6 +125,19 @@ pub const REG_WPR2_ADDR_HI: u32 = 0x001f_a828;
 pub const REG_GB202_FBHUB_PCIE_FLUSH_LO: u32 = 0x008a_1d58;
 /// GB202 `NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR_HI` (virtualized zero so host PA is never exposed).
 pub const REG_GB202_FBHUB_PCIE_FLUSH_HI: u32 = 0x008a_1d5c;
+
+/// GA10x `NV_PFB_NISO_FLUSH_SYSMEM_ADDR`.
+///
+/// The stock guest driver programs this during its own init
+/// (`kmemsysProgramSysmemFlushBuffer_GA100`). Forwarded to real hardware it would
+/// point the physical FBHUB at guest virtual address space, which is exactly the
+/// `AMD-Vi: IO_PAGE_FAULT ... address=0x0` storm: the buffer must be shadowed
+/// per-VM instead, so the write never reaches silicon and a read never leaks the
+/// host's flush-buffer address.
+pub const REG_PFB_NISO_FLUSH_SYSMEM_ADDR: u32 = 0x0010_0c10;
+
+/// GA10x `NV_PFB_NISO_FLUSH_SYSMEM_ADDR_HI`.
+pub const REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI: u32 = 0x0010_0c40;
 
 /// Usermode channel doorbell (`0x810090`).
 pub const REG_USERMODE_DOORBELL: u32 = 0x0081_0090;
@@ -326,6 +341,12 @@ pub struct GuestBar0Model {
     mmu_invalidate_upper_pdb: u32,
     mmu_invalidate_val: u32,
 
+    // GA10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR / _HI shadow (per-VM). The guest driver
+    // writes these during init; they must never reach the physical GPU. Unused on
+    // GB202, which virtualizes its own FBHUB0_PCIE_FLUSH_SYSMEM_ADDR.
+    pfb_niso_flush_sysmem_lo: u32,
+    pfb_niso_flush_sysmem_hi: u32,
+
     // Blackwell GB202 virtual FSP EMEM ch0 & Hopper/Blackwell BAR0 state
     fsp_emem_off: Cell<u32>,
     fsp_emem_aincw: bool,
@@ -358,6 +379,13 @@ impl GuestBar0Model {
     #[must_use]
     pub fn new_gb202(fb_bytes: u64) -> Self {
         Self::new_with_identity(fb_bytes, GB202_GUEST_IDENTITY)
+    }
+
+    /// Create a new GA104 RTX 3070 Ti BAR0 model seeded for a guest with
+    /// `fb_bytes` of VRAM, using the GA104 guest-visible identity.
+    #[must_use]
+    pub fn new_ga104(fb_bytes: u64) -> Self {
+        Self::new_with_identity(fb_bytes, GA104_GUEST_IDENTITY)
     }
 
     /// Create a new BAR0 model with an explicit guest-visible identity profile
@@ -404,6 +432,8 @@ impl GuestBar0Model {
             mmu_invalidate_pdb: 0,
             mmu_invalidate_upper_pdb: 0,
             mmu_invalidate_val: 0,
+            pfb_niso_flush_sysmem_lo: 0,
+            pfb_niso_flush_sysmem_hi: 0,
 
             fsp_emem_off: Cell::new(0),
             fsp_emem_aincw: false,
@@ -515,6 +545,17 @@ impl GuestBar0Model {
         match off {
             REG_PMC_BOOT_0 => Some(self.guest_id.bar0_pmc_boot_0),
             REG_PMC_BOOT_1 | REG_GB202_FBHUB_PCIE_FLUSH_LO | REG_GB202_FBHUB_PCIE_FLUSH_HI => Some(0),
+            // GA10x flush-sysmem shadow (GB202 keeps its own FBHUB0_PCIE regs).
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                Some(self.pfb_niso_flush_sysmem_lo)
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                Some(self.pfb_niso_flush_sysmem_hi)
+            }
             REG_PMC_BOOT_42 => Some(self.guest_id.bar0_pmc_boot_42),
             REG_VBIOS_SCRATCH_0E => Some(self.vbios_scratch_0e),
             REG_PBUS_BAR0_WINDOW | REG_GB202_BAR0_WINDOW => Some(self.bar0_window),
@@ -659,6 +700,20 @@ impl GuestBar0Model {
             }
             REG_VF_BAR2_BLOCK_HI => {
                 self.vf_bar2_block_hi = val;
+                GuestTrapAction::None
+            }
+            // GA10x flush-sysmem shadow: the guest's write is absorbed here so the
+            // physical FBHUB is never repointed at guest address space.
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                self.pfb_niso_flush_sysmem_lo = val;
+                GuestTrapAction::None
+            }
+            REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI
+                if self.guest_id.pci_device != GB202_GUEST_IDENTITY.pci_device =>
+            {
+                self.pfb_niso_flush_sysmem_hi = val;
                 GuestTrapAction::None
             }
             REG_PFSP_EMEMC_0 => {
@@ -1114,5 +1169,53 @@ mod tests {
         );
         let ga102 = GuestBar0Model::new(4u64 << 30);
         assert_eq!(ga102.mmio_read32(REG_GSP_RESET_PLM, 0), 0);
+    }
+
+    #[test]
+    fn ga10x_flush_sysmem_regs_shadowed_readback_and_reset() {
+        // The guest driver programs the flush buffer during init. Forwarded to
+        // silicon this repoints the physical FBHUB at guest address space and
+        // produces IO_PAGE_FAULT at IOVA 0, so the write must be absorbed and the
+        // read must return what the guest wrote - never the host address.
+        let mut model = GuestBar0Model::new(8u64 << 30);
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0), 0);
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0), 0);
+
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0x1234_5678);
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x0000_00ab);
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0),
+            0x1234_5678
+        );
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0),
+            0x0000_00ab
+        );
+
+        model.reset();
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0), 0);
+        assert_eq!(model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0), 0);
+    }
+
+    #[test]
+    fn ga104_flush_sysmem_regs_shadowed_and_identity_is_ga104() {
+        let mut model = GuestBar0Model::new_ga104(8u64 << 30);
+        // Guest sees its own PCI identity, not a faked GA102.
+        assert_eq!(model.mmio_read32(REG_PMC_BOOT_0, 0), 0xb740_00a1);
+        assert_eq!(
+            model.guest_id.pci_device,
+            crate::ga104::PCI_DEVICE_GA104_RTX3070TI
+        );
+
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0xdead_beef);
+        let _ = model.mmio_write32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0x0000_0042);
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR, 0),
+            0xdead_beef
+        );
+        assert_eq!(
+            model.mmio_read32(REG_PFB_NISO_FLUSH_SYSMEM_ADDR_HI, 0),
+            0x0000_0042
+        );
     }
 }

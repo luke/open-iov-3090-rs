@@ -34,6 +34,10 @@ use crate::ga102::{
     REG_PMC_BOOT_42, REG_PRAMIN_BASE, REG_USABLE_FB_SIZE_IN_MB, REG_VF_DOORBELL, REG_WPR2_ADDR_HI,
     REG_WPR2_ADDR_LO, is_pri_error,
 };
+use crate::ga104::{
+    GA104_ARCH_IMPL, GA104_PMC_BOOT_0, GA104_PMC_BOOT_42, PCI_DEVICE_GA104_RTX3070TI,
+    PCI_SUBSYS_DEV_GA104_3070TI, PCI_SUBSYS_GA104_ASUS,
+};
 use crate::gb202::{
     FW_GB202_BOOTLOADER_PATH, FW_GB202_FMC_PATH, FW_GB202_GSP_PATH, GB202_ARCH_IMPL,
     GB202_BAR0_SIZE, GB202_PMC_BOOT_0, GB202_PMC_BOOT_42, PCI_DEVICE_GB202,
@@ -390,6 +394,21 @@ pub const GB202_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
     bar0_pmc_boot_42: GB202_PMC_BOOT_42,
 };
 
+/// Validated GA104 RTX 3070 Ti guest-visible identity.
+///
+/// Reports the card's own PCI identity (`10de:2482`, ASUS `1043:8813`) and the
+/// GA104 die boot registers, so a stock 570.144 guest driver probes GA104
+/// silicon rather than being told it is a GA102.
+pub const GA104_GUEST_IDENTITY: GuestIdentityProfile = GuestIdentityProfile {
+    pci_vendor: PCI_VENDOR_NVIDIA,
+    pci_device: PCI_DEVICE_GA104_RTX3070TI,
+    pci_subsys_vendor: PCI_SUBSYS_GA104_ASUS,
+    pci_subsys_device: PCI_SUBSYS_DEV_GA104_3070TI,
+    pci_rev: PCI_REV_A1,
+    bar0_pmc_boot_0: GA104_PMC_BOOT_0,
+    bar0_pmc_boot_42: GA104_PMC_BOOT_42,
+};
+
 /// Static compile-time descriptor for a GPU chip.
 ///
 /// Unsupported chips carry diagnostic identity (`chip_id`, `series`) with
@@ -425,6 +444,31 @@ pub const GA102_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
     fw_manifest: FirmwareManifestId::Ga102R570_144,
     regs: Some(GA102_REG_MAP),
     guest_id: Some(GA102_GUEST_IDENTITY),
+};
+
+/// Descriptor for GA104 RTX 3070 Ti (`10de:2482`, `570.144`).
+///
+/// GA104 reuses the GA102 register map, GMMU v2 geometry and the
+/// `Ga102R570_144` firmware manifest because `nvidia/ga104/gsp` is a symlink to
+/// `nvidia/ga102/gsp` in linux-firmware: the blobs are bit-identical.
+pub const GA104_DESCRIPTOR: ChipDescriptor = ChipDescriptor {
+    chip_id: ChipId::Ga104,
+    series: GpuSeries::Ampere30,
+    profile: Some(SupportedProfile::Ga104Rtx3070Ti),
+    caps: Some(ProfileCaps {
+        series: GpuSeries::Ampere30,
+        mmu_format: MmuFormat::GmmuV2,
+        boot_protocol: BootProtocol::AmpereBooterHs,
+        rpc_abi: RpcAbiVersion::R570_144,
+        gpu_va_bits: 49,
+        gpfifo_va_bits: 40,
+        dma_mask_bits: 40,
+        bar0_min_size: BAR0_SIZE,
+        supports_rebar_bar1: true,
+    }),
+    fw_manifest: FirmwareManifestId::Ga102R570_144,
+    regs: Some(GA102_REG_MAP),
+    guest_id: Some(GA104_GUEST_IDENTITY),
 };
 
 /// Validated static descriptor for GB202 RTX 5090 (`10de:2b85`, `570.144`).
@@ -483,7 +527,9 @@ pub struct MeasuredPfResources {
 #[must_use]
 pub const fn pci_is_supported_candidate(pci_vendor: u16, pci_device: u16) -> bool {
     pci_vendor == PCI_VENDOR_NVIDIA
-        && (pci_device == PCI_DEVICE_GA102 || pci_device == PCI_DEVICE_GB202)
+        && (pci_device == PCI_DEVICE_GA102
+            || pci_device == PCI_DEVICE_GB202
+            || pci_device == PCI_DEVICE_GA104_RTX3070TI)
 }
 
 /// Inputs to silicon identity detection after BAR0 is legally mapped for read.
@@ -591,6 +637,19 @@ pub fn detect_chip(input: &ChipProbeInput) -> Result<DetectedChip, ChipDetectErr
                 caps,
                 regs: GB202_REG_MAP,
                 guest_id: GB202_GUEST_IDENTITY,
+                boot0: b0,
+                boot42: b42,
+            })
+        }
+        (PCI_DEVICE_GA104_RTX3070TI, ChipId::Ga104) if arch_impl == GA104_ARCH_IMPL => {
+            let profile = SupportedProfile::Ga104Rtx3070Ti;
+            let caps = profile_caps(profile);
+            Ok(DetectedChip {
+                descriptor: GA104_DESCRIPTOR,
+                profile,
+                caps,
+                regs: GA102_REG_MAP,
+                guest_id: GA104_GUEST_IDENTITY,
                 boot0: b0,
                 boot42: b42,
             })

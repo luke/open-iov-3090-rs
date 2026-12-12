@@ -2592,8 +2592,11 @@ static ssize_t vgpu_mdev_show_description(struct mdev_type *mtype, char *buf)
 {
 	struct vgpu_mdev_type_desc *td = find_type_desc(mtype);
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
-	const char *chip = (d && d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
-			   ? "GB202" : "GA102";
+	const char *chip = "GA102";
+	if (d && d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
+		chip = "GB202";
+	else if (d && d->chip.profile_id == VGPU_PROFILE_GA104_RTX3070TI)
+		chip = "GA104";
 
 	return sysfs_emit(buf, "framebuffer=%lluM, max_instance=%u, chip=%s\n",
 			  td->vram_bytes >> 20, td->max_instances, chip);
@@ -3031,6 +3034,7 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 	/* Fail closed unless a single PF with a validated profile is active. */
 	if (!d || !d->chip_detected ||
 	    (d->chip.profile_id != VGPU_PROFILE_GA102_RTX3090 &&
+	     d->chip.profile_id != VGPU_PROFILE_GA104_RTX3070TI &&
 	     d->chip.profile_id != VGPU_PROFILE_GB202_RTX5090))
 		return -EOPNOTSUPP;
 	if (g_mdev_parent_dev != NULL)
@@ -3046,6 +3050,16 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 		g_mdev_types[2].max_instances = 7;
 		g_mdev_types[3].mtype.pretty_name = "RTX 5090 8GiB VRAM Slice (Verus-verified)";
 		g_mdev_types[3].max_instances = 3;
+	} else if (d->chip.profile_id == VGPU_PROFILE_GA104_RTX3070TI) {
+		/* 8 GiB card, 7886 MiB usable after WPR2: 7x1, 3x2, 1x4, no 8. */
+		g_mdev_types[0].mtype.pretty_name = "RTX 3070 Ti 1GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[0].max_instances = 7;
+		g_mdev_types[1].mtype.pretty_name = "RTX 3070 Ti 2GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[1].max_instances = 3;
+		g_mdev_types[2].mtype.pretty_name = "RTX 3070 Ti 4GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[2].max_instances = 1;
+		g_mdev_types[3].mtype.pretty_name = "RTX 3070 Ti 8GiB VRAM Slice (Verus-verified)";
+		g_mdev_types[3].max_instances = 0;
 	} else {
 		g_mdev_types[0].mtype.pretty_name = "RTX 3090 1GiB VRAM Slice (Verus-verified)";
 		g_mdev_types[0].max_instances = VGPU_FBHEAP_MAX_SLICES;

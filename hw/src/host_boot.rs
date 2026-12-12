@@ -25,6 +25,8 @@
 
 use vgpu_core::arch::SupportedProfile;
 
+use crate::ga104::is_ga104_boot0;
+
 use crate::fw::BromParams;
 use crate::ga102::{
     BAR0_SIZE, BSI_SCRATCH_14_BOOT_STAGE_3_HANDOFF, FALCON_BOOTVEC_OFF, FALCON_CPUCTL_ALIAS_EN,
@@ -325,8 +327,13 @@ impl HostBootFsm {
 
         let boot0 = read_mmio_checked(mmio, REG_PMC_BOOT_0)?;
         match self.profile {
-            SupportedProfile::Ga102Rtx3090 => {
-                if !is_ga102_boot0(boot0) {
+            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ga104Rtx3070Ti => {
+                let boot0_ok = if matches!(self.profile, SupportedProfile::Ga104Rtx3070Ti) {
+                    is_ga104_boot0(boot0)
+                } else {
+                    is_ga102_boot0(boot0)
+                };
+                if !boot0_ok {
                     self.state = HostBootState::Faulted;
                     return Err(HwError::UnsupportedHardware);
                 }
@@ -665,7 +672,9 @@ impl HostBootFsm {
         registry_payload: &[u8],
     ) -> Result<(), HwError> {
         let valid_state = match self.profile {
-            SupportedProfile::Ga102Rtx3090 => self.state == HostBootState::FwsecFrtsDone,
+            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ga104Rtx3070Ti => {
+                self.state == HostBootState::FwsecFrtsDone
+            }
             SupportedProfile::Gb202Rtx5090 => self.state == HostBootState::BoardClean,
         };
         if !valid_state {
@@ -675,7 +684,7 @@ impl HostBootFsm {
         // Seed timer: GA102 writes PTIMER (0x9410/0x9400) if PLM bit 4 set;
         // GB202 programs SCI_SYS_TIMER_OFFSET (0x118df8/0x118df4).
         match self.profile {
-            SupportedProfile::Ga102Rtx3090 => {
+            SupportedProfile::Ga102Rtx3090 | SupportedProfile::Ga104Rtx3070Ti => {
                 let ptimer_plm = read_mmio_checked(mmio, REG_PTIMER_PLM)?;
                 if (ptimer_plm & PTIMER_PLM_WRITE_BIT) != 0 {
                     let (lo, hi) = split_u64_le(clock.wall_time_ns());

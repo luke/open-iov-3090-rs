@@ -23,7 +23,6 @@ A := ../target/$(RUST_TARGET)/release/libvgpu_staticlib.a
 SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
-	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide vgpu_boot_init vgpu_boot_init_profile vgpu_boot_state \
 	vgpu_boot_check_clean vgpu_boot_wpr_layout vgpu_boot_fwsec_frts \
 	vgpu_boot_preboot_rpcs vgpu_boot_booter_load \
@@ -115,7 +114,6 @@ SYMS := \
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
-	vgpu_ce_guard_init vgpu_ce_guard_step vgpu_phys_ce_plan \
 	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
 	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \

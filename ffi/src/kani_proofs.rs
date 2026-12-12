@@ -5,7 +5,7 @@
 //! - Out-of-slice VID leaf refusal and slice containment (SPEC I1)
 //! - Host reserved VA hole `[4 GiB, 4.5 GiB)` refusal (SPEC I2)
 //! - Kind sanitization total range `0x00..=0x06`
-//! - PBDMA CE guard physical-launch refusal & physical CE relocation bounds (SPEC I4)
+//! - CE precopy / shadow pushbuffer isolation & bounds (SPEC I4)
 //! - Allow-list `Enforced` / `ShadowVerify` / `PassthroughRecord` policy guarantees (SPEC I6)
 
 #![allow(unsafe_code)]
@@ -49,21 +49,18 @@ use super::tcb_ffi::{
 };
 use super::{
     VGPU_ACTION_DENY, VGPU_ACTION_FORWARD, VGPU_ALLOW_KIND_ALLOC_CLASS, VGPU_ALLOW_KIND_RM_CONTROL,
-    VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_INVALID, VGPU_CE_VERDICT_BAD_HEADER,
-    VGPU_CE_VERDICT_PHYS_LAUNCH, VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL, VGPU_ERR_DENIED,
-    VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND, VGPU_ERR_QUARANTINE, VGPU_ERR_UNSUPPORTED, VGPU_OK,
-    VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
-    VGPU_VOL_FORCE0, VGPU_VOL_FORCE1, VGPU_VOL_GUEST, VgpuAllowlistDecision, VgpuCeGuard,
-    VgpuCeHit, VgpuHostBoot, VgpuPhysCePlan, VgpuTokenMap, VgpuWprLayout, vgpu_allowlist_decide,
-    vgpu_boot_booter_load, vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init,
-    vgpu_boot_preboot_rpcs, vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done,
-    vgpu_boot_wpr_layout, vgpu_ce_guard_init, vgpu_ce_guard_step, vgpu_page_span_count,
-    vgpu_phys_ce_plan, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok, vgpu_tokenmap_init,
+    VGPU_ALLOW_KIND_RPC_FN, VGPU_BOOT_STATE_INVALID, VGPU_ERR_AGAIN, VGPU_ERR_BUF_TOO_SMALL,
+    VGPU_ERR_DENIED, VGPU_ERR_INVAL, VGPU_ERR_NOT_FOUND, VGPU_ERR_QUARANTINE, VGPU_ERR_UNSUPPORTED,
+    VGPU_OK, VGPU_POLICY_ENFORCED, VGPU_POLICY_PASSTHROUGH_RECORD, VGPU_POLICY_SHADOW_VERIFY,
+    VGPU_VOL_FORCE0, VGPU_VOL_FORCE1, VGPU_VOL_GUEST, VgpuAllowlistDecision, VgpuHostBoot,
+    VgpuTokenMap, VgpuWprLayout, vgpu_allowlist_decide, vgpu_boot_booter_load,
+    vgpu_boot_check_clean, vgpu_boot_fwsec_frts, vgpu_boot_init, vgpu_boot_preboot_rpcs,
+    vgpu_boot_state, vgpu_boot_teardown, vgpu_boot_wait_init_done, vgpu_boot_wpr_layout,
+    vgpu_page_span_count, vgpu_range_ok, vgpu_sanitize_kind, vgpu_slice_ok, vgpu_tokenmap_init,
     vgpu_tokenmap_insert, vgpu_tokenmap_lookup, vgpu_tokenmap_remove,
     vgpu_tokenmap_remove_by_host, vgpu_vid_leaf_build, vgpu_vid_leaf_in_slice,
     vgpu_window_in_host_va_hole,
 };
-use vgpu_core::ce_guard::{LAUNCH_DST_PHYS, LAUNCH_SRC_PHYS, M_LAUNCH_DMA};
 use vgpu_core::fbheap::{BLOCK_SIZE, BlockState, FbHeap};
 use vgpu_core::kind::KIND_GENERIC;
 use vgpu_core::types::{
@@ -168,103 +165,6 @@ fn prove_sanitize_kind_bounded_and_null_safe() {
     assert!(k <= KIND_GENERIC);
     assert!(changed <= 1);
     assert!(unknown <= 1);
-}
-
-#[kani::proof]
-fn prove_ce_guard_step_null_and_phys_launch() {
-    let d: u32 = kani::any();
-    assert_eq!(unsafe { vgpu_ce_guard_init(ptr::null_mut()) }, VGPU_ERR_INVAL);
-    assert_eq!(
-        unsafe { vgpu_ce_guard_step(ptr::null_mut(), d, ptr::null_mut()) },
-        VGPU_ERR_INVAL
-    );
-
-    // Invalid guard state (subch >= 8) rejected cleanly.
-    let mut bad_guard = VgpuCeGuard {
-        left: 0,
-        addr: 0,
-        subch: 8,
-        mode: 0,
-        maybe_ce: 0xff,
-        seg_end: 0,
-    };
-    assert_eq!(
-        unsafe { vgpu_ce_guard_step(&raw mut bad_guard, d, ptr::null_mut()) },
-        VGPU_ERR_INVAL
-    );
-
-    // Fresh guard refuses physical-mode LAUNCH_DMA via inline op 4 on any subchannel.
-    let mut g = VgpuCeGuard {
-        left: 0,
-        addr: 0,
-        subch: 0,
-        mode: 0,
-        maybe_ce: 0,
-        seg_end: 0,
-    };
-    assert_eq!(unsafe { vgpu_ce_guard_init(&raw mut g) }, VGPU_OK);
-    let subch: u32 = kani::any();
-    kani::assume(subch < 8);
-    let phys_bits: u32 = if kani::any() {
-        LAUNCH_SRC_PHYS
-    } else {
-        LAUNCH_DST_PHYS
-    };
-    // Note: LAUNCH_SRC_PHYS = 1<<12 fits in 13-bit inline count; LAUNCH_DST_PHYS = 1<<13 does not,
-    // so test both INC (1 data word) for SRC_PHYS|DST_PHYS!
-    let hdr_inc = (1u32 << 29) | (1u32 << 16) | (subch << 13) | (M_LAUNCH_DMA >> 2);
-    let mut hit = VgpuCeHit {
-        verdict: 0,
-        subch: 0,
-        reserved: [0; 3],
-        addr: 0,
-        data: 0,
-    };
-    assert_eq!(
-        unsafe { vgpu_ce_guard_step(&raw mut g, hdr_inc, &raw mut hit) },
-        VGPU_OK
-    );
-    let rc = unsafe { vgpu_ce_guard_step(&raw mut g, phys_bits, &raw mut hit) };
-    assert_eq!(rc, VGPU_ERR_DENIED);
-    assert_eq!(hit.verdict, VGPU_CE_VERDICT_PHYS_LAUNCH);
-
-    // Reserved header opcode 6 refused with BadHeader.
-    assert_eq!(unsafe { vgpu_ce_guard_init(&raw mut g) }, VGPU_OK);
-    let bad_hdr = (6u32 << 29) | (1u32 << 16);
-    let rc_bad = unsafe { vgpu_ce_guard_step(&raw mut g, bad_hdr, &raw mut hit) };
-    assert_eq!(rc_bad, VGPU_ERR_DENIED);
-    assert_eq!(hit.verdict, VGPU_CE_VERDICT_BAD_HEADER);
-}
-
-#[kani::proof]
-fn prove_phys_ce_plan_null_and_bounds() {
-    let base: u64 = kani::any();
-    let size: u64 = kani::any();
-    let src: u64 = kani::any();
-    let dst: u64 = kani::any();
-    let len: u64 = kani::any();
-
-    assert_eq!(
-        unsafe { vgpu_phys_ce_plan(base, size, src, dst, len, ptr::null_mut()) },
-        VGPU_ERR_INVAL
-    );
-
-    let mut plan = VgpuPhysCePlan {
-        host_src: 0,
-        host_dst: 0,
-    };
-    let rc = unsafe { vgpu_phys_ce_plan(base, size, src, dst, len, &raw mut plan) };
-    if rc == VGPU_OK {
-        assert!(vgpu_slice_ok(base, size));
-        let slice_end = u128::from(base) + u128::from(size);
-        assert!(u128::from(plan.host_src) >= u128::from(base));
-        assert!(u128::from(plan.host_src) + u128::from(len) <= slice_end);
-        assert!(u128::from(plan.host_dst) >= u128::from(base));
-        assert!(u128::from(plan.host_dst) + u128::from(len) <= slice_end);
-        assert!(slice_end <= u128::from(FB_MAX_ADDR));
-    } else {
-        assert_eq!(rc, VGPU_ERR_DENIED);
-    }
 }
 
 #[kani::proof]

@@ -1,5 +1,5 @@
 //! Integration tests for Phase B Verus-verified isolation modules in `vgpu-core`:
-//! `leaf`, `fbheap`, `mirror`, `handles`, `allowlist`, `release`, and `ce_guard`.
+//! `leaf`, `fbheap`, `handles`, `allowlist`, `release`, `bar1_rebar`, and `ce_shadow`.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,18 +12,13 @@
     clippy::too_many_lines
 )]
 
-use std::collections::HashMap;
 use vgpu_core::allowlist::{
     Action, PolicyMode, RPC_FN_FREE, RPC_FN_GET_GSP_STATIC_INFO, RPC_FN_GSP_RM_ALLOC,
     RPC_FN_GSP_RM_CONTROL, classify_alloc_class, classify_rm_control, classify_rpc_fn,
     decide_alloc_class, decide_rm_control, decide_rpc_fn,
 };
-use vgpu_core::ce_guard::{
-    CeGuard, CeVerdict, LAUNCH_DST_PHYS, LAUNCH_SRC_PHYS, M_LAUNCH_DMA, M_SET_OBJECT, PhysCeOp,
-    plan_phys_ce_op, plan_phys_ce_vid_copy, plan_phys_ce_vid_fill,
-};
 use vgpu_core::fbheap::{BLOCK_SIZE, BlockState, FbHeap, FbHeapError};
-use vgpu_core::gmmu::{Ap, PTE_SPARSE, addr4k, pte_ap, pte_kind};
+use vgpu_core::gmmu::{Ap, addr4k, pte_ap, pte_kind};
 use vgpu_core::handles::{HandleMap, MapError, TokenMap};
 use vgpu_core::kind::{KIND_GENERIC, KIND_PITCH};
 use vgpu_core::leaf::{
@@ -31,14 +26,9 @@ use vgpu_core::leaf::{
     build_sys_leaf, build_vid_leaf, build_vid_leaf_64k, keep_inflight, vid_leaf_64k_in_slice,
     vid_leaf_in_slice, win_revoke,
 };
-use vgpu_core::mirror::{
-    HostWindow4K, HostWindow64K, LEAVES_4K, LEAVES_64K, MirrorError, SysPinResolver,
-    diff_window_4k, diff_window_64k, expand_huge_2m_to_64k, revoke_window_4k, revoke_window_64k,
-};
 use vgpu_core::release::{ReleaseError, ReleaseMachine, ReleaseState};
 use vgpu_core::types::{
-    Generation, HOST_VA_HOLE_END, HOST_VA_HOLE_START, OwnerKey, PAGE_4K, PAGE_64K, VmId,
-    VramSlice, WIN_2M,
+    Generation, OwnerKey, PAGE_4K, PAGE_64K, VmId, VramSlice, WIN_2M,
 };
 
 fn owner(vm: u32, generation: u64) -> OwnerKey {
@@ -59,38 +49,6 @@ fn mk_gpte_sys(gpa: u64, kind: u8, flags: u64) -> u64 {
 fn mk_gpte_peer(off: u64) -> u64 {
     // APERTURE = 1 (PEER)
     PTE_VALID | (1 << 1) | ((off >> 12) << 8)
-}
-
-fn mk_hdr(op: u32, count: u32, subch: u32, maddr: u32) -> u32 {
-    ((op & 7) << 29) | ((count & 0x1fff) << 16) | ((subch & 7) << 13) | ((maddr >> 2) & 0x0fff)
-}
-
-#[derive(Default)]
-struct TestPins {
-    map: HashMap<(OwnerKey, u64), PinnedSysPage>,
-}
-
-impl TestPins {
-    fn pin(&mut self, own: OwnerKey, gpa: u64, hpa: u64) {
-        self.map
-            .insert((own, gpa), PinnedSysPage { hpa, owner: own });
-    }
-
-    fn pin_wrong_owner(&mut self, query_own: OwnerKey, gpa: u64, actual_own: OwnerKey, hpa: u64) {
-        self.map.insert(
-            (query_own, gpa),
-            PinnedSysPage {
-                hpa,
-                owner: actual_own,
-            },
-        );
-    }
-}
-
-impl SysPinResolver for TestPins {
-    fn resolve_pin(&self, own: OwnerKey, gpa: u64) -> Option<PinnedSysPage> {
-        self.map.get(&(own, gpa)).copied()
-    }
 }
 
 #[test]
@@ -297,155 +255,6 @@ fn fbheap_lifecycle_scrub_disjoint_and_quarantine() {
 }
 
 #[test]
-fn mirror_va_hole_leaf_isolation_and_s4_revocation() {
-    let vm1 = owner(1, 7);
-    let vm2 = owner(2, 1);
-    let sl = VramSlice {
-        base: 8 * WIN_2M,
-        size: 4 * WIN_2M,
-    };
-    let mut pins = TestPins::default();
-    pins.pin(vm1, 0x0010_0000, 0x0002_0000_0000);
-    pins.pin_wrong_owner(vm1, 0x0020_0000, vm2, 0x0003_0000_0000);
-
-    let mut win4k = HostWindow4K::empty(HOST_VA_HOLE_END, 7);
-    let mut snap4k = [0u64; LEAVES_4K];
-
-    // Host VA hole refused without mutating window
-    assert_eq!(
-        diff_window_4k(
-            vm1,
-            sl,
-            HOST_VA_HOLE_START,
-            &snap4k,
-            &mut win4k,
-            &pins,
-            VolPolicy::Force1,
-            false,
-            true,
-            false
-        ),
-        Err(MirrorError::HostVaHole)
-    );
-    // Misaligned VA refused
-    assert_eq!(
-        diff_window_4k(
-            vm1,
-            sl,
-            HOST_VA_HOLE_END + PAGE_4K,
-            &snap4k,
-            &mut win4k,
-            &pins,
-            VolPolicy::Force1,
-            false,
-            true,
-            false
-        ),
-        Err(MirrorError::MisalignedVa)
-    );
-
-    // Populate mixed guest entries:
-    // [0] valid VID (compressed kind 0x08 -> 0x06)
-    // [1] out-of-slice VID -> dropped (0)
-    // [2] PEER -> dropped (0)
-    // [3] valid SYS owned by vm1 -> installed
-    // [4] SYS pinned to wrong owner vm2 -> dropped (0)
-    // [5] sparse -> preserved as PTE_SPARSE
-    snap4k[0] = mk_gpte_vid(0x3000, 0x08, 0);
-    snap4k[1] = mk_gpte_vid(sl.size + PAGE_4K, KIND_PITCH, 0);
-    snap4k[2] = mk_gpte_peer(0x1000);
-    snap4k[3] = mk_gpte_sys(0x0010_0000, KIND_PITCH, 0);
-    snap4k[4] = mk_gpte_sys(0x0020_0000, KIND_PITCH, 0);
-    snap4k[5] = PTE_SPARSE;
-
-    let sum = diff_window_4k(
-        vm1,
-        sl,
-        HOST_VA_HOLE_END,
-        &snap4k,
-        &mut win4k,
-        &pins,
-        VolPolicy::Force1,
-        false,
-        true,
-        false,
-    )
-    .unwrap();
-    assert!(sum.changed);
-    assert_eq!(sum.n_vid, 1);
-    assert_eq!(sum.n_sys, 1);
-    assert!(vid_leaf_in_slice(sl, win4k.leaves[0]));
-    assert_eq!(pte_kind(win4k.leaves[0]), KIND_GENERIC);
-    assert_eq!(win4k.leaves[1], 0);
-    assert_eq!(win4k.leaves[2], 0);
-    assert_eq!(pte_ap(win4k.leaves[3]), Some(Ap::Sys));
-    assert_eq!((win4k.leaves[3] >> 1) & 3, 2);
-    assert_eq!(addr4k(win4k.leaves[3], false), 0x0002_0000_0000);
-    assert_eq!(win4k.leaves[4], 0);
-    assert_eq!(win4k.leaves[5], PTE_SPARSE);
-
-    // Council S4: defer_unmap keeps live non-stale leaves when guest clears snapshot
-    let empty_snap = [0u64; LEAVES_4K];
-    let kept = diff_window_4k(
-        vm1,
-        sl,
-        HOST_VA_HOLE_END,
-        &empty_snap,
-        &mut win4k,
-        &pins,
-        VolPolicy::Force1,
-        true,
-        true,
-        false,
-    )
-    .unwrap();
-    assert_eq!(kept.kept_inflight_count, 2);
-    assert_eq!(kept.n_vid, 1);
-    assert_eq!(kept.n_sys, 1);
-
-    // Council S4: when !slice_live, revoke_window_4k clears VID but preserves SYS
-    let rev_vid = revoke_window_4k(&mut win4k, false, false);
-    assert!(rev_vid.changed);
-    assert!(rev_vid.needs_invalidate);
-    assert_eq!(rev_vid.n_vid, 0);
-    assert_eq!(rev_vid.n_sys, 1);
-    assert_eq!(win4k.leaves[0], 0);
-    assert_ne!(win4k.leaves[3], 0);
-
-    // Council S4: old_gen clears everything and counts retired SYS pins
-    let rev_all = revoke_window_4k(&mut win4k, true, false);
-    assert!(rev_all.changed);
-    assert_eq!(rev_all.retired_sys_count, 1);
-    assert_eq!(rev_all.n_sys, 0);
-    assert_eq!(win4k.leaves[3], 0);
-
-    // 64K + Huge2M expansion path
-    let huge_vid = mk_gpte_vid(0, KIND_PITCH, 0);
-    let snap64 = expand_huge_2m_to_64k(huge_vid);
-    let mut win64 = HostWindow64K::empty(HOST_VA_HOLE_END + WIN_2M, 7);
-    let sum64 = diff_window_64k(
-        vm1,
-        sl,
-        HOST_VA_HOLE_END + WIN_2M,
-        &snap64,
-        &mut win64,
-        &pins,
-        VolPolicy::Force1,
-        false,
-        true,
-        false,
-    )
-    .unwrap();
-    assert_eq!(sum64.n_vid, LEAVES_64K as u32);
-    for leaf in win64.leaves {
-        assert!(vid_leaf_64k_in_slice(sl, leaf));
-    }
-    let rev64 = revoke_window_64k(&mut win64, true, false);
-    assert_eq!(rev64.n_vid, 0);
-    assert!(win64.leaves.iter().all(|&x| x == 0));
-}
-
-#[test]
 fn handles_and_tokens_cross_vm_and_aba_isolation() {
     let vm1_g1 = owner(1, 1);
     let vm1_g2 = owner(1, 2);
@@ -609,96 +418,6 @@ fn release_happy_path_and_quarantine_terminal() {
     m.quarantine();
     assert_eq!(m.state, ReleaseState::Quarantined);
     assert!(!m.can_reuse_slice());
-}
-
-#[test]
-fn ce_guard_scanner_and_phys_ce_planner() {
-    let mut g = CeGuard::new();
-
-    // Subchannel 4 starts maybe_ce=1; virtual LAUNCH_DMA is allowed
-    let words_ok = [mk_hdr(1, 1, 4, M_LAUNCH_DMA), 0x0000_0001];
-    g.step_words(&words_ok).unwrap();
-    g.check_tail_closed().unwrap();
-
-    // Physical LAUNCH_DMA (SRC_PHYS) refused on maybe_ce subchannel 4
-    let words_phys_src = [mk_hdr(1, 1, 4, M_LAUNCH_DMA), LAUNCH_SRC_PHYS];
-    let hit = g.step_words(&words_phys_src).unwrap_err();
-    assert_eq!(hit.verdict, CeVerdict::PhysLaunch);
-    assert_eq!(hit.subch, 4);
-
-    // Binding non-CE compute class 0xc7c0 clears maybe_ce on subch 1
-    g.reset();
-    let bind_compute = [
-        mk_hdr(1, 1, 1, M_SET_OBJECT),
-        0x0000_c7c0,
-        mk_hdr(1, 1, 1, M_LAUNCH_DMA),
-        LAUNCH_DST_PHYS,
-    ];
-    g.step_words(&bind_compute).unwrap();
-
-    // Binding CE class 0xc7b5 re-enables guard on subch 1, catching INLINE op 4 too
-    let bind_ce_inline = [
-        mk_hdr(1, 1, 1, M_SET_OBJECT),
-        0x0000_c7b5,
-        mk_hdr(4, LAUNCH_SRC_PHYS, 1, M_LAUNCH_DMA),
-    ];
-    let hit2 = g.step_words(&bind_ce_inline).unwrap_err();
-    assert_eq!(hit2.verdict, CeVerdict::PhysLaunch);
-
-    // Reserved opcode 6 refused as BadHeader
-    g.reset();
-    let bad_op = g.step_dword(mk_hdr(6, 1, 0, 0)).unwrap_err();
-    assert_eq!(bad_op.verdict, CeVerdict::BadHeader);
-
-    // Open run refused at tail and at conditional merge
-    g.reset();
-    g.step_dword(mk_hdr(1, 2, 0, M_LAUNCH_DMA)).unwrap();
-    assert_eq!(g.check_tail_closed().unwrap_err().verdict, CeVerdict::TailOpen);
-    let clean = CeGuard::new();
-    assert_eq!(
-        g.merge_conditional(clean).unwrap_err().verdict,
-        CeVerdict::CondOpen
-    );
-
-    // Conditional merge unions maybe_ce across fetched/skipped branches
-    let mut before = CeGuard::new();
-    before
-        .step_words(&[mk_hdr(1, 1, 2, M_SET_OBJECT), 0x0000_c7c0])
-        .unwrap();
-    assert_eq!(before.maybe_ce & (1 << 2), 0);
-    let mut after = before;
-    after
-        .step_words(&[mk_hdr(1, 1, 2, M_SET_OBJECT), 0x0000_c7b5])
-        .unwrap();
-    before.merge_conditional(after).unwrap();
-    assert_ne!(before.maybe_ce & (1 << 2), 0);
-
-    // Physical CE relocation planner
-    let sl = VramSlice {
-        base: 10 * WIN_2M,
-        size: 4 * WIN_2M,
-    };
-    let (hsrc, hdst) = plan_phys_ce_vid_copy(sl, 0x1000, 0x2000, 0x4000).unwrap();
-    assert_eq!(hsrc, sl.base + 0x1000);
-    assert_eq!(hdst, sl.base + 0x2000);
-
-    let (hsrc2, hdst2) = plan_phys_ce_op(
-        sl,
-        PhysCeOp {
-            guest_src: 0,
-            guest_dst: WIN_2M,
-            len: WIN_2M,
-        },
-    )
-    .unwrap();
-    assert_eq!(hsrc2, sl.base);
-    assert_eq!(hdst2, sl.base + WIN_2M);
-
-    // Out-of-bounds and wraparound refused
-    assert!(plan_phys_ce_vid_copy(sl, sl.size, 0, PAGE_4K).is_none());
-    assert!(plan_phys_ce_vid_copy(sl, 0, u64::MAX - 0x10, 0x100).is_none());
-    assert_eq!(plan_phys_ce_vid_fill(sl, 0x4000, 0x1000), Some(sl.base + 0x4000));
-    assert!(plan_phys_ce_vid_fill(sl, sl.size - 0x100, 0x200).is_none());
 }
 
 #[test]
